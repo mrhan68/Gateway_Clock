@@ -56,7 +56,7 @@ static void publish_gateway_announce(void)
     char *str = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (str != NULL) {
-        esp_mqtt_client_publish(s_client, s_announce_topic, str, 0, 1, 0);
+        esp_mqtt_client_publish(s_client, s_announce_topic, str, 0, 1, 1);
         ESP_LOGI(TAG, "Published gateway announce to '%s' (IMEI=%s)", s_announce_topic, config_manager_get_imei());
         cJSON_free(str);
     }
