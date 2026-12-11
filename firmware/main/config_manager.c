@@ -9,6 +9,7 @@
 #include "cJSON.h"
 #include "ble_adapter.h"
 #include "esp_random.h"
+#include "esp_mac.h"
 #if __has_include("secrets.h")
 #include "secrets.h"
 #else
@@ -19,6 +20,125 @@ static const char *TAG = "CONFIG_MGR";
 static const char *NVS_NAMESPACE = "sys_cfg";
 
 static gateway_config_t s_active_config;
+static char s_imei[16] = {0};
+static char s_mac_str[18] = {0};
+static char s_claim_pin[7] = {0};
+
+static const char CLAIM_PIN_ALPHABET[33] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+void config_manager_compute_imei(const uint8_t mac[6], char *out_imei, size_t out_len)
+{
+    if (!out_imei || out_len == 0) {
+        return;
+    }
+    if (!mac || out_len < 16) {
+        out_imei[0] = '\0';
+        return;
+    }
+
+    uint64_t mac48 = ((uint64_t)mac[0] << 40) |
+                     ((uint64_t)mac[1] << 32) |
+                     ((uint64_t)mac[2] << 24) |
+                     ((uint64_t)mac[3] << 16) |
+                     ((uint64_t)mac[4] << 8)  |
+                     (uint64_t)mac[5];
+
+    unsigned long long tail12 = (unsigned long long)(mac48 % 1000000000000ULL);
+    char buf[16];
+    snprintf(buf, sizeof(buf), "86%012llu", tail12);
+
+    int sum = 0;
+    for (int i = 0; i < 14; i++) {
+        int d = buf[i] - '0';
+        if (i & 1) {
+            d *= 2;
+            if (d >= 10) {
+                d -= 9;
+            }
+        }
+        sum += d;
+    }
+    int check = (10 - (sum % 10)) % 10;
+    buf[14] = (char)('0' + check);
+    buf[15] = '\0';
+
+    memcpy(out_imei, buf, 16);
+}
+
+static void ensure_identity_loaded(void)
+{
+    if (s_imei[0] != '\0' && s_mac_str[0] != '\0') {
+        return;
+    }
+    uint8_t mac[6] = {0};
+    esp_efuse_mac_get_default(mac);
+    snprintf(s_mac_str, sizeof(s_mac_str), "%02X:%02X:%02X:%02X:%02X:%02X",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    config_manager_compute_imei(mac, s_imei, sizeof(s_imei));
+}
+
+static bool is_valid_claim_pin(const char *pin)
+{
+    if (!pin || strlen(pin) != 6) {
+        return false;
+    }
+    for (int i = 0; i < 6; i++) {
+        if (strchr(CLAIM_PIN_ALPHABET, pin[i]) == NULL) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void generate_claim_pin(char out_pin[7])
+{
+    for (int i = 0; i < 6; i++) {
+        out_pin[i] = CLAIM_PIN_ALPHABET[esp_random() & 0x1FU];
+    }
+    out_pin[6] = '\0';
+}
+
+const char *config_manager_get_imei(void)
+{
+    ensure_identity_loaded();
+    return s_imei;
+}
+
+const char *config_manager_get_mac_str(void)
+{
+    ensure_identity_loaded();
+    return s_mac_str;
+}
+
+const char *config_manager_get_claim_pin(void)
+{
+    return s_claim_pin;
+}
+
+esp_err_t config_manager_rotate_claim_pin(void)
+{
+    generate_claim_pin(s_claim_pin);
+
+    nvs_handle_t handle;
+    esp_err_t ret = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to open NVS for claim_pin rotation: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    ret = nvs_set_str(handle, "claim_pin", s_claim_pin);
+    if (ret == ESP_OK) {
+        ret = nvs_commit(handle);
+    }
+    nvs_close(handle);
+
+    if (ret == ESP_OK) {
+        ESP_LOGI(TAG, "Claim PIN rotated: %s", s_claim_pin);
+    } else {
+        ESP_LOGE(TAG, "Failed to commit rotated claim_pin: %s", esp_err_to_name(ret));
+    }
+    return ret;
+}
 
 static void set_default_config(void)
 {
@@ -146,6 +266,9 @@ esp_err_t config_manager_load_from_file(const char *filepath)
 esp_err_t config_manager_init(void)
 {
     set_default_config();
+    s_imei[0] = '\0';
+    s_mac_str[0] = '\0';
+    ensure_identity_loaded();
 
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -237,6 +360,18 @@ esp_err_t config_manager_init(void)
         nvs_set_str(handle, "api_key", s_active_config.api_key);
         nvs_commit(handle);
         ESP_LOGW(TAG, "Local API key generated: %s (change via: config set apikey <key>)", s_active_config.api_key);
+    }
+
+    // Đọc hoặc khởi tạo Pairing Claim PIN 6 ký tự (PA2 Proof of Possession)
+    char pin_buf[16] = {0};
+    len = sizeof(pin_buf);
+    if (nvs_get_str(handle, "claim_pin", pin_buf, &len) == ESP_OK && is_valid_claim_pin(pin_buf)) {
+        memcpy(s_claim_pin, pin_buf, 7);
+    } else {
+        generate_claim_pin(s_claim_pin);
+        nvs_set_str(handle, "claim_pin", s_claim_pin);
+        nvs_commit(handle);
+        ESP_LOGI(TAG, "Generated Pairing Claim PIN: %s (IMEI: %s)", s_claim_pin, s_imei);
     }
 
     nvs_close(handle);
@@ -487,6 +622,10 @@ esp_err_t config_manager_save(void)
         nvs_erase_key(handle, "api_key");
     }
 
+    if (is_valid_claim_pin(s_claim_pin)) {
+        nvs_set_str(handle, "claim_pin", s_claim_pin);
+    }
+
     ret = nvs_commit(handle);
     nvs_close(handle);
 
@@ -502,6 +641,9 @@ void config_manager_print(void)
 {
     printf("\n=== SMART CLOCK GATEWAY CONFIGURATION ===\n");
     printf("Gateway ID       : %s\n", s_active_config.gateway_id);
+    printf("Device IMEI      : %s\n", config_manager_get_imei());
+    printf("MAC Address      : %s\n", config_manager_get_mac_str());
+    printf("Claim PIN        : %s\n", s_claim_pin[0] ? s_claim_pin : "(uninitialized)");
     printf("Timezone         : %s\n", s_active_config.timezone);
     printf("Wi-Fi SSID       : %s\n", s_active_config.wifi_ssid[0] ? s_active_config.wifi_ssid : "(not configured)");
     printf("Wi-Fi Password   : %s\n", s_active_config.wifi_password[0] ? "********" : "(none)");

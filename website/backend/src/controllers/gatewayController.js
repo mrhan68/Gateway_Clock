@@ -1,9 +1,18 @@
 /**
  * Controllers for Gateway management.
  */
+const crypto = require('crypto');
 const prisma = require('../config/prisma');
 const { createError } = require('../middleware/errorHandler');
 const broker = require('../mqtt/broker');
+
+function timingSafePinEqual(storedPin, providedPin) {
+  if (typeof storedPin !== 'string' || typeof providedPin !== 'string') return false;
+  const a = Buffer.from(storedPin.trim().toUpperCase(), 'utf8');
+  const b = Buffer.from(providedPin.trim().toUpperCase(), 'utf8');
+  if (a.length === 0 || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
 
 /**
  * GET /gateways/{gateway_id}
@@ -24,8 +33,11 @@ async function getGateway(req, res, next) {
       throw createError('GATEWAY_NOT_FOUND',
         `Gateway '${gateway_id}' not found`);
     }
+    if (req.user?.id && gateway.userId !== undefined && gateway.userId !== req.user.id) {
+      throw createError('FORBIDDEN', 'Access to this gateway is denied');
+    }
 
-    const { _count, ...gatewayData } = gateway;
+    const { _count, claimCode: _cc, claimExpiresAt: _ce, ...gatewayData } = gateway;
     res.json({ ...gatewayData, deviceCount: _count ? (_count.devices ?? 0) : 0 });
   } catch (err) {
     next(err);
@@ -49,7 +61,7 @@ async function updateGateway(req, res, next) {
       throw createError('GATEWAY_NOT_FOUND',
         `Gateway '${gateway_id}' not found`);
     }
-    if (req.user?.id && existing.userId && existing.userId !== req.user.id) {
+    if (req.user?.id && existing.userId !== undefined && existing.userId !== req.user.id) {
       throw createError('FORBIDDEN', 'Access to this gateway is denied');
     }
 
@@ -68,7 +80,8 @@ async function updateGateway(req, res, next) {
       });
     }
 
-    res.json(updated);
+    const { claimCode: _cc, claimExpiresAt: _ce, ...safeUpdated } = updated;
+    res.json(safeUpdated);
   } catch (err) {
     next(err);
   }
@@ -124,13 +137,15 @@ async function createGateway(req, res, next) {
  */
 async function listGateways(req, res, next) {
   try {
-    const where = req.user?.id ? { OR: [{ userId: req.user.id }, { userId: null }] } : {};
+    const where = req.user?.id ? { userId: req.user.id } : {};
     const gateways = await prisma.gateway.findMany({
       where,
       orderBy: { createdAt: 'desc' },
       select: {
         id: true,
         name: true,
+        imei: true,
+        macAddress: true,
         status: true,
         lastSeen: true,
         firmwareVersion: true,
@@ -218,28 +233,48 @@ async function registerClaim(req, res, next) {
 }
 
 /**
- * POST /gateways/claim (FSD §8.2)
- * User enters claim code in Web App to pair gateway to account.
+ * POST /gateways/claim (PA2: IMEI + 6-char Pairing PIN)
+ * User enters IMEI and Pairing PIN in Web App to pair gateway to account.
  */
 async function claimGateway(req, res, next) {
   try {
-    const { claim_code, name } = req.body;
-    const now = new Date();
+    const rawImei = typeof req.body.imei === 'string' ? req.body.imei.trim() : '';
+    const rawPin = req.body.claim_pin !== undefined ? req.body.claim_pin : req.body.claim_code;
+    const trimmedName = typeof req.body.name === 'string' ? req.body.name.trim() : '';
 
-    const gateway = await prisma.gateway.findFirst({
-      where: {
-        claimCode: claim_code,
-        status: 'unclaimed',
-        claimExpiresAt: { gte: now }
-      }
+    if (!broker.isValidImei(rawImei)) {
+      throw createError('VALIDATION_ERROR', 'Valid 15-digit Luhn IMEI is required');
+    }
+    if (typeof rawPin !== 'string' || !rawPin.trim()) {
+      throw createError('VALIDATION_ERROR', 'Pairing PIN is required');
+    }
+
+    const gateway = await prisma.gateway.findUnique({
+      where: { imei: rawImei }
     });
 
     if (!gateway) {
-      return res.status(404).json({
+      throw createError('GATEWAY_NOT_FOUND', `Gateway with IMEI '${rawImei}' not found`);
+    }
+
+    if (gateway.userId !== null && gateway.userId !== undefined) {
+      return res.status(409).json({
         error: {
-          code: 'CLAIM_CODE_INVALID',
-          message: 'Claim code is invalid or has expired (TTL 24h)',
-          status: 404
+          code: 'GATEWAY_ALREADY_CLAIMED',
+          message: 'Gateway is already claimed by another user',
+          status: 409
+        }
+      });
+    }
+
+    const now = new Date();
+    const notExpired = Boolean(gateway.claimExpiresAt) && new Date(gateway.claimExpiresAt).getTime() >= now.getTime();
+    if (!notExpired || !timingSafePinEqual(gateway.claimCode, rawPin)) {
+      return res.status(403).json({
+        error: {
+          code: 'CLAIM_PIN_INVALID',
+          message: 'Pairing PIN is invalid or has expired',
+          status: 403
         }
       });
     }
@@ -247,9 +282,9 @@ async function claimGateway(req, res, next) {
     const updated = await prisma.gateway.update({
       where: { id: gateway.id },
       data: {
-        name: name || gateway.name,
-        userId: req.user?.id || gateway.userId,
-        status: 'active',
+        userId: req.user?.id || null,
+        name: trimmedName || gateway.name,
+        status: 'online',
         claimCode: null,
         claimExpiresAt: null,
         lastSeen: now
@@ -257,9 +292,56 @@ async function claimGateway(req, res, next) {
     });
 
     res.status(200).json({
-      gateway_id: updated.id,
+      id: updated.id,
+      imei: updated.imei,
       name: updated.name,
+      status: updated.status,
       message: 'Gateway claimed successfully'
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * POST /gateways/:gateway_id/unclaim
+ * Owner unclaims gateway and notifies device via MQTT to rotate its Pairing PIN.
+ */
+async function unclaimGateway(req, res, next) {
+  try {
+    const { gateway_id } = req.params;
+    const gateway = await prisma.gateway.findUnique({
+      where: { id: gateway_id }
+    });
+
+    if (!gateway) {
+      throw createError('GATEWAY_NOT_FOUND', `Gateway '${gateway_id}' not found`);
+    }
+
+    if (req.user?.id && gateway.userId !== req.user.id) {
+      throw createError('FORBIDDEN', 'Access to this gateway is denied');
+    }
+
+    await prisma.gateway.update({
+      where: { id: gateway_id },
+      data: {
+        userId: null,
+        status: 'unclaimed',
+        claimCode: null,
+        claimExpiresAt: null
+      }
+    });
+
+    if (typeof broker.publishGatewayUnclaim === 'function') {
+      broker.publishGatewayUnclaim(gateway_id).catch((err) => {
+        console.error('[GATEWAY] Failed to publish unclaim to gateway:', err.message);
+      });
+    }
+
+    res.status(200).json({
+      id: gateway_id,
+      status: 'unclaimed',
+      message: 'Gateway unclaimed successfully'
     });
   } catch (err) {
     next(err);
@@ -272,6 +354,8 @@ module.exports = {
   createGateway,
   listGateways,
   registerClaim,
-  claimGateway
+  claimGateway,
+  unclaimGateway,
+  isValidImei: broker.isValidImei
 };
 

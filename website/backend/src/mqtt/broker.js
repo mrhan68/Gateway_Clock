@@ -26,6 +26,20 @@ function defaultHysteresisForSensor(sensorDeviceId) {
   return String(sensorDeviceId || '').toLowerCase().includes('hum') ? 2.0 : 1.5;
 }
 
+function isValidImei(imei) {
+  if (typeof imei !== 'string' || !/^\d{15}$/.test(imei)) return false;
+  let sum = 0;
+  for (let i = 0; i < 15; i++) {
+    let d = imei.charCodeAt(i) - 48;
+    if (i % 2 === 1) {
+      d *= 2;
+      if (d >= 10) d -= 9;
+    }
+    sum += d;
+  }
+  return sum % 10 === 0;
+}
+
 function parseFiniteNumber(val) {
   if (val === undefined || val === null || val === '') return undefined;
   const num = typeof val === 'number' ? val : parseFloat(val);
@@ -272,6 +286,7 @@ async function startBroker() {
     mqttClient.subscribe('gateway/+/alarm', { qos: 1 });
     mqttClient.subscribe('gateway/+/schedule/sync', { qos: 1 });
     mqttClient.subscribe('gateway/+/rules/sync', { qos: 1 });
+    mqttClient.subscribe('gateway/+/announce', { qos: 1 });
   });
 
   let mqttMsgQueue = Promise.resolve();
@@ -297,6 +312,8 @@ async function startBroker() {
             await handleScheduleSyncFromGateway(gatewayId, payload);
           } else if (action === 'rules' && parts.length > 3 && parts[3] === 'sync') {
             await handleRulesSyncFromGateway(gatewayId, payload);
+          } else if (action === 'announce') {
+            await handleGatewayAnnounce(gatewayId, payload);
           } else if (action === 'device' && parts.length >= 5) {
             const deviceId = parts[3];
             if (parts[4] === 'command_ack') {
@@ -716,6 +733,97 @@ async function handleGatewayStatus(gatewayId, payload) {
   } catch (err) { }
 }
 
+async function handleGatewayAnnounce(gatewayId, payload) {
+  try {
+    const data = parseJsonPayload(payload);
+    if (!data || typeof data !== 'object') return;
+
+    const gwId = gatewayId || data.gateway_id;
+    const imei = typeof data.imei === 'string' ? data.imei.trim() : '';
+    if (!isValidImei(imei)) {
+      console.warn(`[MQTT] Ignoring announce from ${gwId}: invalid IMEI '${data.imei}'`);
+      return;
+    }
+
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+    const macAddress = data.mac_address || null;
+    const firmwareVersion = data.firmware_version || '2.1.0';
+    const normalizedPin = typeof data.claim_pin === 'string' && data.claim_pin.trim()
+      ? data.claim_pin.trim().toUpperCase()
+      : null;
+
+    const existing = await prisma.gateway.findFirst({
+      where: {
+        OR: [
+          { id: gwId },
+          { imei }
+        ]
+      }
+    });
+
+    if (existing) {
+      if (existing.userId != null) {
+        await prisma.gateway.update({
+          where: { id: existing.id },
+          data: {
+            imei,
+            macAddress: macAddress ?? existing.macAddress,
+            firmwareVersion: data.firmware_version || existing.firmwareVersion,
+            status: 'online',
+            lastSeen: now
+          }
+        });
+      } else {
+        await prisma.gateway.update({
+          where: { id: existing.id },
+          data: {
+            imei,
+            macAddress: macAddress ?? existing.macAddress,
+            firmwareVersion: data.firmware_version || existing.firmwareVersion,
+            claimCode: normalizedPin,
+            claimExpiresAt: expiresAt,
+            status: 'unclaimed',
+            lastSeen: now
+          }
+        });
+      }
+    } else {
+      await prisma.gateway.create({
+        data: {
+          id: gwId,
+          name: `SmartClock ${imei.slice(-4)}`,
+          imei,
+          macAddress,
+          claimCode: normalizedPin,
+          claimExpiresAt: expiresAt,
+          firmwareVersion,
+          status: 'unclaimed',
+          userId: null,
+          lastSeen: now
+        }
+      });
+    }
+  } catch (err) {
+    console.error('[MQTT] Failed to process gateway announce:', err.message);
+  }
+}
+
+function publishGatewayUnclaim(gatewayId) {
+  const topic = `gateway/${gatewayId}/system/unclaim`;
+  const payload = JSON.stringify({
+    action: 'unclaim',
+    timestamp: Math.floor(Date.now() / 1000)
+  });
+
+  return new Promise((resolve) => {
+    if (!mqttClient || !mqttClient.connected) return resolve(false);
+    mqttClient.publish(topic, payload, { qos: 1 }, (err) => {
+      resolve(!err);
+    });
+  });
+}
+
 function publishDeviceCommand({ gatewayId, deviceId, command, commandId, ttlSeconds = 60 }) {
   const cmdId = commandId || crypto.randomUUID();
   const topic = `gateway/${gatewayId}/device/${deviceId}/command`;
@@ -999,5 +1107,8 @@ module.exports = {
   handleEvents,
   handleAlarmEvent,
   handleScheduleSyncFromGateway,
-  handleRulesSyncFromGateway
+  handleRulesSyncFromGateway,
+  handleGatewayAnnounce,
+  publishGatewayUnclaim,
+  isValidImei
 };

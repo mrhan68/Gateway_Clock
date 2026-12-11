@@ -36,6 +36,31 @@ static char s_mqtt_password[64] = {0};
 static char s_status_topic[64] = {0};
 static char s_cmd_sub_topic[64] = {0};
 static char s_sched_sub_topic[64] = {0};
+static char s_unclaim_sub_topic[80] = {0};
+static char s_announce_topic[80] = {0};
+
+static void publish_gateway_announce(void)
+{
+    if (s_client == NULL || !s_is_connected || s_announce_topic[0] == '\0') {
+        return;
+    }
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL) {
+        return;
+    }
+    cJSON_AddStringToObject(root, "gateway_id", s_gateway_id);
+    cJSON_AddStringToObject(root, "imei", config_manager_get_imei());
+    cJSON_AddStringToObject(root, "mac_address", config_manager_get_mac_str());
+    cJSON_AddStringToObject(root, "claim_pin", config_manager_get_claim_pin());
+    cJSON_AddStringToObject(root, "firmware_version", "2.1.0");
+    char *str = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (str != NULL) {
+        esp_mqtt_client_publish(s_client, s_announce_topic, str, 0, 1, 0);
+        ESP_LOGI(TAG, "Published gateway announce to '%s' (IMEI=%s)", s_announce_topic, config_manager_get_imei());
+        cJSON_free(str);
+    }
+}
 
 static void on_wifi_connected(const gateway_event_t *evt)
 {
@@ -144,6 +169,12 @@ static void process_mqtt_message(const char *topic, const char *data)
         } else {
             ESP_LOGW(TAG, "Failed to parse schedule config JSON from %s", topic);
         }
+    } else if ((s_unclaim_sub_topic[0] != '\0' && strcmp(topic, s_unclaim_sub_topic) == 0) ||
+               strstr(topic, "/system/unclaim") != NULL) {
+        ESP_LOGW(TAG, "Received cloud unclaim on '%s': rotating Claim PIN and re-announcing", topic);
+        config_manager_rotate_claim_pin();
+        publish_gateway_announce();
+        event_bus_post(EVT_DISPLAY_UPDATE_REQUEST, NULL, 0, false);
     }
 }
 
@@ -169,10 +200,14 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
             s_clear_retained_sched_on_connect = false;
         }
 
-        // Subscribe topic lenh va schedule (FSD §4.6.4)
+        // Subscribe topic lenh, schedule va system/unclaim (FSD §4.6.4 & PA2)
         esp_mqtt_client_subscribe(s_client, s_cmd_sub_topic, 1);
         esp_mqtt_client_subscribe(s_client, s_sched_sub_topic, 1);
-        ESP_LOGI(TAG, "Subscribed to '%s' and '%s'", s_cmd_sub_topic, s_sched_sub_topic);
+        esp_mqtt_client_subscribe(s_client, s_unclaim_sub_topic, 1);
+        ESP_LOGI(TAG, "Subscribed to '%s', '%s', and '%s'",
+                 s_cmd_sub_topic, s_sched_sub_topic, s_unclaim_sub_topic);
+
+        publish_gateway_announce();
 
         event_bus_post(EVT_MQTT_CONNECTED, NULL, 0, false);
         break;
@@ -218,6 +253,11 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                         break;
                     }
                     s_rx_total_len = total_len;
+                } else if (total_len == 0 && s_rx_topic[0] != '\0' &&
+                           ((s_unclaim_sub_topic[0] != '\0' && strcmp(s_rx_topic, s_unclaim_sub_topic) == 0) ||
+                            strstr(s_rx_topic, "/system/unclaim") != NULL)) {
+                    process_mqtt_message(s_rx_topic, "{}");
+                    break;
                 } else if (total_len > 8192) {
                     ESP_LOGW(TAG, "MQTT payload too large (%d bytes > 8192), dropping", total_len);
                     break;
@@ -326,6 +366,8 @@ void mqtt_adapter_init(const char *broker_uri, const char *gateway_id, const cha
     snprintf(s_status_topic, sizeof(s_status_topic), "gateway/%s/status", s_gateway_id);
     snprintf(s_cmd_sub_topic, sizeof(s_cmd_sub_topic), "gateway/%s/device/+/command", s_gateway_id);
     snprintf(s_sched_sub_topic, sizeof(s_sched_sub_topic), "gateway/%s/config/schedule", s_gateway_id);
+    snprintf(s_unclaim_sub_topic, sizeof(s_unclaim_sub_topic), "gateway/%s/system/unclaim", s_gateway_id);
+    snprintf(s_announce_topic, sizeof(s_announce_topic), "gateway/%s/announce", s_gateway_id);
 
     esp_mqtt_client_config_t mqtt_cfg = {
         .broker = {

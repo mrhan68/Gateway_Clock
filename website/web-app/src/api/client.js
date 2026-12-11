@@ -21,11 +21,12 @@ const api = axios.create({
 // --- Gateway selection ---
 // In this simple MVP, one gateway is active. In a multi-user app,
 // this would be stored in auth context.
-let activeGateway = localStorage.getItem('activeGateway') || 'gw_smartclock_01'
+const storedGw = localStorage.getItem('activeGateway')
+let activeGateway = storedGw !== null ? storedGw : (localStorage.getItem('authToken') ? '' : 'gw_smartclock_01')
 
 export const setActiveGateway = (id) => {
-  activeGateway = id
-  localStorage.setItem('activeGateway', id)
+  activeGateway = id || ''
+  localStorage.setItem('activeGateway', activeGateway)
 }
 
 export const getActiveGateway = () => activeGateway
@@ -77,6 +78,7 @@ export const gatewaysAPI = {
   get: (id) => api.get(`/api/v1/gateways/${id}`),
   create: (payload) => api.post('/api/v1/gateways', payload),
   claim: (payload) => api.post('/api/v1/gateways/claim', payload),
+  unclaim: (gwId) => api.post(`/api/v1/gateways/${gwId}/unclaim`),
   update: (id, payload) => api.put(`/api/v1/gateways/${id}`, payload),
 }
 

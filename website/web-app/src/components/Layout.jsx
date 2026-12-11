@@ -25,6 +25,26 @@ const navItems = [
   { name: 'Settings', icon: Cog6ToothIcon, path: '/settings' },
 ]
 
+const CLAIM_ERROR_MESSAGES = {
+  GATEWAY_ALREADY_CLAIMED: 'This gateway is already claimed. Unclaim it first before pairing.',
+  CLAIM_PIN_INVALID: 'Invalid Pairing PIN. Verify the 6-character PIN on OLED Screen 3 or /api/status.',
+  GATEWAY_NOT_FOUND: 'Gateway not found for this IMEI. Ensure the device is online and provisioned.',
+}
+
+const isValidImei = (imei) => {
+  if (!/^\d{15}$/.test(imei)) return false
+  let sum = 0
+  for (let i = 0; i < 15; i++) {
+    let d = Number(imei[i])
+    if (i % 2 === 1) {
+      d *= 2
+      if (d >= 10) d -= 9
+    }
+    sum += d
+  }
+  return sum % 10 === 0
+}
+
 function Layout({ children }) {
   const navigate = useNavigate()
   const currentUser = authAPI.getUser()
@@ -61,8 +81,11 @@ function Layout({ children }) {
       const res = await gatewaysAPI.list()
       const gwList = res.data || []
       setGateways(gwList)
-      if (gwList.length > 0 && !currentGateway) {
+      if (gwList.length > 0 && (!currentGateway || !gwList.some((g) => g.id === currentGateway))) {
         setActiveGateway(gwList[0].id)
+        window.location.reload()
+      } else if (gwList.length === 0 && authAPI.isAuthenticated() && currentGateway) {
+        setActiveGateway('')
         window.location.reload()
       }
     } catch (err) {
@@ -83,13 +106,21 @@ function Layout({ children }) {
   const handleClaimGateway = async (e) => {
     e.preventDefault()
     setClaimError('')
-    const claimCode = e.target.claim_code.value.trim().toUpperCase()
+    const imei = e.target.imei.value.trim()
+    const claimPin = e.target.claim_pin.value.trim().toUpperCase()
     const name = e.target.gateway_name.value.trim()
-    if (!claimCode || !name) return
+    if (!isValidImei(imei)) {
+      setClaimError('Invalid IMEI. Must be 15 digits passing Luhn checksum (e.g. 869868958201881).')
+      return
+    }
+    if (claimPin.length !== 6 || !name) {
+      setClaimError('Please enter a 6-character Pairing PIN and Gateway Friendly Name.')
+      return
+    }
     setClaimLoading(true)
     try {
-      const res = await gatewaysAPI.claim({ claim_code: claimCode, name })
-      const newGwId = res.data?.gateway_id
+      const res = await gatewaysAPI.claim({ imei, claim_pin: claimPin, name })
+      const newGwId = res.data?.gateway_id || res.data?.id
       setShowGatewayModal(false)
       if (newGwId) {
         setActiveGateway(newGwId)
@@ -98,7 +129,11 @@ function Layout({ children }) {
       await loadGateways()
       window.location.reload()
     } catch (err) {
-      setClaimError(err.message || 'Failed to claim gateway. Verify the 6-character code from OLED.')
+      setClaimError(
+        CLAIM_ERROR_MESSAGES[err.code] ||
+          err.message ||
+          'Failed to pair gateway. Verify IMEI and Pairing PIN.',
+      )
     } finally {
       setClaimLoading(false)
     }
@@ -350,6 +385,9 @@ function Layout({ children }) {
                       <div className="truncate">
                         <div className="font-medium text-xs text-zinc-200">{gw.name}</div>
                         <div className="text-[11px] text-zinc-500 font-mono">{gw.id}</div>
+                        {gw.imei && (
+                          <div className="text-[10px] text-zinc-500/80 font-mono">IMEI: {gw.imei}</div>
+                        )}
                       </div>
                       <div className="flex items-center gap-2 flex-shrink-0">
                         <span
@@ -392,7 +430,7 @@ function Layout({ children }) {
                       : 'border-transparent text-zinc-400 hover:text-zinc-200'
                   }`}
                 >
-                  Claim via Code (OLED)
+                  Pair via IMEI + PIN
                 </button>
                 <button
                   type="button"
@@ -408,20 +446,35 @@ function Layout({ children }) {
               </div>
 
               {modalTab === 'claim' ? (
-                /* FSD §8.2 Claim Form */
+                /* PA2 IMEI + Pairing PIN Claim Form */
                 <form onSubmit={handleClaimGateway} className="space-y-3">
                   <div className="bg-zinc-950 border border-zinc-800 rounded-lg p-2.5 text-[11px] text-zinc-400">
-                    <span className="text-emerald-400 font-semibold">💡 OLED Handshake:</span> Read the 6-character code from Screen 3 on your Clock (e.g.{' '}
-                    <span className="font-mono text-zinc-200 font-bold">GW-9821A0</span>).
+                    <span className="text-emerald-400 font-semibold">💡 Device Pairing:</span> Read the 15-digit IMEI and 6-character Pairing PIN from OLED Screen 3 or the Gateway Local Web UI (<code className="font-mono text-zinc-200">/api/status</code>).
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-zinc-400 mb-1">
-                      Claim Code
+                      Device IMEI (15 digits)
                     </label>
                     <input
-                      name="claim_code"
+                      name="imei"
                       type="text"
-                      placeholder="e.g. GW-9821A0"
+                      inputMode="numeric"
+                      maxLength={15}
+                      placeholder="e.g. 869868958201881"
+                      spellCheck={false}
+                      className="w-full px-3 py-2 bg-zinc-950 border border-zinc-800 rounded-lg text-xs tracking-wider font-mono text-zinc-100 focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-400 mb-1">
+                      Pairing PIN (6 characters)
+                    </label>
+                    <input
+                      name="claim_pin"
+                      type="text"
+                      maxLength={6}
+                      placeholder="e.g. K7P9M2"
                       spellCheck={false}
                       className="w-full px-3 py-2 bg-zinc-950 border border-zinc-800 rounded-lg text-xs uppercase tracking-wider font-mono text-zinc-100 focus:outline-none focus:ring-1 focus:ring-emerald-500"
                       required
@@ -444,7 +497,7 @@ function Layout({ children }) {
                     disabled={claimLoading}
                     className="w-full py-2 bg-emerald-600 hover:bg-emerald-500 text-zinc-950 font-semibold rounded-lg text-xs disabled:opacity-50 transition-colors shadow-sm"
                   >
-                    {claimLoading ? 'Claiming Gateway…' : 'Pair Gateway'}
+                    {claimLoading ? 'Pairing Gateway…' : 'Pair Gateway'}
                   </button>
                 </form>
               ) : (

@@ -8,10 +8,11 @@ import {
   ArrowPathIcon,
   CheckCircleIcon,
   InformationCircleIcon,
+  ExclamationTriangleIcon,
 } from '@heroicons/react/24/outline'
 import StatusBadge from '../components/StatusBadge'
 import Toast from '../components/Toast'
-import { getActiveGateway, gatewaysAPI } from '../api/client'
+import { getActiveGateway, setActiveGateway, gatewaysAPI } from '../api/client'
 
 const COMMON_TIMEZONES = [
   'Asia/Ho_Chi_Minh',
@@ -28,6 +29,7 @@ function Settings() {
   const [gateway, setGateway] = useState(null)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
+  const [unclaiming, setUnclaiming] = useState(false)
   const [notification, setNotification] = useState(null)
   const [form, setForm] = useState({
     name: '',
@@ -76,6 +78,35 @@ function Settings() {
       setNotification({ type: 'error', message: err.message || 'Không thể lưu cài đặt Gateway' })
     } finally {
       setSaving(false)
+    }
+  }
+
+  const handleUnclaim = async () => {
+    if (
+      !window.confirm(
+        `Bạn có chắc chắn muốn hủy liên kết (Unclaim) Gateway "${gateway?.name || gatewayId}"? Thiết bị sẽ trở về trạng thái chưa ghép nối.`,
+      )
+    ) {
+      return
+    }
+    setUnclaiming(true)
+    try {
+      await gatewaysAPI.unclaim(gatewayId)
+      try {
+        const listRes = await gatewaysAPI.list()
+        const remaining = listRes.data || []
+        if (remaining.length > 0) {
+          setActiveGateway(remaining[0].id)
+        } else {
+          setActiveGateway('')
+        }
+      } catch {
+        setActiveGateway('')
+      }
+      window.location.reload()
+    } catch (err) {
+      setNotification({ type: 'error', message: err.message || 'Không thể hủy liên kết Gateway' })
+      setUnclaiming(false)
     }
   }
 
@@ -204,6 +235,23 @@ function Settings() {
                     <p className="text-xs font-mono text-zinc-400">
                       Định danh phần cứng: <span className="text-zinc-200">{gateway?.id}</span>
                     </p>
+                    {(gateway?.imei || gateway?.mac_address || gateway?.macAddress) && (
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 mt-1 text-[11px] font-mono text-zinc-400">
+                        {gateway?.imei && (
+                          <span>
+                            IMEI: <span className="text-zinc-200">{gateway.imei}</span>
+                          </span>
+                        )}
+                        {(gateway?.mac_address || gateway?.macAddress) && (
+                          <span>
+                            MAC:{' '}
+                            <span className="text-zinc-200">
+                              {gateway.mac_address || gateway.macAddress}
+                            </span>
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -386,6 +434,33 @@ function Settings() {
                   <span>Kênh OTA sẽ kích hoạt khi có tệp nhị phân <code className="text-zinc-400 font-mono">firmware.bin</code> ký điện tử.</span>
                 </div>
               </div>
+            </div>
+          </div>
+
+          {/* Danger Zone / Ownership */}
+          <div className="bg-dark-900 border border-rose-500/30 rounded-xl p-6 shadow-sm">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <div className="p-2 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-400 flex-shrink-0">
+                  <ExclamationTriangleIcon className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-semibold text-zinc-100">
+                    Danger Zone — Ownership
+                  </h3>
+                  <p className="text-xs text-zinc-400 mt-1">
+                    Hủy liên kết Gateway này khỏi tài khoản của bạn để ghép nối lại với tài khoản khác.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleUnclaim}
+                disabled={unclaiming}
+                className="self-start sm:self-center px-4 py-2 bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/40 rounded-lg text-xs font-semibold transition-colors disabled:opacity-50 whitespace-nowrap"
+              >
+                {unclaiming ? 'Unclaiming…' : 'Unclaim Gateway'}
+              </button>
             </div>
           </div>
         </div>

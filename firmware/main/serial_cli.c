@@ -69,6 +69,7 @@ static void print_help(void)
     printf("  mqtt status                          - Show MQTT broker connection status\n");
     printf("  mqtt pub <topic_suffix> <payload>    - Publish message to MQTT broker\n");
     printf("  config show                          - Print active configuration\n");
+    printf("  config reset-pin                     - Rotate 6-character Cloud Pairing Claim PIN\n");
     printf("  config import <file>                 - Import config JSON file (e.g. /sdcard/config.json)\n");
     printf("  config set wifi <ssid> <pass>        - Save Wi-Fi SSID and password to NVS\n");
     printf("  config set mqtt <uri> [interval_s]   - Save MQTT Broker URI and publish interval\n");
@@ -226,6 +227,33 @@ static void handle_command(char *cmd_line)
         }
     } else if (strcmp(cmd_line, "config show") == 0) {
         config_manager_print();
+    } else if (strcmp(cmd_line, "config reset-pin") == 0) {
+        esp_err_t err = config_manager_rotate_claim_pin();
+        if (err == ESP_OK) {
+            printf("OK: Claim PIN rotated -> Device IMEI: %s | Claim PIN: %s\n",
+                   config_manager_get_imei(), config_manager_get_claim_pin());
+            event_bus_post(EVT_DISPLAY_UPDATE_REQUEST, NULL, 0, false);
+            if (mqtt_adapter_is_connected()) {
+                const gateway_config_t *cfg = config_manager_get();
+                cJSON *ann = cJSON_CreateObject();
+                if (ann != NULL) {
+                    cJSON_AddStringToObject(ann, "gateway_id",
+                                            (cfg && cfg->gateway_id[0]) ? cfg->gateway_id : "gw_smartclock_01");
+                    cJSON_AddStringToObject(ann, "imei", config_manager_get_imei());
+                    cJSON_AddStringToObject(ann, "mac_address", config_manager_get_mac_str());
+                    cJSON_AddStringToObject(ann, "claim_pin", config_manager_get_claim_pin());
+                    cJSON_AddStringToObject(ann, "firmware_version", "2.1.0");
+                    char *str = cJSON_PrintUnformatted(ann);
+                    cJSON_Delete(ann);
+                    if (str != NULL) {
+                        mqtt_adapter_publish("announce", str);
+                        cJSON_free(str);
+                    }
+                }
+            }
+        } else {
+            printf("Error: Failed to rotate Claim PIN (%s / 0x%x).\n", esp_err_to_name(err), err);
+        }
     } else if (strncmp(cmd_line, "config import", 13) == 0) {
         char path[128] = "/sdcard/config.json";
         if (strlen(cmd_line) > 14) {

@@ -445,13 +445,19 @@ void display_render(void)
                 }
 
                 case DISPLAY_SCREEN_PROVISIONING: {
-                    ssd1327_draw_string(14, 6, "WI-FI SETUP", 0xF, 1);
-                    ssd1327_draw_hline(0, 18, 128, 0x6);
-                    ssd1327_draw_string(6, 32, "AP: SmartClock-Setup", 0xE, 1);
-                    ssd1327_draw_string(6, 52, "IP: 192.168.4.1", 0xF, 1);
-                    ssd1327_draw_hline(0, 74, 128, 0x4);
-                    ssd1327_draw_string(6, 88, "Connect & setup via", 0xA, 1);
-                    ssd1327_draw_string(6, 104, "192.168.4.1 portal", 0x8, 1);
+                    char line_buf[24];
+                    ssd1327_draw_string(28, 4, "WI-FI SETUP", 0xF, 1);
+                    ssd1327_draw_hline(0, 15, 128, 0x6);
+                    ssd1327_draw_string(2, 22, "AP: SmartClock-Setup", 0xE, 1);
+                    ssd1327_draw_string(2, 36, "IP: 192.168.4.1", 0xF, 1);
+                    ssd1327_draw_hline(0, 50, 128, 0x4);
+                    snprintf(line_buf, sizeof(line_buf), "IMEI: %s", config_manager_get_imei());
+                    ssd1327_draw_string(2, 58, line_buf, 0xE, 1);
+                    snprintf(line_buf, sizeof(line_buf), "PIN: %s", config_manager_get_claim_pin());
+                    ssd1327_draw_string(2, 74, line_buf, 0xF, 1);
+                    ssd1327_draw_hline(0, 90, 128, 0x4);
+                    ssd1327_draw_string(2, 98, "Portal: 192.168.4.1", 0xA, 1);
+                    ssd1327_draw_string(2, 112, "[SCREEN 3/4]", 0x8, 1);
                     break;
                 }
 
@@ -543,6 +549,8 @@ void display_render(void)
             printf("│ Tiêu đề    : WI-FI SETUP                     │\n");
             printf("│ SoftAP SSID: SmartClock-Setup                │\n");
             printf("│ IP truy cập: 192.168.4.1                     │\n");
+            printf("│ IMEI       : %-31s │\n", config_manager_get_imei());
+            printf("│ PIN        : %-31s │\n", config_manager_get_claim_pin());
             printf("│ Trạng thái : ◐ AP (Đang chờ cấu hình)        │\n");
             printf("└──────────────────────────────────────────────┘\n");
             break;

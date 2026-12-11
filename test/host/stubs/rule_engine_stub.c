@@ -1,5 +1,6 @@
 #include "esp_stubs.h"
 #include "event_bus.h"
+#include "cJSON.h"
 
 const char *TAG = "RULE";
 
@@ -8,13 +9,69 @@ int g_mock_rule_action_count = 0;
 rule_action_request_t g_mock_last_rule_action;
 static gateway_event_handler_t s_registered_handlers[32] = {0};
 
-// Mock NVS
+// Mock NVS (supports in-memory claim_pin for PA2 host tests)
 nvs_handle_t s_nvs_handle = 1;
-int nvs_open(const char* name, int mode, nvs_handle_t *out) { *out = 1; return 0; }
-int nvs_get_str(nvs_handle_t handle, const char* key, char* out, size_t *len) { return -1; }
+char g_mock_nvs_claim_pin[32] = {0};
+bool g_mock_nvs_has_claim_pin = false;
+
+int nvs_flash_init(void) { return 0; }
+int nvs_flash_erase(void) { g_mock_nvs_has_claim_pin = false; g_mock_nvs_claim_pin[0] = '\0'; return 0; }
+int nvs_open(const char* name, int mode, nvs_handle_t *out) { (void)name; (void)mode; *out = 1; return 0; }
+void nvs_close(nvs_handle_t handle) { (void)handle; }
+int nvs_get_str(nvs_handle_t handle, const char* key, char* out, size_t *len) {
+    (void)handle;
+    if (key && strcmp(key, "claim_pin") == 0 && g_mock_nvs_has_claim_pin) {
+        size_t slen = strlen(g_mock_nvs_claim_pin) + 1;
+        if (out && len && *len >= slen) {
+            memcpy(out, g_mock_nvs_claim_pin, slen);
+            *len = slen;
+            return 0;
+        }
+    }
+    return -1;
+}
+int nvs_set_str(nvs_handle_t handle, const char* key, const char* val) {
+    (void)handle;
+    if (key && strcmp(key, "claim_pin") == 0 && val) {
+        strncpy(g_mock_nvs_claim_pin, val, sizeof(g_mock_nvs_claim_pin) - 1);
+        g_mock_nvs_claim_pin[sizeof(g_mock_nvs_claim_pin) - 1] = '\0';
+        g_mock_nvs_has_claim_pin = true;
+    }
+    return 0;
+}
+int nvs_get_u8(nvs_handle_t handle, const char* key, uint8_t *out) { (void)handle; (void)key; (void)out; return -1; }
+int nvs_set_u8(nvs_handle_t handle, const char* key, uint8_t val) { (void)handle; (void)key; (void)val; return 0; }
+int nvs_get_u16(nvs_handle_t handle, const char* key, uint16_t *out) { (void)handle; (void)key; (void)out; return -1; }
+int nvs_set_u16(nvs_handle_t handle, const char* key, uint16_t val) { (void)handle; (void)key; (void)val; return 0; }
+int nvs_erase_key(nvs_handle_t handle, const char* key) {
+    (void)handle;
+    if (key && strcmp(key, "claim_pin") == 0) {
+        g_mock_nvs_has_claim_pin = false;
+        g_mock_nvs_claim_pin[0] = '\0';
+    }
+    return 0;
+}
+int nvs_erase_all(nvs_handle_t handle) { (void)handle; return 0; }
 int nvs_get_blob(nvs_handle_t handle, const char* key, void* out, size_t *len) { return -1; }
 int nvs_set_blob(nvs_handle_t handle, const char* key, const void* val, size_t len) { return 0; }
 int nvs_commit(nvs_handle_t handle) { return 0; }
+
+// Mock eFuse MAC, PRNG, and BLE sync for config_manager.c
+uint8_t g_mock_efuse_mac[6] = {0x30, 0x30, 0xF9, 0x1A, 0x65, 0x9C};
+esp_err_t esp_efuse_mac_get_default(uint8_t *mac) {
+    if (mac) memcpy(mac, g_mock_efuse_mac, 6);
+    return 0;
+}
+static uint32_t s_mock_prng = 0xA5A55A5AU;
+uint32_t esp_random(void) {
+    uint32_t x = s_mock_prng;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    s_mock_prng = x;
+    return x;
+}
+void ble_adapter_sync_devices_from_json(const cJSON *devices_arr) { (void)devices_arr; }
 
 // Mock Event Bus
 BaseType_t event_bus_post(gateway_event_code_t code, void *data, size_t len, bool from_isr) {

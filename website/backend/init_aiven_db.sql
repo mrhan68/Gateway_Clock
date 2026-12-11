@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS "Gateway" (
     "timezone" VARCHAR(64),
     "claimCode" VARCHAR(16),
     "claimExpiresAt" TIMESTAMP(6),
+    "imei" VARCHAR(20),
     "macAddress" VARCHAR(18),
     "createdAt" TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updatedAt" TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -139,6 +140,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS "User_email_key" ON "User"("email");
 CREATE INDEX IF NOT EXISTS "Gateway_userId_idx" ON "Gateway"("userId");
 CREATE INDEX IF NOT EXISTS "Gateway_status_idx" ON "Gateway"("status");
 CREATE INDEX IF NOT EXISTS "Gateway_claimCode_idx" ON "Gateway"("claimCode");
+CREATE UNIQUE INDEX IF NOT EXISTS "Gateway_imei_key" ON "Gateway"("imei");
 CREATE INDEX IF NOT EXISTS "Device_gatewayId_idx" ON "Device"("gatewayId");
 CREATE INDEX IF NOT EXISTS "Device_status_idx" ON "Device"("status");
 CREATE UNIQUE INDEX IF NOT EXISTS "Device_gatewayId_deviceId_key" ON "Device"("gatewayId", "deviceId");

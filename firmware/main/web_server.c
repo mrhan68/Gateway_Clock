@@ -99,6 +99,10 @@ static const char SET_PASSWORD_HTML[] =
 "<body><div class='card'>"
 "<h2>⚙️ Cài Đặt Wi-Fi & Mật Khẩu</h2>"
 "<p class='desc'>Chọn mạng Wi-Fi nhà bạn để Gateway kết nối Internet và đặt mật khẩu bảo vệ thiết bị.</p>"
+"<div style='background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:10px 12px;margin-bottom:14px;font-size:12px;line-height:1.6;'>"
+"<div><strong>Device IMEI:</strong> <code id='setup-imei' style='color:#58a6ff;'>--</code></div>"
+"<div><strong>Pairing PIN:</strong> <code id='setup-pin' style='color:#3fb950;letter-spacing:1px;'>--</code></div>"
+"</div>"
 "<form id='setup-form' onsubmit='submitSetup(event)'>"
 "<div id='err-msg' class='error'></div>"
 "<div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;'>"
@@ -179,6 +183,10 @@ static const char SET_PASSWORD_HTML[] =
 "    alert('Đã gửi cấu hình! Thiết bị đang kết nối Wi-Fi...');"
 "  });"
 "}"
+"fetch('/api/status').then(r => r.json()).then(d => {"
+"  if (d.imei) document.getElementById('setup-imei').innerText = d.imei;"
+"  if (d.claim_pin) document.getElementById('setup-pin').innerText = d.claim_pin;"
+"}).catch(() => {});"
 "fetchScan(false);"
 "</script></body></html>";
 
@@ -249,6 +257,14 @@ static const char DASHBOARD_HTML[] =
 "<button class='tab-btn' onclick='switchTab(\"tab-system\", this)'>⚙️ Hệ Thống</button>"
 "</div>"
 "<div id='tab-wifi' class='tab-content active'>"
+"<div class='card' style='margin-bottom:16px;'>"
+"<div class='card-title'><span>Định Danh &amp; Ghép Nối Cloud (IMEI + PIN)</span><span class='badge blue'>Cloud Pair</span></div>"
+"<div style='font-size:14px;line-height:1.8;'>"
+"<div><strong>Device IMEI:</strong> <code id='gw-imei' style='color:#58a6ff;font-size:15px;'>--</code></div>"
+"<div><strong>Pairing PIN:</strong> <code id='gw-pin' style='color:#3fb950;font-size:15px;letter-spacing:1px;'>--</code></div>"
+"<div><strong>MAC Address:</strong> <code id='gw-mac' style='color:#8b949e;'>--</code></div>"
+"</div>"
+"</div>"
 "<div class='card' style='margin-bottom:16px;'>"
 "<div class='card-title'><span>Mạng Đang Hoạt Động</span><span id='active-status-badge' class='badge orange'>Đang ngắt</span></div>"
 "<div style='font-size:15px;line-height:1.6;'>"
@@ -412,6 +428,9 @@ static const char DASHBOARD_HTML[] =
 "}"
 "function fetchStatus() {"
 "  fetch('/api/status').then(r => r.json()).then(d => {"
+"    if (d.imei) document.getElementById('gw-imei').innerText = d.imei;"
+"    if (d.claim_pin) document.getElementById('gw-pin').innerText = d.claim_pin;"
+"    if (d.mac_address) document.getElementById('gw-mac').innerText = d.mac_address;"
 "    if (d.time) document.getElementById('clock-badge').innerText = d.time;"
 "    if (d.uptime_s !== undefined) {"
 "      var m = Math.floor(d.uptime_s / 60); var s = d.uptime_s % 60;"
@@ -789,6 +808,9 @@ static esp_err_t get_status_handler(httpd_req_t *req)
 
     cJSON_AddStringToObject(root, "gateway_id",
                             (cfg && cfg->gateway_id[0] != '\0') ? cfg->gateway_id : "gw_smartclock_01");
+    cJSON_AddStringToObject(root, "imei", config_manager_get_imei());
+    cJSON_AddStringToObject(root, "mac_address", config_manager_get_mac_str());
+    cJSON_AddStringToObject(root, "claim_pin", config_manager_get_claim_pin());
     cJSON_AddNumberToObject(root, "uptime_s", (double)uptime_s);
     cJSON_AddNumberToObject(root, "free_heap", free_heap);
     cJSON_AddStringToObject(root, "ip", wifi_provisioning_get_ip());

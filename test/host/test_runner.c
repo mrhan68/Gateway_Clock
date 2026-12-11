@@ -62,6 +62,9 @@ int main(int argc, char **argv) {
     printf("\n--- [Suite 5: Real Rule Engine Hysteresis, Cooldown & Multi-Metric] ---\n");
     run_rule_engine_tests();
 
+    printf("\n--- [Suite 6: PA2 Deterministic Luhn IMEI & Pairing Claim PIN] ---\n");
+    run_config_imei_tests();
+
     printf("\n=====================================================\n");
     if (g_tests_failed == 0) {
         printf(" ALL TESTS PASSED (%d/%d tests successful)\n", g_tests_run, g_tests_run);

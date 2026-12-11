@@ -1,7 +1,24 @@
 const express = require('express');
 const router = express.Router();
+const rateLimit = require('express-rate-limit');
 const { body, validationResult } = require('express-validator');
 const gatewayController = require('../controllers/gatewayController');
+const { isValidImei } = require('../mqtt/broker');
+
+const claimLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: () => process.env.NODE_ENV === 'test',
+  message: {
+    error: {
+      code: 'RATE_LIMIT_EXCEEDED',
+      message: 'Too many claim attempts, please try again later.',
+      status: 429
+    }
+  }
+});
 
 // GET /gateways — list all gateways
 router.get('/', gatewayController.listGateways);
@@ -33,16 +50,30 @@ router.post('/register-claim', [
   }
 ], gatewayController.registerClaim);
 
-// POST /gateways/claim — User claims gateway from Web App (FSD §8.2)
-router.post('/claim', [
-  body('claim_code').trim().isLength({ min: 4, max: 16 }),
-  body('name').trim().isLength({ min: 1, max: 64 }),
+// POST /gateways/claim — User claims gateway from Web App (PA2: IMEI + 6-char Pairing PIN)
+router.post('/claim', claimLimiter, [
+  body('imei').trim().custom((val) => isValidImei(val)).withMessage('Valid 15-digit Luhn IMEI is required'),
+  body('claim_pin').optional().isString().trim().notEmpty(),
+  body('claim_code').optional().isString().trim().notEmpty(),
+  body('name').optional({ checkFalsy: true }).trim().isLength({ min: 1, max: 64 }),
   (req, res, next) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) return next(errors);
+    if (!req.body.claim_pin && !req.body.claim_code) {
+      return res.status(400).json({
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: 'Pairing PIN is required',
+          status: 400
+        }
+      });
+    }
     next();
   }
 ], gatewayController.claimGateway);
+
+// POST /gateways/{gateway_id}/unclaim — Owner unclaims gateway
+router.post('/:gateway_id/unclaim', gatewayController.unclaimGateway);
 
 // GET /gateways/{gateway_id}
 router.get('/:gateway_id', gatewayController.getGateway);

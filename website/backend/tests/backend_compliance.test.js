@@ -30,9 +30,11 @@ jest.mock('../src/middleware/auth', () => ({
 jest.mock('@prisma/client', () => {
   const mockGateway = {
     id: 'gw_a1b2c3d4',
+    userId: null,
     name: 'Đồng hồ Test',
+    imei: '869868925433880',
     status: 'unclaimed',
-    claimCode: 'GW-123456',
+    claimCode: 'K7P9M2',
     claimExpiresAt: new Date(Date.now() + 86400000),
     macAddress: 'AA:BB:CC:DD:EE:FF',
     createdAt: new Date(),
@@ -195,7 +197,7 @@ describe('FSD Backend Compliance Tests', () => {
       expect(res.body.status).toBeDefined();
     });
 
-    test('POST /api/v1/gateways/claim validates required claim_code and name', async () => {
+    test('POST /api/v1/gateways/claim validates required imei and claim_pin', async () => {
       const res = await request(app)
         .post('/api/v1/gateways/claim')
         .send({});
@@ -209,7 +211,8 @@ describe('FSD Backend Compliance Tests', () => {
       const res = await request(app)
         .post('/api/v1/gateways/claim')
         .send({
-          claim_code: 'GW-9821A0',
+          imei: '869868925433880',
+          claim_pin: 'K7P9M2',
           name: 'Đồng hồ Phòng Khách'
         });
 

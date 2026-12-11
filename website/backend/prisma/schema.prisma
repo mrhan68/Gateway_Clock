@@ -26,6 +26,7 @@ model Gateway {
   timezone        String?          @db.VarChar(64)
   claimCode       String?          @db.VarChar(16)
   claimExpiresAt  DateTime?        @db.Timestamp(6)
+  imei            String?          @unique @db.VarChar(20)
   macAddress      String?          @db.VarChar(18)
   createdAt       DateTime         @default(now()) @db.Timestamp(6)
   updatedAt       DateTime         @updatedAt @db.Timestamp(6)

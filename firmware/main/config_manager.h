@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -111,6 +112,31 @@ esp_err_t config_manager_save(void);
  * @brief In cấu hình hiện tại ra Serial Console
  */
 void config_manager_print(void);
+
+/**
+ * @brief Tính toán mã IMEI 15 chữ số chuẩn Luhn từ địa chỉ MAC 6 byte (PA2)
+ */
+void config_manager_compute_imei(const uint8_t mac[6], char *out_imei, size_t out_len);
+
+/**
+ * @brief Lấy mã IMEI 15 chữ số của thiết bị (từ factory eFuse MAC)
+ */
+const char *config_manager_get_imei(void);
+
+/**
+ * @brief Lấy chuỗi địa chỉ MAC gốc dạng "XX:XX:XX:XX:XX:XX" (in hoa)
+ */
+const char *config_manager_get_mac_str(void);
+
+/**
+ * @brief Lấy mã Pairing PIN 6 ký tự hiện tại (Proof of Possession)
+ */
+const char *config_manager_get_claim_pin(void);
+
+/**
+ * @brief Xoay (tạo mới) mã Pairing PIN 6 ký tự và lưu vào NVS
+ */
+esp_err_t config_manager_rotate_claim_pin(void);
 
 #ifdef __cplusplus
 }
