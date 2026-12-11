@@ -6,7 +6,7 @@ services:
     region: singapore
     plan: free
     buildCommand: npm ci && npx prisma generate
-    startCommand: npx prisma db push && npm start
+    startCommand: npx prisma db push --accept-data-loss && npm start
     healthCheckPath: /health
     envVars:
       - key: NODE_ENV
