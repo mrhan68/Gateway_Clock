@@ -7,7 +7,6 @@
 #include "esp_timer.h"
 #include "driver/gpio.h"
 #include "driver/i2c.h"
-#include "driver/ledc.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -27,11 +26,6 @@ static const char *TAG = "DISPLAY";
 #define NOTIFY_BTN_BOOT         (1 << 0)
 #define NOTIFY_BTN_SCREEN       (1 << 1)
 
-// LEDC PWM Buzzer cấu hình
-#define BUZZER_LEDC_TIMER       LEDC_TIMER_0
-#define BUZZER_LEDC_MODE        LEDC_LOW_SPEED_MODE
-#define BUZZER_LEDC_CHANNEL     LEDC_CHANNEL_0
-#define BUZZER_FREQ_HZ          2000
 #define BUZZER_AUTO_OFF_SEC     60
 
 // SSD1327 128x128 4-bit Grayscale Framebuffer (64 bytes/row, 128 rows = 8192 bytes)
@@ -218,17 +212,15 @@ static void ssd1327_flush(void)
 
 static void buzzer_start(void)
 {
-    ledc_set_duty(BUZZER_LEDC_MODE, BUZZER_LEDC_CHANNEL, 512); // 50% duty
-    ledc_update_duty(BUZZER_LEDC_MODE, BUZZER_LEDC_CHANNEL);
+    gpio_set_level(DISPLAY_BUZZER_GPIO, DISPLAY_BUZZER_ACTIVE_LEVEL);
     s_buzzer_sounding = true;
     s_buzzer_start_time = esp_timer_get_time() / 1000000ULL;
-    ESP_LOGI(TAG, "Buzzer ON (Auto-off timeout: %d s)", BUZZER_AUTO_OFF_SEC);
+    ESP_LOGI(TAG, "Buzzer ON (Active-Low GPIO %d, Auto-off timeout: %d s)", DISPLAY_BUZZER_GPIO, BUZZER_AUTO_OFF_SEC);
 }
 
 static void buzzer_stop(void)
 {
-    ledc_set_duty(BUZZER_LEDC_MODE, BUZZER_LEDC_CHANNEL, 0);
-    ledc_update_duty(BUZZER_LEDC_MODE, BUZZER_LEDC_CHANNEL);
+    gpio_set_level(DISPLAY_BUZZER_GPIO, !DISPLAY_BUZZER_ACTIVE_LEVEL);
     s_buzzer_sounding = false;
     s_buzzer_start_time = 0;
 }
@@ -834,26 +826,16 @@ void display_init(void)
         s_display_mutex = xSemaphoreCreateMutex();
     }
 
-    // 1. Khởi tạo Buzzer PWM qua LEDC Timer
-    ledc_timer_config_t timer_conf = {
-        .speed_mode = BUZZER_LEDC_MODE,
-        .duty_resolution = LEDC_TIMER_10_BIT,
-        .timer_num = BUZZER_LEDC_TIMER,
-        .freq_hz = BUZZER_FREQ_HZ,
-        .clk_cfg = LEDC_AUTO_CLK
+    // 1. Khởi tạo Buzzer Digital Active-Low (HIGH = Tắt, LOW = Kêu)
+    gpio_set_level(DISPLAY_BUZZER_GPIO, !DISPLAY_BUZZER_ACTIVE_LEVEL);
+    gpio_config_t buz_conf = {
+        .pin_bit_mask = (1ULL << DISPLAY_BUZZER_GPIO),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
     };
-    ledc_timer_config(&timer_conf);
-
-    ledc_channel_config_t ch_conf = {
-        .gpio_num = DISPLAY_BUZZER_GPIO,
-        .speed_mode = BUZZER_LEDC_MODE,
-        .channel = BUZZER_LEDC_CHANNEL,
-        .intr_type = LEDC_INTR_DISABLE,
-        .timer_sel = BUZZER_LEDC_TIMER,
-        .duty = 0,
-        .hpoint = 0
-    };
-    ledc_channel_config(&ch_conf);
+    gpio_config(&buz_conf);
     buzzer_stop();
 
     // 2. Khởi tạo Nút bấm GPIO 0 & 4 (Pull-up, ngắt cạnh xuống)
