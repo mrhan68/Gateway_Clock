@@ -700,24 +700,27 @@ static void display_task(void *pvParameters)
                 }
             }
 
-            // 2. Xử lý Nút 2 (BTN_SCREEN_NEXT, GPIO 4)
+            // 2. Xử lý Nút 2 (BTN_SCREEN_NEXT, GPIO 4 - High-level active)
             if ((notify_val & NOTIFY_BTN_SCREEN) && (now_ms - last_btn_screen_time > 200)) {
-                last_btn_screen_time = now_ms;
-                if (s_alarm_active) {
-                    // Khi chuông đang kêu: Nhấn nhanh (<500ms) -> TẮT CHUÔNG NGAY (DISMISS, FSD §4.9.4 & M13)
-                    ESP_LOGI(TAG, "Button 2 pressed during alarm -> DISMISS ALARM IMMEDIATELY");
-                    display_stop_alarm();
-                    event_bus_post(EVT_BUTTON_ALARM_STOP, NULL, 0, false);
-                    rendered_this_tick = true;
-                } else {
-                    // Khi bình thường: Gửi EVT_BUTTON_SCREEN_NEXT (on_screen_next tăng đúng +1 trang mod DISPLAY_NORMAL_SCREEN_COUNT)
-                    if (event_bus_post(EVT_BUTTON_SCREEN_NEXT, NULL, 0, false) != pdTRUE) {
-                        display_screen_index_t next = advance_normal_screen();
-                        display_render();
-                        ESP_LOGI(TAG, "Button 2 pressed -> Switched to Screen #%d (%d/%d)",
-                                 next, (int)next + 1, DISPLAY_NORMAL_SCREEN_COUNT);
+                vTaskDelay(pdMS_TO_TICKS(25));
+                if (gpio_get_level(DISPLAY_BTN_SCREEN_GPIO) == 1) {
+                    last_btn_screen_time = esp_timer_get_time() / 1000ULL;
+                    if (s_alarm_active) {
+                        // Khi chuông đang kêu: Nhấn nhanh (<500ms) -> TẮT CHUÔNG NGAY (DISMISS, FSD §4.9.4 & M13)
+                        ESP_LOGI(TAG, "Button 2 pressed during alarm -> DISMISS ALARM IMMEDIATELY");
+                        display_stop_alarm();
+                        event_bus_post(EVT_BUTTON_ALARM_STOP, NULL, 0, false);
+                        rendered_this_tick = true;
+                    } else {
+                        // Khi bình thường: Gửi EVT_BUTTON_SCREEN_NEXT (on_screen_next tăng đúng +1 trang mod DISPLAY_NORMAL_SCREEN_COUNT)
+                        if (event_bus_post(EVT_BUTTON_SCREEN_NEXT, NULL, 0, false) != pdTRUE) {
+                            display_screen_index_t next = advance_normal_screen();
+                            display_render();
+                            ESP_LOGI(TAG, "Button 2 pressed -> Switched to Screen #%d (%d/%d)",
+                                     next, (int)next + 1, DISPLAY_NORMAL_SCREEN_COUNT);
+                        }
+                        rendered_this_tick = true;
                     }
-                    rendered_this_tick = true;
                 }
             }
         }
@@ -838,15 +841,25 @@ void display_init(void)
     gpio_config(&buz_conf);
     buzzer_stop();
 
-    // 2. Khởi tạo Nút bấm GPIO 0 & 4 (Pull-up, ngắt cạnh xuống)
-    gpio_config_t btn_conf = {
-        .pin_bit_mask = (1ULL << DISPLAY_BTN_BOOT_GPIO) | (1ULL << DISPLAY_BTN_SCREEN_GPIO),
+    // 2a. Khởi tạo Nút BOOT GPIO 0 (Pull-up, ngắt cạnh xuống - Active-Low)
+    gpio_config_t btn_boot_conf = {
+        .pin_bit_mask = (1ULL << DISPLAY_BTN_BOOT_GPIO),
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_NEGEDGE,
     };
-    gpio_config(&btn_conf);
+    gpio_config(&btn_boot_conf);
+
+    // 2b. Khởi tạo Nút Screen GPIO 4 (Pull-down, ngắt cạnh lên - Active-High)
+    gpio_config_t btn_screen_conf = {
+        .pin_bit_mask = (1ULL << DISPLAY_BTN_SCREEN_GPIO),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_ENABLE,
+        .intr_type = GPIO_INTR_POSEDGE,
+    };
+    gpio_config(&btn_screen_conf);
 
     gpio_install_isr_service(0);
     gpio_isr_handler_add(DISPLAY_BTN_BOOT_GPIO, gpio_button_isr_handler, (void *)DISPLAY_BTN_BOOT_GPIO);
