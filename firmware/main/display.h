@@ -25,12 +25,15 @@ extern "C" {
 
 // Danh mục các trang màn hình luân phiên (FSD §4.9.3 & DI-07)
 typedef enum {
-    DISPLAY_SCREEN_CLOCK_TEMP = 0,
-    DISPLAY_SCREEN_UPCOMING_EVENT,
-    DISPLAY_SCREEN_DEVICE_STATUS,
-    DISPLAY_SCREEN_PROVISIONING,
+    DISPLAY_SCREEN_CLOCK_TEMP = 0,     // 1/4: Clock & Temp/Hum
+    DISPLAY_SCREEN_UPCOMING_EVENT,     // 2/4: Upcoming Schedules
+    DISPLAY_SCREEN_DEVICE_STATUS,      // 3/4: Relay Status R1..R4
+    DISPLAY_SCREEN_PAIRING_INFO,       // 4/4: Dedicated Cloud Pairing (IMEI + PIN)
+    DISPLAY_SCREEN_PROVISIONING,       // Special SoftAP Wi-Fi Setup screen (not in normal cycle)
     DISPLAY_SCREEN_COUNT
 } display_screen_index_t;
+
+#define DISPLAY_NORMAL_SCREEN_COUNT 4
 
 /**
  * @brief Khởi tạo hệ thống hiển thị OLED, Buzzer và Nút bấm (FSD §4.9 & KPI-BOOT-01)
@@ -44,7 +47,7 @@ void display_init(void);
 void display_render(void);
 
 /**
- * @brief Chuyển sang màn hình cụ thể (0..2)
+ * @brief Chuyển sang màn hình cụ thể (0..DISPLAY_SCREEN_COUNT-1, hoặc >=DISPLAY_SCREEN_COUNT để chuyển trang kế tiếp 1/4..4/4)
  */
 void display_set_screen(uint8_t screen_index);
 

@@ -295,12 +295,27 @@ bool display_is_alarm_active(void)
     return s_alarm_active;
 }
 
+static display_screen_index_t advance_normal_screen(void)
+{
+    if (s_display_mutex != NULL) xSemaphoreTake(s_display_mutex, portMAX_DELAY);
+    if (s_current_screen >= DISPLAY_NORMAL_SCREEN_COUNT) {
+        s_current_screen = DISPLAY_SCREEN_CLOCK_TEMP;
+    } else {
+        s_current_screen = (display_screen_index_t)((s_current_screen + 1) % DISPLAY_NORMAL_SCREEN_COUNT);
+    }
+    display_screen_index_t next = s_current_screen;
+    if (s_display_mutex != NULL) xSemaphoreGive(s_display_mutex);
+    return next;
+}
+
 void display_set_screen(uint8_t screen_index)
 {
     if (screen_index < DISPLAY_SCREEN_COUNT) {
+        if (s_display_mutex != NULL) xSemaphoreTake(s_display_mutex, portMAX_DELAY);
         s_current_screen = (display_screen_index_t)screen_index;
+        if (s_display_mutex != NULL) xSemaphoreGive(s_display_mutex);
     } else {
-        s_current_screen = (display_screen_index_t)((s_current_screen + 1) % 3);
+        advance_normal_screen();
     }
     display_render();
 }
@@ -384,15 +399,16 @@ void display_render(void)
                         ssd1327_draw_string(8, 72, "Humi: --.- %", 0x7, 1);
                     }
 
-                    // Thanh trạng thái dưới cùng
-                    ssd1327_draw_hline(0, 94, 128, 0x5);
+                    // Thanh trạng thái dưới cùng & chỉ số trang [SCREEN 1/4]
+                    ssd1327_draw_hline(0, 88, 128, 0x5);
                     if (s_snooze_until_epoch > now_epoch) {
-                        char snz[32];
+                        char snz[24];
                         snprintf(snz, sizeof(snz), "SNOOZE: %lus", (unsigned long)(s_snooze_until_epoch - now_epoch));
-                        ssd1327_draw_string(8, 106, snz, 0xD, 1);
+                        ssd1327_draw_string(6, 94, snz, 0xD, 1);
                     } else {
-                        ssd1327_draw_string(8, 106, "SMART CLOCK EDGE", 0x9, 1);
+                        ssd1327_draw_string(6, 94, "SMART CLOCK EDGE", 0x9, 1);
                     }
+                    ssd1327_draw_string(6, 108, "[SCREEN 1/4]", 0x8, 1);
                     break;
                 }
 
@@ -419,7 +435,7 @@ void display_render(void)
                         }
                     }
                     ssd1327_draw_hline(0, 98, 128, 0x4);
-                    ssd1327_draw_string(6, 108, "[SCREEN 1/3]", 0x8, 1);
+                    ssd1327_draw_string(6, 108, "[SCREEN 2/4]", 0x8, 1);
                     break;
                 }
 
@@ -440,7 +456,32 @@ void display_render(void)
                     snprintf(buf, sizeof(buf), "R4 Aux:  %s", r4 ? "ON " : "OFF");
                     ssd1327_draw_string(6, 80, buf, r4 ? 0xF : 0x7, 1);
                     ssd1327_draw_hline(0, 98, 128, 0x4);
-                    ssd1327_draw_string(6, 108, "[SCREEN 2/4]", 0x8, 1);
+                    ssd1327_draw_string(6, 108, "[SCREEN 3/4]", 0x8, 1);
+                    break;
+                }
+
+                case DISPLAY_SCREEN_PAIRING_INFO: {
+                    const gateway_config_t *cfg = config_manager_get();
+                    const char *gw_id = (cfg && cfg->gateway_id[0] != '\0') ? cfg->gateway_id : "unknown";
+                    char buf[24];
+
+                    ssd1327_draw_string(4, 4, "CLOUD PAIRING", 0xF, 1);
+                    ssd1327_draw_hline(0, 15, 128, 0x6);
+
+                    snprintf(buf, sizeof(buf), "GW: %.16s", gw_id);
+                    ssd1327_draw_string(4, 20, buf, 0xC, 1);
+
+                    ssd1327_draw_string(4, 33, "IMEI:", 0xA, 1);
+                    snprintf(buf, sizeof(buf), "%.15s", config_manager_get_imei());
+                    ssd1327_draw_string(4, 44, buf, 0xF, 1);
+
+                    ssd1327_draw_hline(0, 58, 128, 0x4);
+                    ssd1327_draw_string(4, 64, "PAIRING PIN:", 0xA, 1);
+                    snprintf(buf, sizeof(buf), "%.6s", config_manager_get_claim_pin());
+                    ssd1327_draw_string(4, 76, buf, 0xF, 2);
+
+                    ssd1327_draw_hline(0, 98, 128, 0x4);
+                    ssd1327_draw_string(6, 108, "[SCREEN 4/4]", 0x8, 1);
                     break;
                 }
 
@@ -457,7 +498,7 @@ void display_render(void)
                     ssd1327_draw_string(2, 74, line_buf, 0xF, 1);
                     ssd1327_draw_hline(0, 90, 128, 0x4);
                     ssd1327_draw_string(2, 98, "Portal: 192.168.4.1", 0xA, 1);
-                    ssd1327_draw_string(2, 112, "[SCREEN 3/4]", 0x8, 1);
+                    ssd1327_draw_string(2, 112, "[WIFI SETUP]", 0x8, 1);
                     break;
                 }
 
@@ -485,7 +526,7 @@ void display_render(void)
     switch (s_current_screen) {
         case DISPLAY_SCREEN_CLOCK_TEMP: {
             printf("\n┌──────────────────────────────────────────────┐\n");
-            printf("│ [MÀN HÌNH 0: ĐỒNG HỒ & MÔI TRƯỜNG]            │\n");
+            printf("│ [MÀN HÌNH 1/4: ĐỒNG HỒ & MÔI TRƯỜNG]          │\n");
             printf("│ Giờ & Ngày : %02d:%02d:%02d  (%s, %02d/%02d/%04d) │\n",
                    ti.tm_hour, ti.tm_min, ti.tm_sec, wday, ti.tm_mday, ti.tm_mon + 1, ti.tm_year + 1900);
             if (s_temp_valid) {
@@ -505,7 +546,7 @@ void display_render(void)
 
         case DISPLAY_SCREEN_UPCOMING_EVENT: {
             printf("\n┌──────────────────────────────────────────────┐\n");
-            printf("│ [MÀN HÌNH 1: LỊCH BIỂU SẮP TỚI]              │\n");
+            printf("│ [MÀN HÌNH 2/4: LỊCH BIỂU SẮP TỚI]            │\n");
             printf("│ Hiện tại   : %s                 │\n", time_str);
             printf("│ Sắp tới:                                     │\n");
             if (up_count == 0) {
@@ -534,7 +575,7 @@ void display_render(void)
             bool r4 = relay_controller_get_state(4);
 
             printf("\n┌──────────────────────────────────────────────┐\n");
-            printf("│ [MÀN HÌNH 2: TRẠNG THÁI THIẾT BỊ RƠ-LE]       │\n");
+            printf("│ [MÀN HÌNH 3/4: TRẠNG THÁI THIẾT BỊ RƠ-LE]     │\n");
             printf("│ Kênh 1 (Quạt làm mát)  : %s (Max 4h)      │\n", r1 ? "[ BẬT - ON ]" : "[ TẮT - OFF]");
             printf("│ Kênh 2 (Máy sưởi nhiệt): %s (Max 30m)     │\n", r2 ? "[ BẬT - ON ]" : "[ TẮT - OFF]");
             printf("│ Kênh 3 (Máy hút ẩm)    : %s (Max 60m)     │\n", r3 ? "[ BẬT - ON ]" : "[ TẮT - OFF]");
@@ -543,9 +584,21 @@ void display_render(void)
             break;
         }
 
+        case DISPLAY_SCREEN_PAIRING_INFO: {
+            const gateway_config_t *cfg = config_manager_get();
+            const char *gw_id = (cfg && cfg->gateway_id[0] != '\0') ? cfg->gateway_id : "unknown";
+            printf("\n┌──────────────────────────────────────────────┐\n");
+            printf("│ [MÀN HÌNH 4/4: CLOUD PAIRING (IMEI & PIN)]   │\n");
+            printf("│ Gateway ID : %-31.31s │\n", gw_id);
+            printf("│ IMEI       : %-31.31s │\n", config_manager_get_imei());
+            printf("│ PIN        : %-31.31s │\n", config_manager_get_claim_pin());
+            printf("└──────────────────────────────────────────────┘\n");
+            break;
+        }
+
         case DISPLAY_SCREEN_PROVISIONING: {
             printf("\n┌──────────────────────────────────────────────┐\n");
-            printf("│ [MÀN HÌNH PROVISIONING: THIẾT LẬP WI-FI]      │\n");
+            printf("│ [WIFI SETUP: THIẾT LẬP WI-FI SOFTAP]         │\n");
             printf("│ Tiêu đề    : WI-FI SETUP                     │\n");
             printf("│ SoftAP SSID: SmartClock-Setup                │\n");
             printf("│ IP truy cập: 192.168.4.1                     │\n");
@@ -590,6 +643,8 @@ static void display_task(void *pvParameters)
         // Báo cáo nhịp tim định kỳ tới Task Supervisor (FSD §4.13.2)
         supervisor_report_heartbeat(TASK_HEARTBEAT_DISPLAY);
 
+        bool rendered_this_tick = false;
+
         if (notified == pdTRUE && notify_val != 0) {
             // 1. Xử lý Nút 1 (BTN_BOOT, GPIO 0)
             if ((notify_val & NOTIFY_BTN_BOOT) && (now_ms - last_btn_boot_time > 200)) {
@@ -610,9 +665,10 @@ static void display_task(void *pvParameters)
                         ESP_LOGI(TAG, "BTN_BOOT short click (<2s) during alarm -> SNOOZE 9m (Báo lại sau 9 phút)");
                         display_snooze_alarm(9);
                     }
+                    rendered_this_tick = true;
                 } else {
-                    // Khi bình thường: kiểm tra nhấn giữ >= 5s (5000ms) để Factory Reset toàn diện
-                    vTaskDelay(pdMS_TO_TICKS(100));
+                    // Khi bình thường: chống dội 25ms rồi kiểm tra nhấn giữ >= 5s (5000ms) để Factory Reset toàn diện
+                    vTaskDelay(pdMS_TO_TICKS(25));
                     if (gpio_get_level(DISPLAY_BTN_BOOT_GPIO) == 0) {
                         ESP_LOGI(TAG, "BTN_BOOT pressed. Checking if held continuously for 5s...");
                         int count_sec = 0;
@@ -621,8 +677,9 @@ static void display_task(void *pvParameters)
                             count_sec++;
                             supervisor_report_heartbeat(TASK_HEARTBEAT_DISPLAY);
                         }
+                        last_btn_boot_time = esp_timer_get_time() / 1000ULL;
                         if (count_sec >= 50) {
-                            ESP_LOGW(TAG, "BTN_BOOT held >= 5s! Factory Reset: Wiping all user data, Wi-Fi credentials, rules, and schedules...");
+                            ESP_LOGW(TAG, "BTN_BOOT held >= 5s! Factory Reset: Wiping all user data, Wi-Fi credentials, rules, schedules, and rotating Claim PIN...");
                             buzzer_start();
                             vTaskDelay(pdMS_TO_TICKS(400));
                             buzzer_stop();
@@ -630,16 +687,22 @@ static void display_task(void *pvParameters)
                             rule_engine_clear_rules();
                             scheduler_clear_entries();
                             wifi_provisioning_force_reset();
+                            config_manager_rotate_claim_pin();
 
+                            if (s_display_mutex != NULL) xSemaphoreTake(s_display_mutex, portMAX_DELAY);
                             s_current_screen = DISPLAY_SCREEN_PROVISIONING;
+                            if (s_display_mutex != NULL) xSemaphoreGive(s_display_mutex);
                             display_render();
+                            rendered_this_tick = true;
                             event_bus_post(EVT_WIFI_PROVISIONING_STARTED, NULL, 0, false);
-                            ESP_LOGI(TAG, "[FACTORY_RESET] Completed. All personal data erased. SoftAP OPEN ready.");
+                            ESP_LOGI(TAG, "[FACTORY_RESET] Completed. All personal data erased & Claim PIN rotated. SoftAP OPEN ready.");
                         } else {
-                            // Nhấn nhả nhanh (<1.5s): Luân chuyển trang màn hình OLED (Screen 0 -> 1 -> 2 -> 0)
-                            s_current_screen = (display_screen_index_t)((s_current_screen + 1) % 3);
+                            // Nhấn nhả nhanh: Luân chuyển 4 trang màn hình OLED (1/4 -> 2/4 -> 3/4 -> 4/4 -> 1/4)
+                            display_screen_index_t next = advance_normal_screen();
                             display_render();
-                            ESP_LOGI(TAG, "BTN_BOOT clicked -> Switched to Screen #%d", s_current_screen);
+                            rendered_this_tick = true;
+                            ESP_LOGI(TAG, "BTN_BOOT clicked -> Switched to Screen #%d (%d/%d)",
+                                     next, (int)next + 1, DISPLAY_NORMAL_SCREEN_COUNT);
                         }
                     }
                 }
@@ -653,11 +716,16 @@ static void display_task(void *pvParameters)
                     ESP_LOGI(TAG, "Button 2 pressed during alarm -> DISMISS ALARM IMMEDIATELY");
                     display_stop_alarm();
                     event_bus_post(EVT_BUTTON_ALARM_STOP, NULL, 0, false);
+                    rendered_this_tick = true;
                 } else {
-                    // Khi bình thường: Chuyển đổi luân phiên màn hình OLED
-                    s_current_screen = (display_screen_index_t)((s_current_screen + 1) % DISPLAY_SCREEN_COUNT);
-                    ESP_LOGI(TAG, "Button 2 pressed -> Switched to Screen %d", s_current_screen);
-                    event_bus_post(EVT_BUTTON_SCREEN_NEXT, NULL, 0, false);
+                    // Khi bình thường: Gửi EVT_BUTTON_SCREEN_NEXT (on_screen_next tăng đúng +1 trang mod DISPLAY_NORMAL_SCREEN_COUNT)
+                    if (event_bus_post(EVT_BUTTON_SCREEN_NEXT, NULL, 0, false) != pdTRUE) {
+                        display_screen_index_t next = advance_normal_screen();
+                        display_render();
+                        ESP_LOGI(TAG, "Button 2 pressed -> Switched to Screen #%d (%d/%d)",
+                                 next, (int)next + 1, DISPLAY_NORMAL_SCREEN_COUNT);
+                    }
+                    rendered_this_tick = true;
                 }
             }
         }
@@ -676,11 +744,14 @@ static void display_task(void *pvParameters)
             if ((uint32_t)time(NULL) >= s_snooze_until_epoch) {
                 s_snooze_until_epoch = 0;
                 display_trigger_alarm(s_alarm_title, true);
+                rendered_this_tick = true;
             }
         }
 
         // Cập nhật kết xuất màn hình định kỳ 1 giây
-        display_render();
+        if (!rendered_this_tick) {
+            display_render();
+        }
     }
 }
 
@@ -704,7 +775,9 @@ static void on_alarm_stop(const gateway_event_t *evt)
 static void on_screen_next(const gateway_event_t *evt)
 {
     (void)evt;
-    s_current_screen = (display_screen_index_t)((s_current_screen + 1) % DISPLAY_SCREEN_COUNT);
+    display_screen_index_t next = advance_normal_screen();
+    ESP_LOGI(TAG, "Button 2 (EVT_BUTTON_SCREEN_NEXT) -> Switched to Screen #%d (%d/%d)",
+             next, (int)next + 1, DISPLAY_NORMAL_SCREEN_COUNT);
     display_render();
 }
 
