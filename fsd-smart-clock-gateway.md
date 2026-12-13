@@ -1,9 +1,42 @@
 # Functional Specification Document (FSD)
 # Smart Clock as Edge IoT Gateway
 
-**Phiên bản:** 1.0  
+**Phiên bản:** 1.1 (đối soát với code commit `8828756`)  
 **Ngày tạo:** 2026-08-14  
+**Sửa đổi:** 2026-12-13 — đối soát toàn bộ với code, xem `report/Doi_Soat_FSD_Code.md`  
 **Dự án:** Xây dựng đồng hồ thông minh tích hợp Edge IoT Gateway và hệ thống điều khiển tự động hóa  
+
+---
+
+## 0. Quy ước trạng thái (v1.1)
+
+FSD v1.0 được viết trước code và không được kiểm chứng lại; bản đối soát 13/12/2026 tìm thấy 155 điểm lệch, trong đó 45 điểm là **yêu cầu tự nó có vấn đề**. Từ v1.1:
+
+1. **Mỗi yêu cầu phải tự có lý do** (an toàn, bảo mật, đúng đắn, khả thi). "Tài liệu ghi vậy" không phải lý do.
+2. **Mỗi yêu cầu Must/Should mang một nhãn trạng thái** đặt ngay dưới nó:
+
+| Nhãn | Nghĩa |
+|---|---|
+| `[implemented]` | Code hiện tại đáp ứng; contract có test thật hoặc bước thủ công đã ghi |
+| `[deviation]` | Yêu cầu đúng, code **chưa** đáp ứng → phải sửa code. Kèm mã đối soát và đợt sửa trong `report/Ke_Hoach_Dieu_Chinh.md` |
+| `[deferred]` | Hướng phát triển, không thuộc phạm vi hiện tại. Không được kiểm thử, không được tuyên bố là có |
+| `[hw-check]` | Phụ thuộc phần cứng thật; người vận hành xác minh |
+| `[dropped]` | Yêu cầu của v1.0 bị bỏ, kèm lý do |
+
+3. **Contract phải trỏ tới test có thật và chạy code thật.** Test viết trên bản sao logic không được tính. Chưa có test → ghi `test: missing`, không bao giờ ghi PASS.
+4. **Quyết định thiết kế đã chốt** (13/12/2026), được dùng xuyên suốt tài liệu:
+
+| Mã | Quyết định |
+|---|---|
+| Q1 | Bấm tay relay: người thắng tự động trong 30 phút (manual override). Giới hạn max-ON, fail-safe và lockout vẫn áp dụng cho lệnh tay |
+| Q2 | SoftAP lần đầu: WPA2 với mật khẩu **riêng từng máy**, sinh ngẫu nhiên lưu NVS, hiện trên OLED. Không có mật khẩu chung, không có mạng mở |
+| Q3 | SoftAP tắt khi STA kết nối ổn định; bật lại khi mất Wi-Fi hoặc nhấn nút |
+| Q4 | Giữ SPIFFS; mỗi file cấu hình ghi 2 bản A/B có số thứ tự và CRC32 |
+| Q5 | NTP đồng bộ lại mỗi 24 h |
+| Q6 | Backend không tự sinh rule/lịch mặc định |
+| Q7 | Mất cảm biến → máy hút ẩm (relay 3) TẮT |
+| Q8 | Giữ BOOT 5 s = **reset xưởng** (WP-07). Đổi Wi-Fi không cần reset: một chân riêng **GPIO 7** mở SoftAP (WP-11) |
+| Q9 | Relay **chưa lắp**: mọi việc phần cứng/kiểm thử trên tải của §4.10 **treo**, làm sau (Đợt R) |
 
 ---
 
@@ -93,7 +126,7 @@ Smart Clock không phải là một IoT device đơn lẻ, mà là một **Gatew
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
 │                                   HỆ THỐNG TỔNG THỂ                                    │
 │                                                                                        │
-│  ┌──────────────┐          REST API / WS          ┌─────────────────────────────────┐  │
+│  ┌──────────────┐          REST API (polling)         ┌─────────────────────────────────┐  │
 │  │   Web App    │◄───────────────────────────────►│             Backend             │  │
 │  │ (React/Vite) │                                 │        (Node.js/Express)        │  │
 │  └──────────────┘                                 └────────────────┬────────────────┘  │
@@ -113,15 +146,15 @@ Smart Clock không phải là một IoT device đơn lẻ, mà là một **Gatew
 │  Lưu trữ & Giám sát tại chỗ:                                                           │
 │  - Bộ nhớ Flash / SD: Telemetry CSV log, Event log, RTC Memory Crash Dump, Sync Queue  │
 │  - Flash NVS: Wi-Fi credentials, Broker URI, Gateway ID, Timezone (POSIX ICT-7)        │
-│  - Task Supervisor: TWDT + Heartbeat bitmask (0x7F) giám sát 7 task FreeRTOS, hang 15s │
-│  - Cấu hình tại chỗ: Web Dashboard (Port 80) + Serial CLI tương tác (UART0 115200 baud)│
-│  - Broker MQTT: Cloud MQTTS TLS (8883 - EMQX / Mosquitto / HiveMQ) xác thực X.509 + Acc│
+│  - Task Supervisor: Heartbeat phần mềm (0x7F) 7 task, hang 15s; TWDT cho supervisor   │
+│  - Cấu hình tại chỗ: Web Dashboard (Port 80) + Serial CLI (USB Serial/JTAG)            │
+│  - Broker MQTT: EMQX Cloud, MQTTS 8883, TLS xác thực server + user/password dùng chung │
 └────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ### 2.2 Sơ đồ kết nối mạng không dây Smart Home (Wi-Fi + BLE) & Cấp nguồn
 
-> **Nền tảng vi điều khiển**: Espressif **ESP32-S3** (Dual-Core Xtensa LX7 @ 160MHz, 16MB Quad SPI Flash, 8MB PSRAM).
+> **Nền tảng vi điều khiển**: Espressif **ESP32-S3** (Dual-Core Xtensa LX7 @ 160MHz, 16MB SPI Flash; PSRAM không dùng).
 > **Kiến trúc Vô tuyến (Radio)**: ESP32-S3 sử dụng **chính xác 1 khối Radio RF 2.4 GHz chung** cho cả Wi-Fi 802.11 b/g/n và Bluetooth 5.0 LE. Hoạt động song song được điều phối thông qua cơ chế phân chia thời gian **Software Coexistence** (`CONFIG_SW_COEXIST_ENABLE=y`).
 
 ```
@@ -154,7 +187,7 @@ Smart Clock không phải là một IoT device đơn lẻ, mà là một **Gatew
 ┌──────────────────┐       ┌──────────────────┐                             ┌──────────────────┐
 │ Wi-Fi Router LAN │       │ Thiết bị Wi-Fi   │                             │ Cảm biến BLE T&H │
 │ - SoftAP Portal  │       │ - Smart Socket   │                             │ - Đọc Telemetry  │
-│ - Web Dashboard  │       │ - Tasmota / Tuya │                             │ - Beacon / Adv   │
+│ - Web Dashboard  │       │ - Tasmota / Tuya*│                             │ - Beacon / Adv   │
 │ - MQTT Broker    │       │   qua MQTT       │                             │   (Passive Scan) │
 └──────────────────┘       └──────────────────┘                             └──────────────────┘
 ```
@@ -164,30 +197,32 @@ Smart Clock không phải là một IoT device đơn lẻ, mà là một **Gatew
 - **Không dùng RS485:** Chuẩn truyền thông dây đồng RS485 được lược bỏ để tối ưu chi phí linh kiện, đơn giản hóa mạch và tiết kiệm chân GPIO.
 - **Sóng Zigbee (IEEE 802.15.4):** Được bảo lưu trong định hướng mở rộng tương lai (Could Have); giai đoạn hiện tại ưu tiên tối đa cho 2 sóng có sẵn trên chip là **Wi-Fi và BLE**.
 
+> \* Điều khiển thiết bị Wi-Fi (Tasmota/Tuya) qua MQTT: `[deferred]` — gateway hiện chỉ điều khiển 4 relay onboard.
+
 ### 2.3 Bảng phân bổ chân GPIO ESP32-S3 (Chống xung đột phần cứng)
 
 | Chân GPIO | Chức năng gán | Giao tiếp / Module | Ghi chú thiết kế phần cứng ESP32-S3 |
 |---|---|---|---|
-| **GPIO 43** | `U0TXD` | USB-UART Console | Cổng UART0 TX nối chip nạp CH343 / Terminal 115200 baud |
-| **GPIO 44** | `U0RXD` | USB-UART Console | Cổng UART0 RX nối chip nạp CH343 / Nhận lệnh CLI cứu hộ |
+| **USB D−/D+ (GPIO 19/20)** | `USB_SERIAL_JTAG` | Console | Console và CLI qua USB native (`/dev/ttyACM0`), `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y` |
 | **GPIO 8** | `I2C_SDA` | I2C0 Bus chung | Chia sẻ cho OLED SSD1327 (`0x3C`) & RTC DS3231 (`0x68`), pull-up 4.7kΩ |
 | **GPIO 9** | `I2C_SCL` | I2C0 Bus chung | Clock I2C 400kHz |
 | **GPIO 10** | `SPI_CS` | MicroSD Card (SPI) | Chip Select thẻ nhớ SD (tích cực mức LOW) trên `SPI2_HOST` |
 | **GPIO 11** | `SPI_MOSI` | MicroSD Card (SPI) | Master Out Slave In trên bus `SPI2_HOST` |
 | **GPIO 12** | `SPI_CLK` | MicroSD Card (SPI) | Clock SPI thẻ nhớ MicroSD (20MHz) |
 | **GPIO 13** | `SPI_MISO` | MicroSD Card (SPI) | Master In Slave Out thẻ nhớ MicroSD |
-| **GPIO 1** | `PWM_BUZZER` | Còi chip Buzzer | Điều khiển âm lượng và tần số qua LEDC PWM (Tự ngắt sau 60s) |
-| **GPIO 2** | `STATUS_LED` | LED trạng thái | Đèn nhấp nháy nhịp tim và hiển thị trạng thái kết nối Wi-Fi/MQTT |
-| **GPIO 0** | `BTN_BOOT` | Nút bấm 1 (BOOT) | Khi chuông reo: Nhấn nhanh = **SNOOZE (+9 phút)**. Khi bình thường: Giữ ≥5s = Reset Wi-Fi SoftAP |
+| **GPIO 5** | `BUZZER` | Còi active | Mức số, **active-LOW** (commit `4528855`) |
+| **GPIO 48/38/21** | `RGB_LED` | LED WS2812 trên board | Chỉ bị **tắt** lúc boot (`board_led.c`). LED trạng thái Wi-Fi/MQTT: `[deferred]` |
+| **GPIO 0** | `BTN_BOOT` | Nút bấm 1 (BOOT) | Khi chuông reo: Nhấn nhanh = **SNOOZE (+9 phút)**. Khi bình thường: Giữ ≥5s = **reset xưởng** (§4.4 WP-07) |
+| **GPIO 7** | `BTN_SOFTAP` | Nút mở SoftAP *(mới, Q8)* | Active-LOW, pull-up nội. Giữ ≥ 3 s = mở SoftAP 10 phút để đổi Wi-Fi (§4.4 WP-11). `[deviation]`, `[hw-check]` |
 | **GPIO 4** | `BTN_SCREEN_NEXT` | Nút bấm 2 | Khi chuông reo: Nhấn nhanh = **TẮT CHUÔNG NGAY (<500ms)**. Khi bình thường: Chuyển trang màn hình OLED |
-| **GPIO 15** | `RELAY_1` | Relay Quạt (Fan) | Kênh Quạt làm mát (Active HIGH, trở pull-down cứng 10kΩ xuống GND, chạy tối đa 4h) |
-| **GPIO 16** | `RELAY_2` | Relay Sưởi (Heater) | Kênh Máy sưởi nhiệt (Active HIGH, trở pull-down cứng 10kΩ, Fail-safe TẮT khi mất sensor, max 30m) |
-| **GPIO 17** | `RELAY_3` | Relay Hút ẩm (Dehum) | Kênh Máy hút ẩm không khí (Active HIGH, trở pull-down cứng 10kΩ, chạy tối đa 60 phút) |
-| **GPIO 18** | `RELAY_4` | Relay Tải phụ (Aux) | Kênh Đèn / Thiết bị phụ trợ (Active HIGH, trở pull-down cứng 10kΩ) |
-| **SiP Package** | `Flash & PSRAM` | SPI nội bộ | 16MB Quad SPI Flash + 8MB Embedded PSRAM tích hợp sẵn trong chip |
+| **GPIO 15** | `RELAY_1` | Relay Quạt (Fan) | Kênh Quạt làm mát (Active HIGH, pull-down nội, chạy tối đa 4h) |
+| **GPIO 16** | `RELAY_2` | Relay Sưởi (Heater) | Kênh Máy sưởi nhiệt (Active HIGH, pull-down nội, Fail-safe TẮT khi mất sensor, max 30m) |
+| **GPIO 17** | `RELAY_3` | Relay Hút ẩm (Dehum) | Kênh Máy hút ẩm không khí (Active HIGH, pull-down nội, chạy tối đa 60 phút) |
+| **GPIO 18** | `RELAY_4` | Relay Tải phụ (Aux) | Kênh Đèn / Thiết bị phụ trợ (Active HIGH, pull-down nội) |
+| **SiP Package** | `Flash` | SPI nội bộ | 16MB Flash; PSRAM (nếu module có) không được bật — `[hw-check]` |
 
 > **Quy chuẩn phần cứng & Cơ chế an toàn bắt buộc:**
-> - **Trở kéo xuống phần cứng (Hardware Pull-Down 10kΩ):** Mọi chân kích hoạt Relay (GPIO 15, 16, 17, 18) đều được thiết kế trở kéo xuống 10kΩ cố định về GND trên bo mạch điều khiển driver/opto. Khi ESP32-S3 ở trạng thái Reset, Bootloader, Panic hoặc Brownout, các chân GPIO ở trạng thái trở kháng cao (`HI-Z`), trở kéo 10kΩ kéo mức điện áp về GND, bảo đảm 100% rơ-le vật lý luôn ở trạng thái TẮT (OFF) an toàn.
+> - **Pull-down & mức tích cực:** firmware bật pull-down nội (~45 kΩ) trên GPIO 15–18. Board hiện tại **không có** trở kéo xuống 10 kΩ ngoài như v1.0 ghi (cần xác nhận khi kiểm tra phần cứng). An toàn khi chip reset phụ thuộc vào việc module relay là active-HIGH — `[hw-check]` RC-13, FR-RELAY-02.
 > - **Tuyệt đối không dùng GPIO 22, 23, 24, 25:** Các chân này **không tồn tại** trên package chip ESP32-S3.
 > - **Màn hình OLED:** Sử dụng giao tiếp I2C0 (chân GPIO 8/9, địa chỉ `0x3C`). Không dùng bus SPI cho màn hình, giải phóng hoàn toàn bus `SPI2_HOST` cho khe cắm thẻ nhớ MicroSD.
 
@@ -205,7 +240,7 @@ Smart Clock không phải là một IoT device đơn lẻ, mà là một **Gatew
 | M06 | Offline-first: hoạt động khi mất mạng | Gateway |
 | M07 | RTC giữ giờ khi mất điện | Gateway |
 | M08 | Cloud Sync: đồng bộ config + event log | Gateway + Backend |
-| M09 | Wi-Fi Provisioning: SoftAP WPA2 ("changeme"), Prompt OLED & One-shot RTC | Gateway |
+| M09 | Wi-Fi Provisioning: SoftAP WPA2 mật khẩu riêng từng máy (Q2), tắt khi STA ổn định (Q3) | Gateway |
 | M10 | REST API quản lý device, schedule, rule | Backend |
 | M11 | Web App: CRUD device, schedule, xem trạng thái | Web App |
 | M12 | Personal schedule/alarm: CRUD trên Web, kêu chuông tại Gateway | Gateway + Web App |
@@ -213,7 +248,7 @@ Smart Clock không phải là một IoT device đơn lẻ, mà là một **Gatew
 | **M14** | **BLE Environmental Sensing & Telemetry Ingestion (BTHome / 0x181A)** | **Gateway** |
 | **M15** | **SD Card Logger: Lưu dữ liệu cục bộ, Store-and-Forward Sync Queue, crash log** | **Gateway** |
 | **M16** | **Config Manager: Lưu cấu hình node/topic; hỗ trợ cấu hình tại chỗ qua SD/CLI** | **Gateway** |
-| **M17** | **Task Supervisor: Task Watchdog (TWDT) giám sát timeout & sức khỏe từng task** | **Gateway** |
+| **M17** | **Task Supervisor: heartbeat phần mềm 7 task + TWDT cho chính supervisor** | **Gateway** |
 
 #### Should Have (nên có)
 
@@ -221,12 +256,12 @@ Smart Clock không phải là một IoT device đơn lẻ, mà là một **Gatew
 |---|---|---|
 | S01 | MQTT over TLS | Gateway |
 | S02 | Authentication (JWT/API Key) | Backend + Web App |
-| S03 | OTA firmware update | Gateway + Backend |
-| S04 | BLE auto-discovery & Passive Beacon Scanning (Mijia/Tuya) | Gateway |
+| S03 | OTA firmware qua web local (cloud OTA: `[deferred]`) + rollback | Gateway |
+| S04 | BLE discovery: cảm biến lạ hiện trên web để người dùng thêm (Mijia/Tuya: `[deferred]`) | Gateway + Backend |
 | S05 | Event logging + xem lịch sử trên Web | Backend + Web App |
 | S06 | Luân phiên nhiều màn hình OLED | Gateway |
-| **S07** | **BLE Sensor Dynamic Registration qua Serial CLI & Web** | **Gateway** |
-| **S08** | **Cảnh báo mất kết nối cảm biến không dây BLE lên màn hình OLED & Buzzer** | **Gateway** |
+| **S07** | **Đăng ký cảm biến BLE qua CLI & Web — là hành động chủ động của người dùng, lưu bền (BA-01)** | **Gateway** |
+| **S08 → Must** | **Phát hiện mất cảm biến theo từng cảm biến + cảnh báo OLED/buzzer (điều kiện an toàn máy sưởi, BA-04)** | **Gateway** |
 
 #### Could Have (có thể có)
 
@@ -250,7 +285,7 @@ Smart Clock không phải là một IoT device đơn lẻ, mà là một **Gatew
 │                                                                                       │
 │   Core 0 (Real-Time, Wireless BLE, Actuators & Giám sát hệ thống)                     │
 │   ┌─────────────────────────────────────────────────────────────────────────┐         │
-│   │  supervisor_task       (Priority 7) - Task Watchdog (TWDT 15s) & Heartbeat│        │
+│   │  supervisor_task       (Priority 7) - Heartbeat 15s; TWDT 30s (SUP-03)  │        │
 │   │  event_bus dispatcher  (Priority 6) - Điều phối Queue sự kiện trung tâm │         │
 │   │  ble_scan_task         (Priority 5) - Quét thụ động BLE Sensor (0x181A) │         │
 │   │  scheduler_task        (Priority 4) - Báo thức & Lịch tự động (RTC)     │         │
@@ -261,27 +296,28 @@ Smart Clock không phải là một IoT device đơn lẻ, mà là một **Gatew
 │                                                                                       │
 │   Core 1 (I/O Mạng Wi-Fi, Lưu trữ SD Card & Cấu hình tại chỗ)                        │
 │   ┌─────────────────────────────────────────────────────────────────────────┐         │
-│   │  uplink_task           (Priority 5) - Quản lý Wi-Fi, MQTT, Backfill & LWT│        │
+│   │  uplink_task           (Priority 3) - Quản lý Wi-Fi, MQTT, Backfill & LWT│        │
 │   │  sd_log_task           (Priority 4) - Ghi FATFS: Log, Telemetry, Queue  │         │
-│   │  serial_cli_task       (Priority 2) - Giao diện lệnh cứu hộ UART0       │         │
-│   │  wifi_provisioning / web_server (Priority 2) - SoftAP Portal & Dashboard│         │
+│   │  serial_cli_task       (Priority 2) - CLI qua USB Serial/JTAG           │         │
+│   │  httpd (esp_http_server, prio mặc định 5) - Portal & Dashboard  │         │
 │   └─────────────────────────────────────────────────────────────────────────┘         │
 │                                                                                       │
 │   ┌─────────────────────────────────────────────────────────────────────────┐         │
 │   │                    HỆ THỐNG QUEUE ĐỆM & EVENT BUS                       │         │
 │   │  - Event Bus Queue: 64 slots (phân phối sự kiện toàn hệ thống)          │         │
-│   │  - Config Worker Queue: 10 slots (hàng đợi ghi Flash LittleFS phi nghẽn)│         │
-│   │  - SD Logger Queue: 30 slots (hàng đợi ghi file tránh block I/O)        │         │
-│   │  - Uplink Outbox Queue: 20 slots (hàng đợi gửi MQTT khi online)         │         │
+│   │  - Storage Queue: 4 slots (ST-06, [deviation] — chưa có)               │         │
+│   │  - SD Logger Queue: 16 slots                                            │         │
+│   │  - MQTT outbox: của esp-mqtt (enqueue, MA-02)                           │         │
 │   └─────────────────────────────────────────────────────────────────────────┘         │
 │                                                                                       │
 │   Phần cứng kết nối ESP32-S3:                                                         │
 │   - I2C0 (GPIO 8, 9): Màn hình OLED SSD1327 (0x3C) + RTC ngoại vi DS3231 (0x68)     │
 │   - SPI2 (GPIO 11, 12, 13, 10): MicroSD Card Socket (SPI Mode, CS = GPIO 10, FATFS)  │
-│   - UART0 (GPIO 43, 44): CH343 USB-UART Serial Console & CLI cứu hộ (115200 baud)    │
-│   - GPIO 1: Còi chip Buzzer (LEDC PWM báo thức)                                      │
-│   - GPIO 2: LED trạng thái kết nối Wi-Fi / MQTT                                       │
-│   - GPIO 0: Nút bấm 1 (BOOT) - Nhấn: Snooze (+9m); Giữ ≥5s: Reset Wi-Fi SoftAP        │
+│   - USB Serial/JTAG: console & CLI                                                   │
+│   - GPIO 5: Buzzer active, active-LOW                                                │
+│   - GPIO 48/38/21: LED RGB on-board (chỉ tắt lúc boot)                               │
+│   - GPIO 0: Nút bấm 1 (BOOT) - Nhấn: Snooze (+9m); Giữ ≥5s: reset xưởng (WP-07)       │
+│   - GPIO 7: Nút mở SoftAP - Giữ ≥3s: SoftAP 10 phút (WP-11)                           │
 │   - GPIO 4: Nút bấm 2 - Nhấn: TẮT CHUÔNG (<500ms) / Chuyển trang OLED                │
 │   - GPIO 15, 16, 17, 18: 4 Kênh Relay (Fan, Heater, Dehumidifier, Aux)               │
 │   - Không dây: Wi-Fi 2.4 GHz + BLE 5.0 chia sẻ chung vô tuyến qua Software Coexistence│
@@ -308,6 +344,7 @@ Smart Clock không phải là một IoT device đơn lẻ, mà là một **Gatew
 
 Luồng dữ liệu chính:
 
+  (v1.1: nhánh Wi-Fi MQTT device và EVT_MQTT_MESSAGE_RECEIVED là [deferred]; crash log ra SD là [deviation] SD-05.)
   Luồng 1 — Telemetry không dây (BLE & Wi-Fi MQTT) → Rule Engine, OLED, SD & Cloud:
   BLE Sensor ──► ble_adapter ─[EVT_BLE_DEVICE_DATA]──────┬──► rule_engine (đánh giá IF-THEN)
   Wi-Fi Device ─► mqtt_adapter [EVT_MQTT_MESSAGE_RECV]───┼──► display (hiển thị thông số OLED)
@@ -358,7 +395,9 @@ Luồng dữ liệu chính:
 
 ### 3.3 Nguyên tắc kiến trúc bắt buộc
 
-1. **Event bus cho xuyên module**: Mọi giao tiếp A → B (A ≠ B) phải đi qua event bus. Không gọi hàm trực tiếp giữa hai module khác nhau. Toàn bộ thông điệp nhật ký sự kiện, trạng thái báo thức và kết quả thực thi lệnh đều phải đóng gói thành sự kiện tiêu chuẩn đưa lên Event Bus.
+1. **Event bus cho lệnh thay đổi trạng thái xuyên module**: Mọi yêu cầu làm module khác **đổi trạng thái** (bật relay, áp cấu hình, reload) phải đi qua event bus. Getter **chỉ đọc** và thread-safe (vd `relay_controller_get_state()`, `ble_adapter_get_devices_json()`) được phép gọi trực tiếp.
+   - Lý do sửa (v1.1): v1.0 cấm mọi lời gọi trực tiếp, điều này không khả thi và code vi phạm khắp nơi; getter chỉ đọc không gây rủi ro.
+   - `[deviation]` cho phần **ghi** chéo: `mqtt_adapter` hiện gọi thẳng `scheduler_apply_cloud_json`, `rule_engine_apply_cloud_json`, `ble_adapter_sync_devices_from_json` → chuyển qua task lưu trữ (§4.3 ST-06), Đợt 3. Đối soát 1.22.
 
 2. **Dispatcher owns free()**: Producer malloc, handler chỉ đọc, dispatcher free sau khi gọi hết handler. Không có ngoại lệ.
 
@@ -366,7 +405,7 @@ Luồng dữ liệu chính:
 
 4. **Gọi trực tiếp cho nội bộ module**: `display_task` gọi `display_render()` trực tiếp, không post event lên bus.
 
-5. **Handler không được block dispatcher**: Mọi handler chạy trong context của `event_dispatcher_task` (tuần tự, 1 task duy nhất). Nếu handler gọi API blocking (kết nối mạng, ghi Flash, I/O thẻ SD, TCP write...), **toàn bộ event bus bị đứng** — kể cả `EVT_BUTTON_ALARM_STOP`. Do đó: handler chỉ được sao chép dữ liệu nhỏ vào queue riêng của worker task (vd: SD log queue, Storage config queue), task riêng thực hiện I/O thực tế. Xem §4.1.6 và §4.3.5 cho chi tiết.
+5. **Handler không được block dispatcher** (`[deviation]` — hiện có `esp_mqtt_client_publish` chặn và đọc Flash trong handler; đối soát 1.23, 4.1.4, Đợt 2–3): Mọi handler chạy trong context của `event_dispatcher_task` (tuần tự, 1 task duy nhất). Nếu handler gọi API blocking (kết nối mạng, ghi Flash, I/O thẻ SD, TCP write...), **toàn bộ event bus bị đứng** — kể cả `EVT_BUTTON_ALARM_STOP`. Do đó: handler chỉ được sao chép dữ liệu nhỏ vào queue riêng của worker task (vd: SD log queue, Storage config queue), task riêng thực hiện I/O thực tế. Xem §4.1.6 và §4.3 ST-06 cho chi tiết.
 
 ### 3.4 Ghi chú thiết kế: Message Router
 
@@ -393,7 +432,7 @@ Xương sống giao tiếp của toàn bộ Gateway. Cung cấp hàng đợi s�
 | Tham số | Giá trị | Ghi chú |
 |---|---|---|
 | Queue length | 64 slots | Mở rộng đệm chống tràn khi có bão quảng bá BLE (BLE storm) |
-| Max handlers/event | 4 | Đủ cho quy mô đồ án |
+| Max handlers/event | 8 (`EVENT_BUS_MAX_HANDLERS`) | `EVT_BLE_DEVICE_DATA` hiện có 5 handler |
 | Dispatcher priority | 6 | Cao nhất trong nhóm real-time |
 | Dispatcher core | Core 0 | Nhóm real-time |
 | Dispatcher stack | 4096 bytes | |
@@ -414,7 +453,7 @@ void event_bus_register_handler(gateway_event_code_t code,
                                 gateway_event_handler_t handler);
 // Precondition: event_bus_init() đã gọi
 // Postcondition: handler được thêm vào slot trống cho event code
-// Lỗi: Nếu đủ 4 handler → log WARN, bỏ qua
+// Lỗi: Nếu đủ EVENT_BUS_MAX_HANDLERS (= 8) handler → log WARN, bỏ qua
 
 BaseType_t event_bus_post(gateway_event_code_t code, void *data,
                            size_t len, bool from_isr);
@@ -425,40 +464,36 @@ BaseType_t event_bus_post(gateway_event_code_t code, void *data,
 // QUAN TRỌNG: Sau khi post, producer KHÔNG được truy cập data nữa
 ```
 
-#### 4.1.4 Event Codes đầy đủ
+#### 4.1.4 Event Codes (sinh từ code, `event_bus.h` + grep `event_bus_post` / `event_bus_register_handler`)
 
-| Code | Producer | Consumer(s) | Payload |
+| Event | Producer | Consumer | Ghi chú |
 |---|---|---|---|
-| `EVT_WIFI_PROVISIONING_STARTED` | wifi_provisioning | display | NULL |
-| `EVT_WIFI_CREDENTIALS_RECEIVED` | wifi_provisioning | rtc | NULL |
-| `EVT_WIFI_CONNECTED` | wifi_provisioning | rtc, storage, display, uplink_task | NULL |
-| `EVT_WIFI_LOST` | wifi_provisioning | display, uplink_task | NULL |
-| `EVT_BLE_DEVICE_DATA` | ble_adapter | rule_engine, mqtt_adapter, display, sd_log_task | `ble_telemetry_t*` |
-| `EVT_DEVICE_OFFLINE_ALERT` | ble_adapter, uplink_task | rule_engine, relay_controller, display, sd_log_task, uplink_task | `device_alert_t*` |
-| `EVT_SD_STATUS_CHANGED` | sd_logger | display, supervisor | `sd_status_t*` |
-| `EVT_CONFIG_RELOAD_REQUEST` | serial_cli, config_mgr | uplink_task, rule_engine, ble_adapter | NULL |
-| `EVT_MQTT_MESSAGE_RECEIVED` | mqtt_adapter | rule_engine, display | `mqtt_telemetry_t*` |
-| `EVT_MQTT_CONNECTED` | mqtt_adapter | storage, display, sd_log_task | NULL |
-| `EVT_MQTT_DISCONNECTED` | mqtt_adapter | display, sd_log_task | NULL |
-| `EVT_DEVICE_COMMAND_REQUEST` | mqtt_adapter, serial_cli | relay_controller | `device_command_req_t*` |
-| `EVT_RULE_ACTION_REQUEST` | rule_engine, scheduler | relay_controller, display | `rule_action_request_t*` |
-| `EVT_COMMAND_RESPONSE` | relay_controller | uplink_task, sd_log_task | `command_ack_t*` |
-| `EVT_RELAY_STATE_CHANGED` | relay_controller | rule_engine, display, sd_log_task | `relay_state_changed_t*` |
-| `EVT_SCHEDULE_AUTOMATION_TRIGGERED` | scheduler | rule_engine, relay_controller | `automation_rule_t*` |
-| `EVT_SCHEDULE_ALARM_TRIGGERED` | scheduler | display | `alarm_entry_t*` |
-| `EVT_SENSOR_VALUE_INVALID` | rule_engine, ble_adapter | relay_controller, display, sd_log_task | NULL |
-| `EVT_BUTTON_ALARM_STOP` | GPIO ISR / display_task | display, sd_log_task | NULL |
-| `EVT_BUTTON_SCREEN_NEXT` | GPIO ISR / display_task | display | NULL |
-| `EVT_DISPLAY_UPDATE_REQUEST` | (bất kỳ module) | display | NULL |
-| `EVT_CONFIG_UPDATED_FROM_CLOUD` | storage | rule_engine, scheduler, ble_adapter | `config_updated_t*` |
-| `EVT_EVENT_LOG_APPENDED` | storage, sd_logger | (cloud sync trigger) | NULL |
-| `EVT_SYNC_COMPLETED` | storage, sd_logger | display | NULL |
+| `EVT_WIFI_PROVISIONING_STARTED` | wifi_provisioning, display | — | |
+| `EVT_WIFI_CREDENTIALS_RECEIVED` | web_server | display | |
+| `EVT_WIFI_CONNECTED` | wifi_provisioning | display, mqtt_adapter, rtc | |
+| `EVT_WIFI_LOST` | wifi_provisioning | mqtt_adapter | |
+| `EVT_BLE_DEVICE_DATA` | ble_adapter | display, relay_controller, rule_engine, sd_logger, uplink | Chỉ cảm biến đã đăng ký (§4.5 BA-02) `[deviation]` |
+| `EVT_DEVICE_OFFLINE_ALERT` | **ble_adapter** (BA-04) | relay_controller, rule_engine | `[deviation]` — **hiện không có producer**; handler không bao giờ chạy |
+| `EVT_DEVICE_ONLINE` *(mới)* | ble_adapter (BA-04) | relay_controller, display | `[deviation]` |
+| `EVT_SD_STATUS_CHANGED` | sd_logger | — | |
+| `EVT_MQTT_CONNECTED` | mqtt_adapter | scheduler, sd_logger | |
+| `EVT_MQTT_DISCONNECTED` | mqtt_adapter | — | |
+| `EVT_DEVICE_COMMAND_REQUEST` | mqtt_adapter | relay_controller | |
+| `EVT_RULE_ACTION_REQUEST` | rule_engine, serial_cli, web_server | relay_controller, rule_engine | |
+| `EVT_COMMAND_RESPONSE` | relay_controller | mqtt_adapter, rule_engine | |
+| `EVT_RELAY_STATE_CHANGED` | relay_controller | display, mqtt_adapter, rule_engine | |
+| `EVT_SCHEDULE_AUTOMATION_TRIGGERED` | scheduler | rule_engine | |
+| `EVT_SCHEDULE_ALARM_TRIGGERED` | scheduler | display, scheduler | |
+| `EVT_SENSOR_VALUE_INVALID` | rule_engine | relay_controller | |
+| `EVT_BUTTON_ALARM_STOP`, `EVT_BUTTON_SCREEN_NEXT` | display | display | Nút dùng task notification từ ISR; event chỉ nội bộ display |
+| `EVT_DISPLAY_UPDATE_REQUEST` | mqtt_adapter, serial_cli | display | |
+| `EVT_CONFIG_UPDATED_FROM_CLOUD` | mqtt_adapter (→ task lưu trữ, §4.3 ST-06) | display, rule_engine | |
+| `EVT_MQTT_MESSAGE_RECEIVED` | — | rule_engine | Thiết bị MQTT: `[deferred]` |
+| `EVT_CONFIG_RELOAD_REQUEST`, `EVT_SYSTEM_HEARTBEAT` | — | — | Không dùng; xoá khỏi enum |
 
-> **Phân biệt luồng lệnh điều khiển thiết bị & Fail-Safe Routing:**
-> - `EVT_RULE_ACTION_REQUEST`: Do **Rule Engine** hoặc **Scheduler** sinh ra tự động từ các quy tắc cục bộ.
-> - `EVT_DEVICE_COMMAND_REQUEST`: Do **MQTT Adapter** (từ Web App) hoặc **Serial CLI** sinh ra từ thao tác thủ công của người dùng.
-> - Cả hai luồng điều khiển rơ-le onboard đều được điều hướng tập trung vào **`relay_controller`** để thẩm định khóa liên động an toàn (Interlock), xuất logic GPIO và phát sinh **`EVT_COMMAND_RESPONSE`** phản hồi ACK lên Cloud.
-> - **Fail-Safe Alert:** Khi nhận `EVT_DEVICE_OFFLINE_ALERT`, cả `rule_engine` và `relay_controller` đều thẩm tra sensor ID liên quan; nếu gắn với Máy sưởi (`relay_2`), lệnh ngắt khẩn cấp (0ms trễ) được thực thi ngay lập tức.
+`EVT_EVENT_LOG_APPENDED`, `EVT_SYNC_COMPLETED` của v1.0 không tồn tại và bị bỏ.
+
+**EB-01 — Mọi event có ít nhất một producer và một consumer**, trừ event chỉ dùng để log. Kiểm tra bằng script `scripts/check_events.sh`: với mỗi `EVT_*` trong `event_bus.h`, đếm `event_bus_post(EVT_X` và `event_bus_register_handler(EVT_X` trong `firmware/main/*.c`; thiếu một trong hai → CI fail (danh sách ngoại lệ ghi trong script). `[deviation]` — Đợt 0
 
 #### 4.1.5 Shared Payload Structs
 
@@ -566,240 +601,197 @@ Vòng đời payload:
 - **Preconditions:** Khởi tạo Event Bus với 64 slots; đăng ký 3 handler cho `EVT_BLE_DEVICE_DATA`; các header kích hoạt kiểm tra tĩnh `_Static_assert` căn gióng bộ nhớ.
 - **Stimulus:**
   1. Biên dịch hệ thống kiểm thử trên host x86_64 GCC: Xác thực các ràng buộc `_Static_assert(sizeof(device_alert_t) > 0, ...)` và kích thước payload nhị phân.
-  2. Bắn liên tục 128 sự kiện có payload `malloc()` vào Event Bus với tốc độ 1000 events/giây; trong đó 64 sự kiện đầu được nhận, 64 sự kiện sau bị tràn hàng đợi (queue full).
+  2. **Tạm dừng dispatcher**, rồi bắn 128 sự kiện có payload `malloc()` (như hook `event_bus_test_burst`). Nếu dispatcher đang chạy nó sẽ rút queue và con số 64/64 không còn xác định — v1.0 không tạm dừng nên contract tự mâu thuẫn.
 - **Expected:**
   1. Quá trình biên dịch thành công 100%, không có lỗi mismatch struct alignment/padding.
-  2. 64 sự kiện đầu tiên được Dispatcher phân phối đầy đủ đến 3 handler và `free()` an toàn 100%.
-  3. 64 sự kiện sau khi queue đầy bị từ chối (`pdFALSE`), hàm `event_bus_post()` tự động giải phóng payload ngay lập tức.
+  2. `accepted = 64`, `dropped = 64`; payload của 64 sự kiện bị từ chối được `event_bus_post()` giải phóng ngay.
+  3. Cho dispatcher chạy lại: 64 sự kiện được phân phối tới đủ 3 handler, mỗi payload `free()` đúng một lần.
   4. Kiểm tra rò rỉ bộ nhớ (Memory Leak Check): Heap free trước và sau bài test chênh lệch 0 bytes.
-- **Timing / tolerance:** Thời gian xử lý trung bình mỗi event của Dispatcher ≤ 0.5ms.
+- **Timing / tolerance:** không đặt chỉ tiêu thời gian trong contract này (v1.0 ghi "≤ 0.5 ms" mà không có cách đo).
 - **Prohibited:** Handler thực hiện blocking I/O gây kẹt Dispatcher; payload bị rò rỉ khi queue đầy; double-free; sai khác struct size giữa host và target.
 - **Operator instructions:**
-  1. Chạy test tự động: `pytest tests/host/test_event_bus.py -v`.
-  2. Xác nhận 100% assertions PASS và không có log `Memory leak detected`.
+  1. Host: `test/host/test_event_bus.c` biên dịch `event_bus.c` thật với stub FreeRTOS queue — test: missing (Đợt 0). File `tests/host/test_event_bus.py` của v1.0 không tồn tại.
+  2. Target: CLI `test burst 128` → log in `accepted=64 dropped=64`, `free_heap` trước/sau chênh ≤ 64 byte.
 
 ---
 
 ### 4.2 Module: RTC (`rtc.h/.c`)
 
 #### 4.2.1 Mô tả
-Nguồn giờ duy nhất của hệ thống. Sử dụng chip DS3231 (I2C) có pin backup để giữ giờ khi mất điện — điều kiện tiên quyết cho offline-first.
+Cung cấp giờ dân dụng (wall-clock) cho báo thức, lịch và nhãn thời gian log. DS3231 (I2C, pin CR2032) là **tuỳ chọn**: có DS3231 thì giữ giờ khi mất điện; không có thì giờ chỉ có sau khi NTP đồng bộ.
+
+Giờ dân dụng **không** được dùng cho bất kỳ bộ đếm an toàn nào; mọi timer an toàn dùng monotonic clock (§4.10).
 
 #### 4.2.2 Chức năng
 
-| ID | Chức năng | Mô tả |
-|---|---|---|
-| RTC-01 | Đọc giờ từ DS3231 khi boot | `rtc_init()` đọc I2C → `settimeofday()` |
-| RTC-02 | Cung cấp API giờ thống nhất | `rtc_get_time()` — toàn hệ thống chỉ gọi hàm này |
-| RTC-03 | Đồng bộ NTP 1 lần khi có Wi-Fi (One-shot) | Handler `EVT_WIFI_CONNECTED` → kích hoạt `esp_sntp` → ghi lại DS3231 → `esp_sntp_stop()`, để RTC tự chạy |
-| RTC-04 | Set timezone từ captive portal | `rtc_set_timezone(tz)` → `setenv("TZ", tz, 1); tzset()` |
+**RTC-01 — Khôi phục giờ từ DS3231 lúc boot.** Có DS3231 và giờ đọc được có năm ≥ 2024 → `settimeofday()` và giờ được coi là **tin cậy**.
+- `[implemented]`
 
-#### 4.2.2.1 Bảng Ánh Xạ Múi Giờ IANA (Web App / Browser) sang POSIX (ESP-IDF)
+**RTC-02 — Không bao giờ bịa giờ.** DS3231 trả năm < 2024 (hết pin, mới lắp), hoặc không có DS3231 → giờ **không tin cậy** cho tới khi NTP đồng bộ hoặc người dùng đặt giờ (`POST /api/time`, CLI). Firmware không được gán một mốc giờ cố định nào.
+- Lý do: hiện `rtc.c:176–189` gán cứng 26/09/2026 19:00 khi DS3231 mất giờ; `rtc_is_valid()` khi đó trả true → báo thức và lịch bật relay chạy sai giờ.
+- `[deviation]` — đối soát 4.2.3, Đợt 2
 
-Trình duyệt Web và Captive Portal trích xuất múi giờ người dùng qua JavaScript `Intl.DateTimeFormat().resolvedOptions().timeZone` trả về định dạng chuỗi IANA (vd: `Asia/Ho_Chi_Minh`). Trong khi đó, thư viện C chuẩn Newlib trong ESP-IDF bắt buộc chuỗi định dạng POSIX chuẩn (vd: `ICT-7`). Gateway thực hiện ánh xạ trước khi lưu vào NVS:
+**RTC-03 — Cờ tin cậy tường minh.** `rtc_is_valid()` trả giá trị của một cờ chỉ được bật bởi RTC-01, NTP thành công, hoặc đặt giờ tay. Không suy ra từ "năm ≥ 2024".
+- Lý do: kiểm tra theo năm bị qua mặt bởi chính mốc giờ giả ở RTC-02.
+- `[deviation]` — Đợt 2
 
-| Chuỗi IANA từ Trình Duyệt / Portal | Chuỗi POSIX lưu NVS & nạp `setenv("TZ")` | Chênh lệch UTC |
-|---|---|:---:|
-| `Asia/Ho_Chi_Minh`, `Asia/Bangkok`, `Asia/Hanoi` | `"ICT-7"` | UTC+7 |
-| `Asia/Jakarta` | `"WIB-7"` | UTC+7 |
-| `Asia/Singapore`, `Asia/Kuala_Lumpur` | `"SGT-8"` | UTC+8 |
-| `Asia/Tokyo` | `"JST-9"` | UTC+9 |
-| `Europe/London` | `"GMT0BST,M3.5.0/1,M10.5.0"` | UTC+0 / DST |
-| `America/New_York` | `"EST5EDT,M3.2.0,M11.1.0"` | UTC-5 / DST |
-| `UTC` | `"UTC0"` | UTC+0 |
+**RTC-04 — Chặn hành động theo giờ khi giờ chưa tin cậy.** Khi `rtc_is_valid() == false`: scheduler không kích hoạt báo thức/lịch; OLED hiện `--:--`. Rule theo cảm biến vẫn chạy (không phụ thuộc giờ).
+- `[implemented]` cho scheduler (`scheduler.c:690`); `[deviation]` cho OLED — Đợt 2
+
+**RTC-05 — NTP lúc có mạng và mỗi 24 h (Q5).** Khi STA có IP: đồng bộ NTP (`pool.ntp.org`, `time.google.com`); thành công → `settimeofday`, ghi DS3231 (nếu có), bật cờ tin cậy. Sau đó đồng bộ lại mỗi 24 h ± 10 phút.
+- Lý do: timer an toàn dùng monotonic clock nên chỉnh giờ không ảnh hưởng chúng; không đồng bộ lại thì máy chạy nhiều tháng sẽ trôi giờ, nhất là khi không có DS3231.
+- `[deviation]` — hiện chỉ 1 lần/boot; đối soát 4.2.4, Đợt 2
+
+**RTC-06 — Múi giờ chỉ nhận giá trị trong bảng.** `app_rtc_set_timezone()` nhận chuỗi IANA trong bảng 4.2.3 (hoặc chuỗi POSIX tương ứng); chuỗi khác bị **từ chối** (giữ múi giờ cũ, log lỗi, ACK lỗi nếu đến từ cloud).
+- Lý do: hiện chuỗi lạ (vd `Asia/Tokyo`) được đưa thẳng vào `TZ`; newlib không hiểu IANA nên chạy như UTC, lệch 7–9 giờ mà không báo.
+- `[deviation]` — đối soát 4.2.5, Đợt 2
+
+**RTC-07 — Mọi quyết định theo giờ dân dụng đọc qua `app_rtc_get_time()` và kiểm tra `rtc_is_valid()`.** Gọi `time(NULL)` trực tiếp được phép cho nhãn thời gian log. Bộ đếm thời gian tương đối (snooze, cooldown) phải dùng monotonic.
+- `[deviation]` — snooze dùng `time(NULL)` (`display.c:278, 739`); cooldown rule rơi về epoch (`rule_engine.c:79`). Đợt 2
+
+#### 4.2.3 Bảng múi giờ hỗ trợ
+
+| IANA | POSIX | UTC |
+|---|---|:-:|
+| `Asia/Ho_Chi_Minh`, `Asia/Bangkok`, `Asia/Hanoi` | `ICT-7` | +7 |
+| `Asia/Jakarta` | `WIB-7` | +7 |
+| `Asia/Singapore`, `Asia/Kuala_Lumpur` | `SGT-8` | +8 |
+| `Asia/Tokyo` | `JST-9` | +9 |
+| `Europe/London` | `GMT0BST,M3.5.0/1,M10.5.0` | 0 / DST |
+| `America/New_York` | `EST5EDT,M3.2.0,M11.1.0` | −5 / DST |
+| `UTC` | `UTC0` | 0 |
+
+Hiện code chỉ ánh xạ nhóm ICT (`[deviation]`, RTC-06).
+
+#### 4.2.4 API (`rtc.h`)
 
 ```c
-void app_rtc_set_timezone(const char *tz_string) {
-    if (!tz_string || strlen(tz_string) == 0) return;
-    if (strstr(tz_string, "Ho_Chi_Minh") || strstr(tz_string, "Bangkok") || strstr(tz_string, "Hanoi")) {
-        setenv("TZ", "ICT-7", 1);
-    } else {
-        setenv("TZ", tz_string, 1);
-    }
-    tzset();
-    ESP_LOGI(TAG, "System Timezone set to '%s'", getenv("TZ"));
-}
+void   app_rtc_init(void);                       // dò DS3231, RTC-01/02, đăng ký EVT_WIFI_CONNECTED
+time_t app_rtc_get_time(void);
+bool   app_rtc_set_time(const struct tm *t);     // đặt tay → ghi DS3231, bật cờ tin cậy
+bool   app_rtc_sync_from_ntp_and_save(void);
+void   app_rtc_set_timezone(const char *tz);     // RTC-06
+void   app_rtc_get_formatted_time(char *buf, size_t n);
+bool   rtc_is_valid(void);                       // RTC-03
 ```
 
-#### 4.2.3 API
-
-```c
-void rtc_init(void);
-// Hành vi: Đọc DS3231 qua I2C → settimeofday()
-//          Register handler EVT_WIFI_CONNECTED
-// Lỗi: Nếu I2C fail → log ERROR, dùng epoch 0 (giờ sẽ sai cho tới khi có NTP)
-
-time_t rtc_get_time(void);
-// Hành vi: Trả về giờ hệ thống (đã được set từ DS3231 hoặc NTP)
-// QUAN TRỌNG: Toàn bộ code PHẢI gọi hàm này, KHÔNG gọi time(NULL) trực tiếp
-
-bool rtc_sync_from_ntp_and_save(void);
-// Hành vi: esp_sntp đồng bộ One-shot mốc giờ chuẩn Internet → ghi giờ mới vào DS3231 → esp_sntp_stop()
-// Trả về: true nếu đồng bộ và lưu thành công
-// Gọi khi: EVT_WIFI_CONNECTED handler (chỉ thực thi 1 lần duy nhất sau boot khi có mạng)
-
-bool rtc_is_valid(void);
-// Hành vi: Kiểm tra năm hiện tại có >= 2020 không (xác nhận giờ đã được set từ DS3231 hoặc NTP).
-// Trả về: true nếu giờ hợp lệ; false nếu đang ở Epoch 1970 (chưa có giờ tin cậy).
-
-void rtc_set_timezone(const char *tz_string);
-// Hành vi: setenv("TZ", tz_string, 1); tzset();
-// Input ví dụ: "ICT-7"
-// Gọi khi: Nhận timezone từ captive portal form
-```
-
-#### 4.2.4 Hardware Interface
+#### 4.2.5 Phần cứng
 
 | Tham số | Giá trị |
 |---|---|
-| Chip | DS3231 |
-| Giao tiếp | I2C0 |
-| SDA pin | GPIO 8 (pull-up 4.7kΩ) |
-| SCL pin | GPIO 9 (pull-up 4.7kΩ) |
-| I2C address | 0x68 |
-| Clock speed | 400 kHz |
-| Pin backup | CR2032 (giữ giờ ~8 năm khi mất điện chính) |
+| Chip | DS3231 (tuỳ chọn), địa chỉ 0x68 |
+| Bus | I2C0 dùng chung với OLED, SDA GPIO 8, SCL GPIO 9 |
+| Pin | CR2032 |
 
-#### 4.2.5 Ràng buộc & Cơ chế Đồng Bộ Thời Gian One-Shot NTP
+#### 4.2.6 Verification Contracts — RTC
 
-- **Mọi module** đọc thời gian dân dụng (Wall-clock Epoch) bắt buộc gọi `rtc_get_time()`, tuyệt đối không bao giờ gọi trực tiếp `time(NULL)`.
-- **Bảo vệ báo thức khi chưa có giờ (RTC Valid Guard):** Scheduler bắt buộc kiểm tra `rtc_is_valid()`. Nếu `false` (năm hệ thống < 2020) $\rightarrow$ tạm dừng kích hoạt các lịch hẹn/báo thức theo giờ để chống reo nhầm chuông lúc boot khi chưa có giờ mạng tin cậy. (Lưu ý: Các luật tự động của Rule Engine theo ngưỡng cảm biến nhiệt/ẩm vẫn hoạt động 100% độc lập với RTC).
-- **Cơ chế One-shot NTP Sync & Độc Lập Phần Cứng:**
-  1. Khi nhận sự kiện `EVT_WIFI_CONNECTED` và đã có địa chỉ IP Internet, Gateway kích hoạt SNTP client (`esp_sntp_init()`).
-  2. Ngay khi callback đồng bộ `time_sync_notification_cb` nhận được mốc thời gian chuẩn từ pool NTP (`pool.ntp.org` / `time.google.com`), hệ thống ghi ngay lập tức mốc giờ này vào thanh ghi ngoại vi DS3231 và gọi `settimeofday()`.
-  3. **Ngắt hoàn toàn SNTP client (`esp_sntp_stop()`):** Không duy trì polling định kỳ ngầm nhằm triệt tiêu 100% lưu lượng mạng UDP dư thừa, giải phóng socket, và tránh hiện tượng giật bước nhảy thời gian ảnh hưởng các timer bảo vệ rơ-le. Sau đó để phần cứng DS3231 (sai số $\pm 2\text{ppm}$, tích hợp pin dự phòng CR2032) tự chạy độc lập.
+**FR-RTC-01 — Không bịa giờ (RTC-02, RTC-03, RTC-04)**
+- **Tier:** manual
+- **Preconditions:** firmware mới; có một báo thức hằng ngày.
+- **Stimulus:** tháo pin CR2032 khỏi DS3231 và rút điện board 10 s (để DS3231 mất giờ); tắt router; cấp điện lại.
+- **Expected:** serial in `[RTC] time not trusted`; OLED hiện `--:--`; `status` cho `rtc_valid: false`; không báo thức/lịch nào chạy. Bật router → trong ≤ 30 s có `[RTC] NTP synced`, OLED hiện giờ đúng.
+- **Prohibited:** OLED hiện một giờ cụ thể trước khi NTP đồng bộ; bất kỳ lịch nào chạy khi `rtc_valid: false`.
+- **Operator instructions:** 1. Rút điện, tháo pin DS3231, chờ 10 s, lắp pin lại. 2. Tắt router, cấp điện board. 3. Chụp OLED, gõ `status`, gửi log. 4. Bật router, gửi log 60 s tiếp theo.
 
-#### 4.2.6 Verification Contract — Module RTC
+**FR-RTC-02 — Giữ giờ khi mất điện (RTC-01)**
+- **Tier:** manual · `[hw-check]`
+- **Stimulus:** sau khi NTP đã đồng bộ, rút điện 10 phút, tắt router, cấp lại.
+- **Expected:** OLED hiện giờ đúng, sai lệch ≤ 2 s so với đồng hồ điện thoại; `rtc_valid: true`.
 
-**Verification Contract — FR-RTC-01: One-shot NTP Sync vào RTC DS3231 & Độc Lập Giữ Giờ Ngoại Tuyến**
-- **Tier:** target
-- **Preconditions:** DS3231 đã lắp pin CR2032 (điện áp $\ge 2.8\text{V}$); Gateway kết nối vào mạng Wi-Fi có kết nối Internet; máy chủ NTP phản hồi bình thường.
-- **Stimulus:**
-  1. Khởi động Gateway và cho kết nối Wi-Fi Station thành công (`EVT_WIFI_CONNECTED`).
-  2. Quan sát tiến trình đồng bộ giờ Internet qua giao thức SNTP và quá trình ghi vào chip DS3231.
-  3. Theo dõi hệ thống trong 1 giờ tiếp theo và ngắt hoàn toàn kết nối Wi-Fi của router.
-  4. Ngắt nguồn chính Gateway trong 10 phút rồi cắm điện lại ở chế độ offline.
-- **Expected:**
-  1. Khi nhận `EVT_WIFI_CONNECTED`: Khởi tạo `esp_sntp_init()`, lấy mốc giờ chuẩn UTC/ICT-7 thành công.
-  2. Callback `time_sync_notification_cb` ghi mốc thời gian chuẩn vào thanh ghi DS3231 và lập tức thực thi `esp_sntp_stop()`.
-  3. Trong suốt thời gian vận hành sau đó (và khi ngắt Wi-Fi): Tuyệt đối không phát sinh thêm bất kỳ gói tin UDP NTP nào ra mạng.
-  4. Sau khi ngắt nguồn 10 phút và boot offline: `rtc_init()` khôi phục giờ chính xác từ DS3231, `rtc_is_valid()` trả về `true`, thời gian khớp với giờ thực tế (độ lệch $\le 1\text{s}$).
-- **Timing / tolerance:** Độ trôi RTC DS3231 $\le 2\text{ppm}$ (~0.17 giây/ngày). Thời gian hoàn tất One-shot NTP sync $\le 10\text{s}$ từ lúc có Wi-Fi.
-- **Prohibited:** Duy trì tiến trình polling NTP định kỳ ngầm (gây lãng phí tài nguyên mạng và làm giật monotonic timer); xóa giờ về Epoch 1970 khi mất nguồn; treo hệ thống nếu NTP server không phản hồi.
-- **Operator instructions:**
-  1. Nạp firmware, theo dõi Serial Monitor khi kết nối Wi-Fi.
-  2. Xác nhận log: `[RTC] NTP Time synchronized successfully`, `[RTC] Saved NTP synchronized time into DS3231`, và `[RTC] One-shot SNTP stopped. Hardware RTC now running independently`.
-  3. Dùng Wireshark hoặc router monitor kiểm tra: không có gói tin UDP 123 nào phát ra từ Gateway sau lần đồng bộ đầu tiên.
-  4. Rút nguồn 5 phút, cắm lại offline và xác nhận giờ hiển thị trên OLED chạy đúng giờ hiện tại.
+**FR-RTC-03 — Múi giờ (RTC-06)**
+- **Tier:** host — test: missing
+- **Expected:** mỗi chuỗi trong bảng 4.2.3 → đúng chuỗi POSIX; `"Mars/Base"` → trả lỗi, `TZ` không đổi.
+
+**FR-RTC-04 — NTP định kỳ (RTC-05)**
+- **Tier:** host (logic lập lịch, đồng hồ giả) — test: missing; target: log `[RTC] NTP synced` xuất hiện lại trong khoảng 23 h 50 – 24 h 10 sau lần trước.
 
 ---
 
 ### 4.3 Module: Storage (`storage.h/.c`)
 
 #### 4.3.1 Mô tả
-Quản lý lưu trữ tệp cục bộ trên Flash phân vùng `storage` sử dụng hệ thống tệp **LittleFS** an toàn với cơ chế **Ghi Nguyên Tử (Atomic File Replacement)** chống mất điện đột ngột. Đồng bộ cấu hình từ xa thông qua giao thức **MQTT Downlink** (được xử lý tập trung bởi MQTT Adapter), loại bỏ hoàn toàn các tác vụ polling HTTP dư thừa để tiết kiệm bộ nhớ RAM và ngăn chặn xung đột mạng.
+Lưu cấu hình cục bộ (lịch, rule, danh sách cảm biến) trên phân vùng `storage` (SPIFFS, offset `0x620000`, 2 MB, mount tại `/spiffs`). Thiết bị phải hoạt động đúng sau mất điện ở **bất kỳ** thời điểm nào, kể cả giữa lúc ghi.
+
+**Vì sao không dùng "ghi .tmp rồi rename" (Q4):** trên SPIFFS, `rename()` không ghi đè được file đích, nên code phải `unlink` file cũ trước khi rename → có một khoảng thời gian không tồn tại file nào. SPIFFS cũng không có journal. Do đó dùng hai bản A/B.
 
 #### 4.3.2 Chức năng
 
-| ID | Chức năng | Mô tả |
-|---|---|---|
-| ST-01 | Mount LittleFS An Toàn | `esp_vfs_littlefs_register()` cho partition "storage", tự động format phục hồi nếu partition hỏng |
-| ST-02 | Ghi Tệp Nguyên Tử (Atomic Write) | Ghi dữ liệu ra file tạm `.tmp`, gọi `fflush()`, sau đó dùng POSIX `rename()` tráo đổi tức thời |
-| ST-03 | Quản lý `schedule.json` | Lưu trữ cấu hình lịch biểu, báo thức. Backend cập nhật qua MQTT Downlink |
-| ST-04 | Quản lý `rules.json` | Lưu trữ các quy tắc tự động hóa nội bộ (Rule Engine) |
-| ST-05 | Quản lý `device_list.json` | Lưu trữ danh sách cảm biến BLE và thiết bị ngoại vi đã đăng ký |
-| ST-06 | Ringbuffer Offline Fallback | Lưu trữ 100 bản tin sự kiện gần nhất trong RAM/LittleFS khi không có thẻ nhớ MicroSD |
+**ST-01 — Mount.** Mount SPIFFS `storage` tại `/spiffs`; mount lỗi → format rồi mount lại, log `[STORAGE] formatted`, và cấu hình được tải lại từ cloud khi có mạng.
+- `[implemented]` (`storage.c:100–115`)
 
-#### 4.3.3 API & Cơ chế Ghi Nguyên Tử
+**ST-02 — Ghi A/B có CRC.** Mỗi file cấu hình logic `X` (`schedule`, `rules`, `devices`) có hai bản vật lý `/spiffs/X.a` và `/spiffs/X.b`. Định dạng mỗi bản: header 12 byte `{magic "SCG1" (4), seq (u32), crc32 (u32)}` + nội dung JSON. Ghi:
+1. Chọn bản **cũ hơn** (seq nhỏ hơn, hoặc bản hỏng).
+2. Ghi header với `seq = seq_mới_nhất + 1` và CRC32 của nội dung, ghi nội dung, `fflush` + `fsync`, `fclose`.
+3. Đọc lại và kiểm CRC; sai → trả lỗi, bản còn lại không bị đụng tới.
+- Lý do: lúc nào cũng còn ít nhất một bản nguyên vẹn; không phụ thuộc vào `rename`.
+- `[deviation]` — hiện ghi `fopen("w")` đè trực tiếp (`storage.c:22`) hoặc `.tmp`+`unlink`+`rename` (`rule_engine.c`, `scheduler.c`); đối soát 4.3.1, 4.3.2, Đợt 2
+
+**ST-03 — Đọc A/B.** Đọc cả hai bản; chọn bản có CRC đúng và `seq` lớn nhất. Không bản nào hợp lệ → dùng cấu hình rỗng, log `[STORAGE] X: no valid copy`, và không ghi đè gì cho tới khi có cấu hình mới.
+- `[deviation]` — Đợt 2
+
+**ST-04 — Không ghi khi nội dung không đổi.** Trước khi ghi, so CRC32 của nội dung mới với bản hiện hành; trùng → bỏ qua (retained message gửi lại mỗi lần reconnect không được làm mòn flash).
+- `[deviation]` — Đợt 2
+
+**ST-05 — Một API ghi dùng chung.** `rule_engine`, `scheduler`, `ble_adapter` chỉ lưu qua `storage_save(X, json)` / `storage_load(X)`. Không module nào tự `fopen` file cấu hình.
+- Lý do: hiện ba module tự ghi theo ba cách khác nhau; `storage_save_device_list_json` tồn tại nhưng không ai gọi.
+- `[deviation]` — Đợt 2
+
+**ST-06 — Ghi flash không chạy trong dispatcher hay task MQTT.** Cấu hình từ cloud được chuyển vào hàng đợi của một task lưu trữ (Core 1, prio 3, hàng đợi 4 mục); task này parse, kiểm tra, ghi (ST-02), rồi post `EVT_CONFIG_UPDATED_FROM_CLOUD` kèm cờ `CONFIG_TYPE_SCHEDULE|RULES|DEVICES`.
+- `[deviation]` — hiện parse + ghi trong task MQTT; đối soát 4.3.3, Đợt 3
+
+**ST-07 — Một topic cấu hình gộp.** Cloud gửi một bản tin retained `gateway/{id}/config/schedule` chứa `{schedules, rules, timezone, ble_sensors}`. Task lưu trữ tách và ghi từng file.
+- `[implemented]` (gộp) — đối soát 4.3.4
+
+**ST-09 — Cấu hình chỉ có một nơi lưu: SPIFFS.** Rule và lịch không được đọc/ghi trên thẻ SD.
+- Hiện trạng: `scheduler.c:307–395` và `rule_engine.c:265–408` ghi **cả** `/sdcard/{schedule,rules}.json` và `/spiffs/…`, và khi nạp thì **ưu tiên bản trên SD**. Hai bản có thể lệch nhau (thẻ rút ra cắm lại, thẻ từ máy khác); bản trên thẻ đè bản trong flash lúc boot; ai cầm thẻ có thể chèn rule bật sưởi.
+- Di trú: lần boot đầu với firmware mới, nếu SPIFFS chưa có bản A/B hợp lệ mà SD có file cũ → nhập một lần, rồi đổi tên file trên SD thành `.imported`.
+- `[deviation]` — mới phát hiện ở gate v1.1, Đợt 2
+
+**ST-08 — RAM fallback cho log sự kiện khi không có thẻ SD:** 50 bản ghi gần nhất (`SD_RAM_FALLBACK_CAPACITY`).
+- `[implemented]`
+
+#### 4.3.3 Cấu trúc thư mục `/spiffs`
+
+```
+/spiffs/
+├── schedule.a, schedule.b     ← lịch & báo thức (ST-02)
+├── rules.a,    rules.b        ← rule tự động
+├── devices.a,  devices.b      ← cảm biến BLE đã đăng ký (§4.5 BA-01)
+└── config.json                ← cấu hình nạp tại chỗ (§4.12)
+```
+
+**Di trú:** lần boot đầu với firmware mới, nếu chưa có `X.a`/`X.b` mà có file cũ (`schedule.json`, `rules.json`) → đọc file cũ, ghi thành bản A, rồi xoá file cũ. Cấu hình hiện có trên máy không bị mất.
+
+#### 4.3.4 API (`storage.h`)
 
 ```c
-void storage_init(void);
-// Hành vi: Mount LittleFS trên phân vùng "storage" (offset 0x620000, size 2MB).
-//          Nếu lỗi mount -> tự động format lại phân vùng và khởi tạo cấu trúc thư mục sạch.
-
-bool storage_atomic_write_file(const char *path, const char *content);
-// Hành vi: Ghi nguyên tử an toàn tuyệt đối trước sự cố mất nguồn:
-//   1. Mở file tạm: snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
-//   2. fwrite() toàn bộ content vào tmp_path, gọi fflush(f) và fsync(fileno(f)).
-//   3. fclose(f).
-//   4. Gọi POSIX rename(tmp_path, path) để tráo đổi nguyên tử.
-//   -> Nếu mất điện giữa chừng: File cũ vẫn nguyên vẹn 100%, không bao giờ bị 0 bytes.
-
-char *storage_load_file_string(const char *path);
-// Hành vi: Đọc toàn bộ nội dung file text.
-// Trả về: Chuỗi heap malloc (caller PHẢI free), hoặc NULL nếu file không tồn tại.
-
-bool storage_save_schedule_json(const char *json_str);
-char *storage_load_schedule_json(void);
-
-bool storage_save_rules_json(const char *json_str);
-char *storage_load_rules_json(void);
-
-bool storage_save_device_list_json(const char *json_str);
-char *storage_load_device_list_json(void);
+typedef enum { STORE_SCHEDULE, STORE_RULES, STORE_DEVICES } store_id_t;
+void  storage_init(void);
+bool  storage_is_mounted(void);
+bool  storage_save(store_id_t id, const char *json);   // ST-02, ST-04
+char *storage_load(store_id_t id);                     // ST-03; caller free()
 ```
 
-#### 4.3.4 Cấu trúc thư mục LittleFS (`/storage/`)
+#### 4.3.5 Verification Contracts — Storage
 
-```
-/storage/
-├── schedule.json        ← Backend gửi qua MQTT Downlink, Gateway lưu và thực thi
-├── rules.json           ← Backend / Web App gửi qua MQTT, Rule Engine nạp thực thi
-├── device_list.json     ← Danh sách cảm biến BLE đã gán nhãn
-└── fallback_events.bin  ← Vùng đệm sự kiện khẩn cấp khi không cắm thẻ nhớ SD
-```
+**FR-ST-01 — A/B chịu mất điện (ST-02, ST-03)**
+- **Tier:** host
+- **Test:** `test/host/test_storage_ab.c` biên dịch `storage.c` thật trên thư mục tạm; mô phỏng mất điện bằng cách cắt file đang ghi ở mọi độ dài 0…N byte. — test: missing
+- **Expected:** với mọi điểm cắt, `storage_load` trả **đúng** nội dung cũ hoặc nội dung mới, không bao giờ NULL khi trước đó đã có bản hợp lệ, không bao giờ JSON cụt.
+- **Prohibited:** cả hai bản cùng bị ghi trong một lần `storage_save`.
 
-#### 4.3.5 Cơ chế Đồng bộ Cấu hình qua MQTT Downlink & Storage Worker Task
+**FR-ST-02 — Không ghi lại nội dung trùng (ST-04)**
+- **Tier:** host — test: missing
+- **Expected:** gọi `storage_save` hai lần cùng nội dung → lần hai không mở file để ghi.
 
-Nhằm tuân thủ tuyệt đối nguyên tắc **Non-Blocking Dispatcher (§4.1.6)** và **Inversion of Control (§3.3)**, toàn bộ thao tác I/O Flash, phân tích cú pháp JSON nặng và kiểm tra tính toàn vẹn được giao cho **Storage Worker Task** chạy bất đồng bộ trên **Core 1 (Priority 3)**:
+**FR-ST-04 — Một API, một nơi lưu, không ghi flash trong luồng mạng (ST-05, ST-06, ST-07, ST-09)**
+- **Tier:** host (review tĩnh trong CI) + target
+- **Expected:** `grep -n 'fopen' firmware/main/{rule_engine,scheduler,ble_adapter,mqtt_adapter}.c` không có đường dẫn `/spiffs` hay `/sdcard/*.json`; target: nhận `config/schedule` mới → log `[STORAGE] saved` xuất hiện từ task lưu trữ (tên task trong log), không phải từ `mqtt_task`; cắm thẻ SD chứa `rules.json` khác → sau reboot `rule list` không đổi.
 
-```
-MQTT Broker                  Gateway MQTT Adapter             Storage Worker Task (Core 1)    Event Bus / Subsystems
-     │                                │                               │                               │
-     │── publish(config/{type}) ─────►│                               │                               │
-     │   (QoS 1, retained)            │── Enqueue job ───────────────►│                               │
-     │                                │   (Non-blocking queue)        │── Check Hash/CRC (Skip if same)
-     │                                │                               │── Atomic LittleFS Write (.tmp)│
-     │                                │                               │── cJSON_Parse & Validation    │
-     │                                │                               │── Rename .tmp -> config.json  │
-     │                                │                               │── post(EVT_CONFIG_UPDATED) ──►│
-     │                                │                               │   (FLAGS: RULES/SCHED/DEVICES)│
-     │                                │                               │                               ├── rule_engine reloads rules
-     │                                │                               │                               ├── scheduler reloads schedule
-     │                                │                               │                               └── ble_adapter updates WHITELIST!
-```
-
-**Các bước xử lý chuẩn hóa:**
-1. **MQTT Adapter tiếp nhận:** Nhận bản tin `gateway/{id}/config/{type}` (`type` $\in$ `{"schedule", "rules", "devices"}`), đóng gói con trỏ payload và sao chép vào `s_config_worker_queue` (10 slots) với timeout = 0ms. Không thực hiện I/O trên luồng mạng.
-2. **Kiểm tra Chống Mòn Flash (Hash / CRC Check):** Storage Worker Task tính toán SHA-256 hoặc CRC32 của nội dung payload và so sánh với hash của tệp đang lưu trên Flash. Nếu nội dung hoàn toàn trùng khớp (thường gặp khi nhận lại retained message lúc reconnect), worker bỏ qua thao tác ghi Flash, bảo vệ tuổi thọ ô nhớ Flash LittleFS.
-3. **Ghi Tệp Nguyên Tử (Atomic LittleFS Write):** Ghi nội dung vào tệp tạm `/storage/{type}.json.tmp`, gọi `fflush()` và `fsync()`.
-4. **Xác thực Cú pháp (Validation):** Phân tích `cJSON_Parse()`. Nếu JSON không hợp lệ, worker hủy bỏ tệp `.tmp`, ghi cảnh báo `ESP_LOGE` và không ghi đè tệp chính thức.
-5. **Hoán đổi Nguyên tử (Atomic Rename):** Sử dụng `rename("/storage/{type}.json.tmp", "/storage/{type}.json")`.
-6. **Phát Sự Kiện Độc Lập (Inversion of Control):** Phát sự kiện `EVT_CONFIG_UPDATED_FROM_CLOUD` kèm cờ `config_type_flags_t` (`CONFIG_TYPE_SCHEDULE`, `CONFIG_TYPE_RULES`, hoặc `CONFIG_TYPE_DEVICES`).
-   - `rule_engine` tự reload khi nhận cờ `CONFIG_TYPE_RULES`.
-   - `scheduler` tự reload khi nhận cờ `CONFIG_TYPE_SCHEDULE`.
-   - `ble_adapter` tự đọc lại `device_list.json` và cập nhật tức thời bảng Whitelist MAC Address (`s_known_devices[]`) khi nhận cờ `CONFIG_TYPE_DEVICES` mà không cần khởi động lại chip.
-
-#### 4.3.6 Verification Contract — Module Storage
-
-**Verification Contract — FR-ST-01: Ghi đè file JSON nguyên tử, chống mòn Flash & Nạp Whitelist**
-- **Tier:** target
-- **Preconditions:** Gateway đã mount LittleFS thành công, file `/storage/schedule.json` đang chứa dữ liệu hợp lệ (10 mục lịch hẹn); Storage Worker Task đang vận hành trên Core 1.
-- **Stimulus:**
-  1. Gửi bản tin cấu hình `gateway/{id}/config/schedule` giống hệt 100% nội dung hiện hành qua MQTT Broker.
-  2. Gửi bản tin cấu hình `gateway/{id}/config/devices` mới bổ sung thêm cảm biến `sensor_livingroom` (MAC `11:22:33:44:55:66`).
-  3. Gửi bản tin cấu hình `gateway/{id}/config/rules` mới dung lượng 4KB; đồng thời ngắt nguồn điện đột ngột trong vòng 20ms kể từ khi bắt đầu ghi.
-- **Expected:**
-  1. Khi nhận payload trùng: Log in `[STORAGE] Hash matches existing file, skipping flash write`, số chu kỳ ghi Flash không tăng.
-  2. Khi nhận devices mới: Storage ghi thành công, phát `EVT_CONFIG_UPDATED_FROM_CLOUD` với cờ `CONFIG_TYPE_DEVICES`; `ble_adapter` nạp ngay MAC mới vào Whitelist mà không cần reboot.
-  3. Sau sự cố ngắt nguồn: Mount lại LittleFS thành công không lỗi `DIRTY_FS`. Tệp `/storage/rules.json` còn nguyên vẹn 100% (file cũ hoặc file mới hoàn chỉnh), không bao giờ bị 0 bytes hoặc JSON cụt.
-- **Timing / tolerance:** Thời gian phân tích và cập nhật cấu hình của Worker Task $\le 100\text{ms}$; thời gian mount LittleFS lúc boot $\le 150\text{ms}$.
-- **Prohibited:** Dispatcher task thực hiện ghi Flash; file bị 0 bytes khi mất nguồn; ghi Flash liên tục khi nhận bản tin retained không thay đổi; `ble_adapter` không nhận diện được sensor mới sau cập nhật.
-- **Operator instructions:**
-  1. Nạp firmware, theo dõi terminal: `[STORAGE] LittleFS mounted successfully`.
-  2. Publish lại cùng 1 cấu hình từ broker, xác nhận terminal báo skip write.
-  3. Publish cấu hình devices mới, dùng lệnh CLI `ble status` kiểm tra cảm biến mới xuất hiện tức thì trong danh sách.
-  4. Thực hiện bài test ngắt nguồn khi ghi và dùng lệnh `storage verify` kiểm tra tính toàn vẹn.
+**FR-ST-03 — Di trú cấu hình cũ**
+- **Tier:** manual
+- **Stimulus:** flash firmware mới lên board đang có rule/lịch.
+- **Expected:** sau boot, `rule list` và `schedule list` giống output trước khi flash (Đợt 0 đã lưu).
 
 ---
 
@@ -812,16 +804,17 @@ Setup Wi-Fi lần đầu qua SoftAP + Captive Portal. Không cần mobile app �
 
 | ID | Chức năng | Mô tả |
 |---|---|---|
-| WP-01 | Kiểm tra NVS có Wi-Fi config | Boot → đọc NVS "wifi_cfg" (SSID, pass, softap_pass, danh sách Wi-Fi đã lưu `w_count`, `w_ssid_*`) |
-| WP-02 | SoftAP Thích Ứng (Open khi mới reset, WPA2-PSK khi đã cấu hình) | AP name: "SmartClock-Setup". Khi chưa cấu hình (xuất xưởng / sau factory reset): Chế độ `WIFI_AUTH_OPEN` (không mật khẩu) để kết nối tức thì. Khi truy cập web, bắt buộc yêu cầu người dùng thiết lập mật khẩu SoftAP mới trước, sau đó mới mở giao diện điều khiển. Khi đã có mật khẩu: SoftAP hoạt động ở chế độ `WIFI_AUTH_WPA2_PSK` |
-| WP-03 | Captive Portal tự mở trên trình duyệt | DNS redirect tất cả domain → IP của ESP32 (192.168.4.1); hiển thị màn hình cài đặt mật khẩu (nếu OPEN) hoặc mở thẳng Bảng điều khiển (nếu đã đặt mật khẩu) |
-| WP-04 | Giao diện Bảng Điều Khiển & Quản Lý Đa Mạng Wi-Fi (Saved Wi-Fi Manager) | Giao diện điều khiển hiển thị: (1) Danh sách các mạng Wi-Fi đã lưu trong NVS (tối đa 5 mạng), kèm trạng thái kết nối; (2) Chức năng Thêm mạng Wi-Fi mới (quét tự động hoặc nhập tay SSID + Password); (3) Sửa mật khẩu mạng đã lưu; (4) Xóa mạng khỏi danh sách; (5) Nút bấm chuyển kết nối ngay; (6) Điều khiển 4 kênh rơ-le và xem telemetry trực tiếp |
-| WP-05 | Lưu config vào NVS | Namespace "wifi_cfg" & "config_mgr": keys: `softap_pass`, `w_count`, `w_ssid_0..4`, `w_pass_0..4`, `timezone` |
-| WP-06 | Post events lên bus | `EVT_WIFI_CREDENTIALS_RECEIVED`, `EVT_WIFI_CONNECTED`, `EVT_WIFI_LOST` |
-| WP-07 | Factory Reset NVS toàn diện | Giữ BTN_BOOT ≥ 5s (khi không có chuông) hoặc CLI/API: Xóa sạch danh sách Wi-Fi đã lưu và mật khẩu SoftAP trong NVS, SoftAP trở về `WIFI_AUTH_OPEN`, yêu cầu người dùng tạo mật khẩu mới ở lần truy cập tiếp theo |
-| WP-08 | SoftAP luôn bật (Concurrent AP+STA) | SoftAP duy trì phát sóng liên tục cả khi Station đã kết nối Wi-Fi nhà thành công, cho phép truy cập Local Dashboard và quản lý danh sách Wi-Fi tại 192.168.4.1 |
-| WP-09 | Điều Phối Vô Tuyến Coexistence Trong Provisioning | Khi SoftAP đang ở trạng thái cấu hình ban đầu (chưa kết nối Station), Gateway tạm dừng BLE scanner (`ble_adapter_pause_scan()`) để nhường 100% tài nguyên RF 2.4GHz cho SoftAP phát Beacon và bắt tay kết nối với điện thoại, triệt tiêu hiện tượng rụng sóng Wi-Fi |
-| WP-10 | Tối Ưu Hóa Captive Portal & Chống Nghẽn Socket | (1) DNS Server chỉ spoof IPv4 Type A và ANY với IP 192.168.4.1, trả về `NOERROR` với `ANCOUNT=0` cho IPv6 Type AAAA; (2) Web Server trả header `Connection: close` trên mọi phản hồi để giải phóng socket TCP ngay lập tức; (3) Tự động chuyển hướng HTTP 302 Redirect về `http://192.168.4.1/` cho các probe của Apple, Android, Windows |
+| WP-01 | Kiểm tra NVS có Wi-Fi config | Boot → đọc NVS namespace `sys_cfg` (`wifi_ssid`, `wifi_pass`, `softap_pass`, `w_count`, `w_ssid_*`, `w_pass_*`). `[implemented]` |
+| WP-02 | SoftAP luôn WPA2, mật khẩu riêng từng máy (Q2) | AP name `SmartClock-Setup`. Lần boot đầu tiên, firmware sinh **mật khẩu mặc định riêng** (10 ký tự từ `esp_fill_random`, bảng chữ không gây nhầm như 0/O, 1/l), lưu NVS key `softap_dflt`, không bao giờ đổi. Khi người dùng chưa đặt mật khẩu riêng, SoftAP dùng `softap_dflt` và OLED hiện nó. Người dùng có thể đặt mật khẩu khác (≥ 8 ký tự) qua web local. Không có chế độ `WIFI_AUTH_OPEN`. **Lý do:** mạng mở cho phép người ở gần vào cấu hình trước chủ nhà; mật khẩu chung ("changeme") thì ai cũng biết. Mật khẩu chỉ hiện trên OLED nên cần có mặt vật lý. `[deviation]` — hiện mở khi chưa cấu hình; đối soát 1.13, 4.4.1, Đợt 2 |
+| WP-03 | Captive Portal tự mở trên trình duyệt | DNS redirect tất cả domain → 192.168.4.1; mở thẳng trang cài đặt. `[implemented]` |
+| WP-04 | Giao diện Bảng Điều Khiển & Quản Lý Đa Mạng Wi-Fi (Saved Wi-Fi Manager) | Giao diện điều khiển hiển thị: (1) Danh sách các mạng Wi-Fi đã lưu trong NVS (tối đa 5 mạng), kèm trạng thái kết nối; (2) Chức năng Thêm mạng Wi-Fi mới (quét tự động hoặc nhập tay SSID + Password); (3) Sửa mật khẩu mạng đã lưu; (4) Xóa mạng khỏi danh sách; (5) Nút bấm chuyển kết nối ngay; (6) Điều khiển 4 kênh rơ-le và xem telemetry trực tiếp `[implemented]` |
+| WP-05 | Lưu config vào NVS | Namespace `sys_cfg` (§4.4.6). Namespace `wifi_cfg` của ESP-IDF chỉ bị xoá khi reset. `[implemented]` |
+| WP-06 | Post events lên bus | `EVT_WIFI_CREDENTIALS_RECEIVED`, `EVT_WIFI_CONNECTED`, `EVT_WIFI_LOST` `[implemented]` |
+| WP-07 | **Reset xưởng (Q8)** | **Kích hoạt:** giữ BTN_BOOT (GPIO 0) ≥ 5 s khi không có chuông; CLI `system factory-reset confirm`; `POST /api/system/factory_reset` với body `{"confirm":true}` (API key). Ba đường gọi **cùng một hàm** `config_manager_factory_reset()`. **Xoá:** rule, lịch, danh sách cảm biến BLE, danh sách Wi-Fi, `softap_pass` người dùng đặt, `/sdcard/data/sync_queue.bin`, file cấu hình cũ trên SD. **Sinh mới:** claim PIN, API key. **Giữ:** `gw_id`, IMEI/MAC, `softap_dflt`, múi giờ, MQTT URI, log CSV trên SD. **Báo cloud:** publish `system/factory_reset` (QoS 1) — offline thì lưu cờ NVS và gửi khi kết nối lại; backend gỡ claim và xoá rule/lịch/thiết bị của gateway (§5 BE-17). Sau đó **reboot**. OLED hiện `FACTORY RESET` trong lúc thực hiện. **Lý do:** cần một cách duy nhất, đoán trước được để đưa máy về trạng thái xuất xưởng (bán/cho lại, cấu hình hỏng); cùng tên phải cùng hành vi. **Hiện trạng:** nút xoá rule/lịch/Wi-Fi + đổi PIN nhưng không xoá cảm biến, không đổi API key, không báo cloud, không reboot; CLI/API chỉ xoá Wi-Fi. `[deviation]` — đối soát 1.9, Đợt 2 |
+| WP-11 | **Mở SoftAP bằng GPIO 7 (Q8)** | GPIO 7: input, pull-up nội, **active-LOW** (nút nhấn nối GPIO 7 ↔ GND). Giữ ≥ 3 s → bật SoftAP `SmartClock-Setup` (WPA2, `softap_pass` hoặc `softap_dflt`) trong **10 phút**, OLED hiện trang setup (SSID, mật khẩu, IP, thời gian còn lại). Không xoá cấu hình nào; STA vẫn giữ mạng cũ cho tới khi người dùng chọn mạng mới. Hết 10 phút mà STA ổn định → tắt SoftAP (WP-08). Nhấn < 3 s: bỏ qua. **Lý do:** đổi router/mật khẩu Wi-Fi là việc thường gặp, không được đòi reset xưởng. `[deviation]` — Đợt 2; `[hw-check]` cần gắn nút |
+| WP-08 | SoftAP chỉ bật khi cần (Q3) | SoftAP **tắt** sau khi STA giữ kết nối liên tục 5 phút (Local Dashboard vẫn truy cập được qua IP trong mạng nhà). SoftAP **bật lại** khi: STA mất kết nối > 2 phút; hoặc chưa có Wi-Fi nào; hoặc người dùng giữ nút GPIO 7 ≥ 3 s (WP-11) — bật trong 10 phút. **Lý do:** SoftAP phát 24/7 là thêm một cửa vào hệ thống và chiếm thời gian vô tuyến của BLE. `[deviation]` — hiện luôn bật; đối soát 4.4.3, Đợt 2 |
+| WP-09 | Điều Phối Vô Tuyến Coexistence Trong Provisioning | Khi SoftAP đang ở trạng thái cấu hình ban đầu (chưa kết nối Station), Gateway tạm dừng BLE scanner (`ble_adapter_pause_scan()`) để nhường 100% tài nguyên RF 2.4GHz cho SoftAP phát Beacon và bắt tay kết nối với điện thoại, triệt tiêu hiện tượng rụng sóng Wi-Fi `[implemented]` |
+| WP-10 | Tối Ưu Hóa Captive Portal & Chống Nghẽn Socket | (1) DNS Server chỉ spoof IPv4 Type A và ANY với IP 192.168.4.1, trả về `NOERROR` với `ANCOUNT=0` cho IPv6 Type AAAA; (2) Web Server trả header `Connection: close` trên mọi phản hồi để giải phóng socket TCP ngay lập tức; (3) Tự động chuyển hướng HTTP 302 Redirect về `http://192.168.4.1/` cho các probe của Apple, Android, Windows `[implemented]` |
 
 #### 4.4.3 API
 
@@ -829,20 +822,19 @@ Setup Wi-Fi lần đầu qua SoftAP + Captive Portal. Không cần mobile app �
 void wifi_provisioning_init(void);
 // Hành vi:
 //   Khởi tạo chế độ WIFI_MODE_APSTA (Concurrent AP+STA)
-//   Nếu NVS chưa có softap_pass (hoặc rỗng) → Bật SoftAP "SmartClock-Setup" ở chế độ WIFI_AUTH_OPEN (không mật khẩu)
-//   Nếu NVS đã có softap_pass → Bật SoftAP "SmartClock-Setup" với WPA2-PSK (mật khẩu người dùng đã đặt)
+//   SoftAP "SmartClock-Setup" luôn WPA2-PSK: softap_pass nếu người dùng đã đặt, ngược lại softap_dflt (WP-02)
 //   Đọc NVS "wifi_cfg" / danh sách Wi-Fi đã lưu
 //   Nếu có mạng đã lưu → esp_wifi_connect() vào mạng ưu tiên
 //   Nếu không → hiển thị màn hình OLED Provisioning nhắc người dùng kết nối qua SoftAP
 
-void wifi_provisioning_factory_reset(void);
-// Hành vi: Xóa toàn bộ NVS wifi_cfg và danh sách Wi-Fi đã lưu, đặt lại SoftAP về chế độ OPEN, reboot
+void wifi_provisioning_force_reset(void);   // nội bộ: dùng bởi config_manager_factory_reset() và CLI `wifi reset`
+void wifi_provisioning_open_softap(uint32_t minutes);  // WP-11 (mới)
 
 bool wifi_provisioning_is_configured(void);
 // Trả về: true nếu đã có SSID/password trong NVS
 
 bool wifi_provisioning_is_softap(void);
-// Trả về: true vì SoftAP luôn bật ở chế độ Concurrent AP+STA
+// Trả về: true khi SoftAP đang phát (WP-08)
 ```
 
 #### 4.4.4 Captive Portal & Dashboard Flow
@@ -850,16 +842,13 @@ bool wifi_provisioning_is_softap(void);
 ```
 User (Phone/PC)               ESP32 SoftAP                Web Server & NVS
   │                                │                             │
-  │── Kết nối SoftAP OPEN ────────►│ (Chưa có mật khẩu)          │
+  │── Kết nối SoftAP (mật khẩu ───►│ (đọc trên OLED)             │
+  │   riêng máy, WPA2)             │                             │
   │   "SmartClock-Setup"           │                             │
   │                                │                             │
-  │── Truy cập http://192.168.4.1 ─►│── Kiểm tra softap_pass ────►│
-  │                                │   Chưa có mật khẩu          │
-  │◄── Màn hình Đặt Mật Khẩu Mới ──│◄────────────────────────────│
-  │    (Bắt buộc >= 8 ký tự)       │                             │
-  │                                │                             │
-  │── Nhập mật khẩu SoftAP mới ───►│── Lưu NVS & nâng WPA2 ─────►│
-  │                                │                             │
+  │── Truy cập http://192.168.4.1 ─►│                             │
+  │   (tuỳ chọn: đổi mật khẩu ────►│── Lưu NVS softap_pass ─────►│
+  │    SoftAP, >= 8 ký tự)         │                             │
   │◄── MỞ BẢNG ĐIỀU KHIỂN CHÍNH ───│◄────────────────────────────│
   │    (Quản lý Wi-Fi đã lưu,      │                             │
   │     Thêm / Sửa / Xóa Wi-Fi,    │                             │
@@ -868,159 +857,153 @@ User (Phone/PC)               ESP32 SoftAP                Web Server & NVS
 
 #### 4.4.6 NVS Storage
 
+> Sinh từ `config_manager.c` (namespace `sys_cfg`, dòng 20, 285–372, 584–617).
+
 | Namespace | Key | Type | Giá trị mặc định / Ví dụ | Mô tả |
 |---|---|---|---|---|
-| `wifi_cfg` | `ssid` | string (max 33) | `""` (Rỗng khi xuất xưởng) | Tên Wi-Fi Station đang kết nối hiện tại |
-| `wifi_cfg` | `password` | string (max 65) | `""` (Rỗng khi xuất xưởng) | Mật khẩu Wi-Fi Station hiện tại |
-| `wifi_cfg` | `timezone` | string (max 64) | `"ICT-7"` | Chuỗi định dạng múi giờ POSIX |
-| `wifi_cfg` | `softap_pass` | string (max 65) | `""` (Rỗng ban đầu, WPA2 khi người dùng đặt) | Mật khẩu SoftAP Gateway |
-| `wifi_cfg` | `w_count` | uint8_t (max 5) | `0` | Số lượng mạng Wi-Fi đã lưu |
-| `wifi_cfg` | `w_ssid_0..4` | string (max 33) | `""` | Tên các SSID đã lưu |
-| `wifi_cfg` | `w_pass_0..4` | string (max 65) | `""` | Mật khẩu tương ứng các SSID đã lưu |
+| `sys_cfg` | `wifi_ssid` / `wifi_pass` | string | `""` | Wi-Fi Station hiện tại |
+| `sys_cfg` | `w_count`, `w_ssid_0..4`, `w_pass_0..4` | u8 / string | `0` / `""` | Tối đa 5 mạng đã lưu |
+| `sys_cfg` | `softap_pass` | string | `""` | Mật khẩu SoftAP người dùng đặt; rỗng → `softap_dflt` |
+| `sys_cfg` | `softap_dflt` | string (11) | sinh lần boot đầu | Mật khẩu SoftAP riêng từng máy (WP-02) *(mới)* |
+| `sys_cfg` | `timezone` | string | `"ICT-7"` | |
+| `sys_cfg` | `gw_id`, `api_key`, `claim_pin`, `mqtt_uri`, `mqtt_interval` | | | §4.12 |
 
-#### 4.4.7 Verification Contract — Wi-Fi Provisioning & SoftAP Lifecycle
+#### 4.4.7 Verification Contracts — Wi-Fi Provisioning
 
-**Verification Contract — FR-WIFI-01: SoftAP Thích Ứng (Open khi mới reset, bắt buộc đặt mật khẩu trước khi mở Bảng Điều Khiển & Quản lý Wi-Fi đã lưu)**
+**FR-WIFI-01 — SoftAP không bao giờ mở (WP-02)**
+- **Tier:** manual
+- **Preconditions:** firmware mới; thực hiện Wi-Fi reset (giữ BOOT 5 s).
+- **Stimulus:** trên điện thoại mở danh sách Wi-Fi, chọn `SmartClock-Setup`.
+- **Expected:** mạng hiện biểu tượng khoá (WPA2); OLED trang setup hiện mật khẩu; nhập đúng mật khẩu đó → kết nối được, captive portal mở. Thực hiện Wi-Fi reset lần hai → mật khẩu trên OLED **giống** lần một.
+- **Prohibited:** `SmartClock-Setup` xuất hiện là mạng mở; mật khẩu là `changeme` hoặc giống giữa hai board khác nhau.
+- **Operator instructions:** 1. Giữ nút GPIO 7 trong 3 s (WP-11), chờ OLED hiện trang setup. 2. Chụp OLED. 3. Chụp màn hình danh sách Wi-Fi của điện thoại. 4. Kết nối bằng mật khẩu trên OLED, báo kết quả. 5. Lặp lại bước 1–2, so mật khẩu.
+
+**FR-WIFI-02 — SoftAP tắt khi STA ổn định, bật lại khi mất (WP-08)**
+- **Tier:** manual
+- **Stimulus:** (1) để board kết nối Wi-Fi nhà 6 phút; (2) tắt router 3 phút; (3) bật router, chờ 6 phút; (4) giữ nút GPIO 7 trong 3 s.
+- **Expected:** (1) trong khoảng 5–6 phút `SmartClock-Setup` biến mất khỏi danh sách Wi-Fi, serial `[WIFI] SoftAP off (STA stable)`; (2) trong khoảng 2–3 phút sau khi mất mạng SoftAP xuất hiện lại; (3) SoftAP tắt lại; (4) SoftAP xuất hiện trong 10 phút.
+- **Prohibited:** relay, rule, BLE bị gián đoạn khi SoftAP bật/tắt.
+
+**FR-WIFI-03 — Reset xưởng (WP-07)**
 - **Tier:** target
-- **Preconditions:** Gateway đã nạp firmware mới; NVS ở trạng thái mặc định (chưa cấu hình); router Wi-Fi 2.4GHz đang phát sóng thử nghiệm.
-- **Stimulus:**
-  1. Khởi động Gateway lần đầu (hoặc sau Factory Reset): Dùng điện thoại/laptop kết nối vào SoftAP `SmartClock-Setup` (OPEN, không mật khẩu).
-  2. Mở trình duyệt truy cập `http://192.168.4.1/`: Quan sát màn hình bắt buộc thiết lập mật khẩu SoftAP mới (chưa cho phép vào thẳng Dashboard).
-  3. Nhập mật khẩu SoftAP mới ($\ge 8$ ký tự, VD: `Admin@12345`) và bấm xác nhận.
-  4. Hệ thống lưu mật khẩu, nâng cấp SoftAP sang WPA2-PSK và mở ngay Giao diện Điều Khiển (Dashboard).
-  5. Trong Bảng điều khiển:
-     - Quan sát danh sách Wi-Fi đã lưu (ban đầu trống).
-     - Thực hiện Thêm mạng Wi-Fi: bấm quét mạng (hoặc nhập SSID/Password), bấm Lưu & Kết nối.
-     - Kiểm tra mạng vừa thêm xuất hiện trong danh sách đã lưu.
-     - Thực hiện Sửa mật khẩu hoặc Xóa mạng khỏi danh sách.
-  6. Nhấn giữ Nút 1 (`BTN_BOOT` / GPIO 0) liên tục trong $\ge 5\text{s}$ khi còi không reo (hoặc gửi CLI `system factory-reset`).
-- **Expected:**
-  1. Khi chưa có mật khẩu: SoftAP phát `WIFI_AUTH_OPEN`, cấp IP DHCP $\le 2\text{s}$. Truy cập web hiện form đặt mật khẩu SoftAP đầu tiên. BLE scanner tạm dừng (`ble_adapter_pause_scan()`) để bảo đảm 100% tài nguyên RF cho SoftAP, không rụng beacon.
-  2. DNS Server phản hồi hợp lệ cho Type A/ANY, trả về `NOERROR` rỗng cho IPv6 AAAA. Mọi phản hồi HTTP mang header `Connection: close` tránh nghẽn socket. Các URL probe của hệ điều hành được chuyển hướng 302 về `http://192.168.4.1/`.
-  3. Không cho phép xem cấu hình hay điều khiển thiết bị nếu chưa đặt mật khẩu SoftAP mới.
-  4. Sau khi đặt mật khẩu: Mở Giao diện Điều khiển đầy đủ tính năng; danh sách Wi-Fi hỗ trợ Thêm, Sửa, Xóa và Kết nối tức thì (lưu tối đa 5 mạng vào NVS).
-  5. Sau khi kết nối Station thành công: BLE scanner tự động kích hoạt lại với 30% Duty Cycle (100ms itvl, 30ms window) hoạt động đồng thời 24/7 với Wi-Fi.
-  6. Lần khởi động hoặc kết nối lại tiếp theo: SoftAP yêu cầu mật khẩu WPA2-PSK đã đặt mới cho phép kết nối.
-  7. Khi giữ nút $\ge 5\text{s}$: Xóa sạch danh sách Wi-Fi và mật khẩu SoftAP trong NVS; SoftAP trở về chế độ `OPEN` và quy trình lặp lại an toàn.
-- **Timing / tolerance:** Thời gian nhận diện giữ nút reset: $5.0 \pm 0.5\text{s}$. Thời gian tải trang web $\le 100\text{ms}$.
-- **Prohibited:** Cho phép vào giao diện điều khiển khi chưa đặt mật khẩu SoftAP; mất danh sách Wi-Fi đã lưu sau khi reboot thông thường; BLE chiếm dụng sóng làm rớt SoftAP trong lúc cấu hình.
-- **Operator instructions:**
-  1. Kết nối Wi-Fi `SmartClock-Setup` (OPEN).
-  2. Mở `http://192.168.4.1`, nhập mật khẩu SoftAP mới (tối thiểu 8 ký tự), bấm Lưu.
-  3. Trang web tự động mở Bảng Điều Khiển: thêm mạng Wi-Fi nhà bạn, kiểm tra trạng thái kết nối.
-  4. Thử tính năng sửa mật khẩu hoặc xóa mạng trong danh sách Wi-Fi đã lưu.
-  5. Quan sát log serial xác nhận BLE scan kích hoạt lại với 30% duty cycle sau khi Wi-Fi kết nối.
+- **Preconditions:** gateway đã claim, có ≥ 1 rule, ≥ 1 lịch, ≥ 1 cảm biến, Wi-Fi đã lưu. Lưu output `config show`, `rule list`, `schedule list`, `ble status`.
+- **Stimulus:** giữ BOOT 5 s (không có chuông).
+- **Expected:** OLED `FACTORY RESET`; board reboot trong ≤ 5 s; sau boot: `rule list`, `schedule list` = 0; `ble status` không có cảm biến; `config show` không có Wi-Fi, claim PIN và API key **khác** trước, `gw_id` và IMEI **giống** trước; SoftAP bật với `softap_dflt`. Khi có mạng lại, web app không còn thấy gateway trong tài khoản cũ.
+- **Lặp lại** bằng CLI `system factory-reset confirm` và `POST /api/system/factory_reset {"confirm":true}` → cùng kết quả. CLI thiếu `confirm` → từ chối.
+- **Prohibited:** giữ BOOT < 5 s gây reset; giữ BOOT lúc chuông reo gây reset; reset mà không reboot; cloud vẫn giữ rule cũ và đẩy lại xuống.
+
+**FR-WIFI-05 — Mở SoftAP bằng GPIO 7 không mất cấu hình (WP-11)**
+- **Tier:** manual · `[hw-check]` nút nối GPIO 7 ↔ GND
+- **Stimulus:** nhấn GPIO 7 1 s; sau đó giữ 3 s.
+- **Expected:** nhấn 1 s → không có gì; giữ 3 s → `SmartClock-Setup` xuất hiện trong ≤ 5 s, OLED hiện mật khẩu và thời gian còn lại; `rule list`, `ble status`, claim trên web **không đổi**; sau 10 phút SoftAP tắt.
+
+**FR-WIFI-04 — Nhiều mạng đã lưu, tạm dừng BLE khi provisioning (WP-04, WP-09)**
+- **Tier:** target
+- **Expected:** lưu tối đa 5 mạng; mạng thứ 6 bị **từ chối** kèm thông báo (`[deviation]` — hiện ghi đè âm thầm mạng thứ 5, `config_manager.c:443–446`); khi SoftAP ở chế độ cấu hình ban đầu, `ble status` báo scanner paused; khi STA kết nối, scanner chạy lại.
 
 ---
 
 ### 4.5 Module: BLE Telemetry Adapter (`ble_adapter.h/.c`)
 
 #### 4.5.1 Mô tả
-Chịu trách nhiệm quét thụ động liên tục (Passive BLE Advertisement Observer) các gói tin quảng bá môi trường (Service UUID `0x181A`, định dạng BTHome / Xiaomi BLE) từ các cảm biến nhiệt ẩm không dây xung quanh, giải mã và đẩy vào hệ sinh thái Gateway.
+Quét thụ động liên tục các gói quảng bá BLE của cảm biến nhiệt/ẩm, giải mã, và chỉ chuyển số đo của **cảm biến đã đăng ký** vào Event Bus. Cảm biến lạ chỉ được ghi vào danh sách "phát hiện" để người dùng chủ động thêm.
 
-#### 4.5.2 Chức năng
+**Mô hình bảo mật:** gói quảng bá BLE không mã hoá có thể bị bất kỳ ai trong tầm sóng giả mạo, kể cả giả MAC. Whitelist MAC chặn thiết bị lạ ngẫu nhiên và người dùng nhầm lẫn; nó **không** chống được kẻ tấn công chủ đích giả MAC của cảm biến thật. Chống giả mạo chủ đích cần BTHome mã hoá (`[deferred]`, §15). Vì vậy fail-safe của relay (§4.10) không được phép dựa vào việc số đo là thật: max-ON và lockout luôn áp dụng.
 
-| ID | Chức năng | Mô tả |
-|---|---|---|
-| BA-01 | Quản lý danh sách cảm biến BLE | Tra cứu `s_known_devices[]`, nạp từ `/storage/device_list.json` lúc boot; tự động cập nhật lại whitelist khi nhận `EVT_CONFIG_UPDATED_FROM_CLOUD` (cờ `CONFIG_TYPE_DEVICES`) |
-| BA-02 | Passive Scan Advertisement & Coexistence | `ble_scan_task` (Core 0, priority 5), quét thụ động với Software Coexistence Time-Slicing chuẩn (30% BLE Duty Cycle: itvl=160 (100ms), window=48 (30ms)); hỗ trợ tạm dừng khi SoftAP đang Provisioning |
-| BA-03 | Lọc trùng & Post Telemetry | Lọc trùng phần mềm (Software Dedupe Window); đẩy `EVT_BLE_DEVICE_DATA` với `ble_telemetry_t*` (temp, hum, batt, valid, ts) |
-| BA-04 | Phát hiện cảm biến offline | Không nhận beacon sau **60 giây** → post `EVT_DEVICE_OFFLINE_ALERT`. Tuyệt đối cố định 60s cho cảm biến sưởi, không nới lỏng |
-| BA-05 | Báo cáo nhịp tim Supervisor | Định kỳ 1000ms gọi `supervisor_report_heartbeat(TASK_HEARTBEAT_BLE)` |
+#### 4.5.2 Định dạng hỗ trợ
 
-#### 4.5.3 API
+| Định dạng | Nhận dạng | Trường | Trạng thái |
+|---|---|---|---|
+| Environmental Sensing | Service Data UUID `0x181A` | nhiệt độ, độ ẩm | `[implemented]` |
+| BTHome v2 không mã hoá | Service Data UUID `0xFCD2` | nhiệt độ (0x02), độ ẩm (0x03) | `[implemented]` |
+| Chuỗi `TEMP:<số>` | Manufacturer Data (0xFF) | nhiệt độ | `[implemented]` — chỉ dùng cho cảm biến tự chế; dễ giả mạo nhất |
+| BTHome v2 mã hoá (AES-CCM, bindkey) | `0xFCD2`, cờ mã hoá | — | `[deferred]` |
+| Xiaomi MiBeacon | `0xFE95` | — | `[deferred]` |
+
+Định dạng được tự nhận dạng theo gói; không có trường `parser_type` trong cấu hình.
+
+#### 4.5.3 Chức năng
+
+**BA-01 — Danh sách cảm biến đã đăng ký lưu bền.** Danh sách (tối đa `BLE_MAX_DEVICES = 16`, mỗi mục: `device_id`, `mac`, `name`, `metrics`) được lưu vào `/spiffs/devices.a|.b` theo cơ chế A/B + CRC (§4.3), nạp lại lúc boot **trước** khi bắt đầu quét. Mọi thay đổi (CLI `ble reg`, cloud `config/schedule`, web local) đều ghi file.
+- Lý do: hiện danh sách chỉ ở RAM; reboot lúc mất mạng → không còn cảm biến đăng ký cho tới khi cloud gửi lại. Khi bật BA-02 mà chưa có BA-01, rule sẽ ngừng chạy sau mỗi lần reboot offline.
+- **Phải hoàn thành trước BA-02.**
+- `[deviation]` — đối soát 4.3.5, 4.12.6, Đợt 3
+
+**BA-02 — Chỉ cảm biến đã đăng ký được phát số đo.** Gói từ MAC không có trong danh sách đã đăng ký **không** sinh `EVT_BLE_DEVICE_DATA`. Nó chỉ được ghi vào bảng `discovered` trong RAM (tối đa 16 mục, cũ nhất bị đẩy ra; mỗi mục: `mac`, `name`, định dạng, số đo cuối, RSSI, `last_seen`) và được báo lên cloud (§9) để người dùng chủ động đăng ký.
+- Lý do: hiện thiết bị lạ được tự thêm và số đo của nó đi thẳng vào rule engine → người lạ trong tầm sóng điều khiển được sưởi/quạt.
+- `[deviation]` — đối soát 4.5.1, 1.16, 14.2 (B2), Đợt 3
+
+**BA-03 — Khớp theo MAC, không theo tên.** Một gói chỉ được gán cho cảm biến đã đăng ký nếu MAC trùng. Ghép theo `name` chỉ được phép khi cảm biến đăng ký **chưa có MAC**, và chỉ một lần: sau khi gán, MAC được lưu (BA-01) và không bao giờ bị ghi đè bởi gói khác cùng tên.
+- Lý do: hiện một thiết bị phát trùng tên có thể ghi đè MAC của cảm biến thật.
+- `[deviation]` — đối soát 4.5.1, Đợt 3
+
+**BA-04 — Phát hiện offline theo từng cảm biến.** Mỗi cảm biến đã đăng ký có `last_seen_mono_us`. Một bộ kiểm tra chạy mỗi 1 s; khi `now − last_seen > 60 s` lần đầu, post `EVT_DEVICE_OFFLINE_ALERT` (`alert_type = ALERT_SENSOR_OFFLINE`, `device_id`) đúng **một** lần và đánh dấu offline. Khi có gói lại → đánh dấu online, post `EVT_DEVICE_ONLINE` *(mới)*. Ngưỡng 60 s cố định, không phụ thuộc trạng thái Wi-Fi.
+- Lý do: hiện không module nào post `EVT_DEVICE_OFFLINE_ALERT`; mọi handler fail-safe đăng ký cho sự kiện này không bao giờ chạy.
+- `[deviation]` — đối soát 4.5.3, 1.17, 11.1, Đợt 3
+
+**BA-05 — Không bịa số đo.** Gói không có độ ẩm → `ble_telemetry_t.has_humidity = false`; mọi tầng hiển thị/gửi đi "không có" (OLED `--`, JSON bỏ trường hoặc `null`). Rule độ ẩm chỉ dùng số đo có `has_humidity = true`.
+- Lý do: hiện gán 60.0 % `valid=true` → rule máy hút ẩm chạy theo số giả.
+- `[deviation]` — đối soát 4.5.8 (B3), Đợt 3
+
+**BA-06 — Lọc gói.** Một cảm biến chỉ sinh `EVT_BLE_DEVICE_DATA` khi (a) đã ≥ 2 s từ lần post trước, **hoặc** (b) nhiệt độ đổi ≥ 0.2 °C, **hoặc** (c) độ ẩm đổi ≥ 0.5 %.
+- `[implemented]` (`ble_adapter.c:250–252`)
+
+**BA-07 — Quét thụ động, nhường sóng cho Wi-Fi.** `passive=1`, `filter_duplicates=0` (để nhận beacon lặp lại), `itvl=160` (100 ms), `window=48` (30 ms) = 30 % thời gian vô tuyến. Tạm dừng quét khi SoftAP đang provisioning; chạy lại khi STA kết nối.
+- `[implemented]` (`ble_adapter.c:330–335`, `wifi_provisioning.c`)
+
+**BA-08 — Nhịp tim supervisor.** `ble_scan_task` báo nhịp tim mỗi 1 s.
+- `[implemented]`
+
+**BA-10 — Không có cảm biến cài cứng.** Lúc boot, danh sách cảm biến chỉ đến từ storage (BA-01). Không có `device_id` hay MAC nào được đăng ký sẵn trong code.
+- Lý do: hiện `ble_adapter_init()` đăng ký cứng `sensor_temp_01` (`FA:BB:CC:11:22:33`) và `sensor_hum_01` (`FA:BB:CC:44:55:66`) mỗi lần boot (`ble_adapter.c:382–383`; thấy trên board 13/12/2026). Kết hợp với ghép theo tên (BA-03), thiết bị bất kỳ quảng bá tên `sensor_temp_01` sẽ được nhận làm cảm biến đã đăng ký.
+- `[deviation]` — mới phát hiện khi đọc serial board, Đợt 3 (cùng BA-01)
+
+**BA-09 — Test hook có đánh dấu.** CLI `ble test [val]` (và `rule test <sensor_id> <val> [valid]`) bơm số đo giả. Số đo này phải mang `source = test` trong event, log và bản tin MQTT, và chỉ được chấp nhận cho `device_id` đã đăng ký.
+- `[deviation]` — đối soát 4.5.9, Đợt 3
+
+#### 4.5.4 API (`ble_adapter.h`)
 
 ```c
-void ble_adapter_init(void);
-// Hành vi: Nạp danh sách thiết bị từ /storage/device_list.json
-//          Khởi tạo ngăn xếp Apache NimBLE ở chế độ GAP Central / Observer
-//          Tạo ble_scan_task (Core 0, Priority 5, Stack 4096)
-
-void ble_adapter_reload_whitelist(void);
-// Hành vi: Đọc lại /storage/device_list.json và cập nhật danh sách MAC hợp lệ tức thời vào s_known_devices[]
-
-void ble_adapter_register_device(const char *device_id, const char *mac_address);
-// Hành vi: Thêm cảm biến vào bảng theo dõi (tối đa 16 thiết bị)
-
-void ble_adapter_pause_scan(void);
-// Hành vi: Tạm dừng quét BLE để nhường 100% tài nguyên RF 2.4GHz cho Wi-Fi Provisioning
-
-void ble_adapter_resume_scan(void);
-// Hành vi: Kích hoạt lại quét BLE với chu kỳ 30% Duty Cycle sau khi Wi-Fi đã kết nối
+void ble_adapter_init(void);              // nạp devices (A/B, BA-01), khởi động NimBLE, tạo ble_scan_task
+void ble_adapter_register_device(const char *device_id, const char *mac);  // thêm/sửa + lưu file
+void ble_adapter_sync_devices_from_json(const cJSON *devices_arr);         // từ cloud, + lưu file
+cJSON *ble_adapter_get_devices_json(void);
+void ble_adapter_start_scan(void); void ble_adapter_stop_scan(void);
+void ble_adapter_pause_scan(void); void ble_adapter_resume_scan(void);
+bool ble_adapter_is_scanning(void);
+void ble_adapter_print_status(void);
+void ble_adapter_inject_test_packet(const char *device_id, float temp, float hum);  // BA-09
 ```
 
-#### 4.5.4 BLE Advertisement Processing Flow
+#### 4.5.5 Verification Contracts — BLE Adapter
 
-```
-ble_scan_task (vòng lặp chu kỳ 1000ms)
-    │
-    ├── 1. Báo cáo nhịp tim: supervisor_report_heartbeat(TASK_HEARTBEAT_BLE)
-    │
-    ├── 2. Bắt gói tin BLE Advertisement từ NimBLE GAP Event Callback:
-    │     │
-    │     ├── So khớp MAC Address với danh sách s_known_devices[] (Whitelist Link-layer check):
-    │     │     │── Không khớp? ──► Bỏ qua ngay lập tức (0 bytes heap)
-    │     │     │── Khớp! ↓
-    │     │
-    │     ├── Kiểm tra định dạng & Giải mã theo parser_type:
-    │     │     ├── "sig_0x181a": Chuẩn Bluetooth SIG Environmental Sensing Service (UUID 0x181A)
-    │     │     ├── "bthome_v2": BTHome V2 format (không mã hóa hoặc mã hóa AES-128 CCM với bindkey)
-    │     │     └── "mijia_v2": Xiaomi MiBeacon format (giải mã AES-128 với bindkey 16 bytes)
-    │     │     │── Payload hỏng / CRC lỗi? ──► Hủy bỏ gói tin
-    │     │     │── Hợp lệ! ↓
-    │     │
-    │     ├── Cơ chế lọc trùng phần mềm (Software Dedupe Window):
-    │     │     ├── Trùng 100% payload với gói trước VÀ trong vòng < 5 giây? ──► Bỏ qua (chống ngập bus)
-    │     │     └── Có thay đổi giá trị (nhiệt độ/độ ẩm thay đổi) HOẶC định kỳ ≥ 10 giây:
-    │     │           ├── Cập nhật last_seen_mono_us = esp_timer_get_time()
-    │     │           ├── Cấp phát malloc(ble_telemetry_t), điền telemetry: valid = true, temp, hum, batt, ts
-    │     │           └── event_bus_post(EVT_BLE_DEVICE_DATA, telem, len, false)
-    │     │
-    │     └── 3. Quét kiểm tra Timeout mất kết nối (Sensor Offline Scan):
-    │           Với mỗi cảm biến trong bảng:
-    │           ├── Nếu là Cảm biến gắn với Tải Sưởi Nhiệt (Heater / Relay 2):
-    │           │     └── Ngưỡng timeout BẮT BUỘC CỐ ĐỊNH = 60 GIÂY (Không nới 180s trong bất kỳ tình huống nào!)
-    │           │         Nếu (now_mono - last_seen_mono > 60s):
-    │           │           is_online = false, post EVT_DEVICE_OFFLINE_ALERT (alert_type: ALERT_SENSOR_OFFLINE)
-    │           └── Nếu là Cảm biến thông thường khác:
-    │                 └── Ngưỡng thích ứng: 60s (Wi-Fi ổn định) hoặc 180s (Wi-Fi đang reconnecting)
-```
+**FR-BLE-01 — Giải mã và lọc gói (BA-05, BA-06)**
+- **Tier:** host
+- **Test:** `test/host/test_ble_parsers.c` gọi hàm parse **thật** tách khỏi `ble_adapter.c` (hiện test chạy bản sao — test: missing, Đợt 0)
+- **Stimulus / Expected:** gói 0x181A, BTHome v2, `TEMP:` mẫu → đúng nhiệt độ/độ ẩm; gói thiếu độ ẩm → `has_humidity=false`; gói hỏng/ngắn → bị loại; hai gói cách 1 s chênh 0.1 °C → chỉ post một lần; chênh 0.2 °C → post hai lần.
+- **Prohibited:** độ ẩm có giá trị khi gói không chứa độ ẩm.
 
-#### 4.5.5 Cấu hình NimBLE Link-layer & Bộ lọc trùng phần mềm (Software Dedupe Window)
+**FR-BLE-02 — Whitelist và khớp MAC (BA-02, BA-03)**
+- **Tier:** host (logic bảng thiết bị) + manual
+- **Manual — Preconditions:** một cảm biến đã đăng ký đang chạy; điện thoại có nRF Connect.
+- **Stimulus:** (1) điện thoại quảng bá Manufacturer Data `TEMP:35.0` với MAC lạ; (2) điện thoại quảng bá trùng **tên** cảm biến thật.
+- **Expected:** (1) không có rule nào kích hoạt; `ble status` liệt kê điện thoại trong mục discovered; (2) MAC của cảm biến thật trong `ble status` không đổi.
+- **Prohibited:** relay đổi trạng thái do gói từ thiết bị chưa đăng ký.
 
-1. **Cấu hình NimBLE Link-layer & Coexistence:**
-   - **Tắt lọc trùng phần cứng của Controller:** `disc_params.filter_duplicates = 0`.
-     - *Lý do kỹ thuật bắt buộc:* Nếu bật `filter_duplicates = 1`, phần cứng BLE controller sẽ âm thầm vứt bỏ toàn bộ các gói tin phát lại định kỳ của cảm biến sau lần nhận đầu tiên, khiến hệ thống hiểu nhầm cảm biến bị chết sau 60 giây. Bắt buộc để `filter_duplicates = 0` để nhận các beacon lặp lại.
-   - **Software Coexistence Time-Slicing chuẩn:** Tỷ lệ **30% Duty Cycle** (`scan_interval = 160` (100ms), `scan_window = 48` (30ms)), bảo đảm 70% thời gian vô tuyến cho Wi-Fi truyền nhận MQTT và giữ kết nối router không gián đoạn.
-   - **Ưu tiên Vô Tuyến Cho Provisioning:** Khi Gateway đang ở trạng thái SoftAP chờ cấu hình Wi-Fi ban đầu, BLE scanner tự động tạm dừng (`ble_adapter_pause_scan()`) để SoftAP phát Beacon 100 TU liên tục, giúp điện thoại kết nối tức thì và không bị rụng sóng. Khi đã kết nối Wi-Fi thành công, scanner tự động kích hoạt lại với 30% Duty Cycle.
-2. **Bộ lọc trùng phần mềm (Software Dedupe Window):**
-   - Lưu trữ `last_payload_hash` (hoặc packet counter) và `last_processed_mono_us` cho từng MAC trong whitelist.
-   - Nếu gói tin trùng lặp 100% trong vòng **5 giây** $\rightarrow$ drop ngay tại chỗ để chống bão Event Bus.
-   - Chấp nhận gói tin và post `EVT_BLE_DEVICE_DATA` khi: (1) Giá trị đo thay đổi (nhiệt độ lệch $\ge 0.1^\circ\text{C}$ hoặc độ ẩm lệch $\ge 1\%$), HOẶC (2) Đã trôi qua chu kỳ định kỳ tối đa **10 giây**.
-3. **Cơ chế An Toàn Bất Biến cho Tải Nhiệt (Strict 60s Timeout):**
-   - Đối với cảm biến nhiệt độ gắn với quy tắc điều khiển máy sưởi (`relay_2`), thời gian phát hiện mất tín hiệu **bắt buộc cố định 60 giây**, tuyệt đối cấm nới lên 180s kể cả khi Wi-Fi đang reconnect. Nếu sau 60s không có beacon mới, bộ điều khiển phải kích hoạt fail-safe ngắt ngay máy sưởi để phòng chống hỏa hoạn.
-
-#### 4.5.6 Verification Contract — BLE Telemetry Adapter
-
-**Verification Contract — FR-BLE-01: Quét thụ động BLE, Lọc trùng 5s/10s & Timeout an toàn 60s cố định**
+**FR-BLE-03 — Offline theo từng cảm biến (BA-04)**
 - **Tier:** target
-- **Preconditions:** Gateway đã đăng ký cảm biến `sensor_temp_01` (MAC `A4:C1:38:11:22:33`, parser `bthome_v2`); `disc_params.filter_duplicates = 0`; tải nhiệt `relay_2` đang được cấu hình giám sát theo cảm biến này.
-- **Stimulus:**
-  1. Cảm biến phát liên tục 10 beacon giống hệt nhau trong 3 giây (nhiệt độ 28.5°C, độ ẩm 65.0%).
-  2. Tại giây thứ 4, cảm biến phát beacon đổi giá trị lên 28.8°C.
-  3. Duy trì giá trị 28.8°C trong 15 giây liên tục.
-  4. Ngắt hoàn toàn cảm biến trong 65 giây (đồng thời kích hoạt router Wi-Fi reconnect để tạo tải RF).
-- **Expected:**
-  1. Trong 3 giây đầu: Chỉ có đúng 1 sự kiện `EVT_BLE_DEVICE_DATA` được đưa lên Event Bus (Software Dedupe 5s hoạt động).
-  2. Tại giây thứ 4: Giá trị đổi sang 28.8°C được post ngay tức thì lên Event Bus (< 200ms).
-  3. Trong 15 giây tiếp theo: Sau mỗi 10 giây định kỳ xuất hiện đúng 1 sự kiện refresh heartbeat.
-  4. Khi ngắt cảm biến: Sau đúng 60 giây (dù Wi-Fi đang reconnect), Gateway post `EVT_DEVICE_OFFLINE_ALERT` mang `device_id = "sensor_temp_01"`; không bị kéo dài lên 180 giây.
-- **Timing / tolerance:** Độ trễ nhận và phân tích gói tin $\le 500\text{ms}$; sai số phát hiện timeout 60s $\le 1\text{s}$.
-- **Prohibited:** Bật `filter_duplicates = 1` làm mất beacon; để lọt thiết bị ngoài whitelist; nới timeout lên 180s cho cảm biến sưởi; rò rỉ heap khi lọc gói tin.
-- **Operator instructions:**
-  1. Mở Serial Terminal, gõ `ble scan`.
-  2. Kích hoạt cảm biến phát tin, kiểm tra log xác nhận telemetry và dedupe window.
-  3. Tắt nguồn cảm biến nhiệt, bấm đồng hồ đếm: đúng 60s sau terminal in `[BLE] CRITICAL: sensor_temp_01 OFFLINE! Triggering fail-safe alert`.
+- **Preconditions:** hai cảm biến A, B đã đăng ký, đều đang gửi.
+- **Stimulus:** tháo pin cảm biến A; bấm giờ.
+- **Expected:** sau 60–62 s, serial in `[BLE] sensor <A> OFFLINE` đúng một lần; không có dòng tương tự cho B. Lắp pin lại → `[BLE] sensor <A> ONLINE`.
+- **Operator instructions:** 1. Mở serial. 2. Tháo pin A, bấm đồng hồ. 3. Báo thời điểm dòng OFFLINE xuất hiện và các dòng BLE trong 90 s.
+
+**FR-BLE-05 — Cấu hình quét (BA-07, BA-08)**
+- **Tier:** target · **Expected:** log boot in `GAP passive scanner active (Coexistence: 30% Duty Cycle, itvl=100ms, win=30ms)`; `status` cho bit BLE trong mask Alive.
+
+**FR-BLE-04 — Danh sách cảm biến còn sau reboot offline (BA-01)**
+- **Tier:** manual
+- **Stimulus:** tắt router Wi-Fi; rút điện gateway 5 s rồi cắm lại.
+- **Expected:** sau boot, `ble status` liệt kê đúng các cảm biến đã đăng ký trước đó; rule theo cảm biến vẫn chạy khi chưa có mạng.
 
 ---
 
@@ -1031,40 +1014,69 @@ Protocol Adapter phía MQTT — giao tiếp với Backend và các thiết bị 
 
 #### 4.6.2 Chức năng
 
-| ID | Chức năng | Mô tả |
-|---|---|---|
-| MA-01 | Kết nối MQTT broker | esp-mqtt client kết nối broker với Retained LWT ("offline", QoS 1) |
-| MA-02 | Subscribe topics | Subscribe các topic: `gateway/{id}/device/+/command`, `gateway/{id}/config/#` |
-| MA-03 | Enqueue Config Downlink | Khi nhận `gateway/{id}/config/{type}`, chuyển tiếp ngay vào Storage Worker Queue |
-| MA-04 | Publish telemetry/status | `mqtt_adapter_publish()` gửi dữ liệu telemetry, status, events, command_ack với QoS 1 |
-| MA-05 | Post events lên bus | `EVT_MQTT_CONNECTED`, `EVT_MQTT_DISCONNECTED`, `EVT_MQTT_MESSAGE_RECEIVED` |
-| MA-06 | Forward lệnh từ Web App | Nhận MQTT command → post `EVT_DEVICE_COMMAND_REQUEST` → `relay_controller` tiếp nhận |
+**MA-01 — Kết nối TLS + LWT.** esp-mqtt qua `mqtts://` (CA bundle), user/password; LWT `gateway/{id}/status` = `offline`, QoS 1, retained. Kết nối thành công → publish `online` retained. `[implemented]`
+- Tài khoản MQTT hiện **dùng chung cho mọi gateway** → một gateway bị lộ secret thì đọc/ghi được topic của mọi gateway. Credential riêng từng gateway + ACL trên broker: `[deferred]` (tác động cao; đối soát 1.2, 8.2, 8.9, 12.6).
+
+**MA-02 — Publish không chặn.** Mọi publish từ handler event bus dùng `esp_mqtt_client_enqueue()`; không handler nào gọi `esp_mqtt_client_publish()` (chặn tới khi gửi xong socket).
+- `[deviation]` — đối soát 4.6.2 (M4), Đợt 2
+
+**MA-03 — QoS theo loại bản tin.** Số đo định kỳ (`telemetry`, `health`): QoS 0. Sự kiện, ACK, announce, backfill, sync cấu hình: QoS 1.
+- Lý do: v1.0 tự mâu thuẫn (§4.6.3 QoS 1, §4.6.8 QoS 0, §9.3 cấm QoS 0); số đo cũ vô giá trị khi đã có số mới, còn sự kiện thì không được mất.
+- `[deviation]` — hiện mọi publish QoS 1; đối soát 4.6.4, 8.8, Đợt 2
+
+**MA-04 — Lệnh hết hạn bị từ chối.** Lệnh `device/{did}/command` có `ttl_seconds` và `issued_at` (epoch); nếu giờ gateway tin cậy và `now > issued_at + ttl_seconds` → không thực thi, ACK `success=false`, `error="EXPIRED"`. Giờ chưa tin cậy → thực thi (không đánh giá được TTL) và ghi log.
+- Lý do: lệnh tới muộn sau khi mạng chập chờn (vd "bật sưởi" gửi 10 phút trước) không còn phản ánh ý định người dùng.
+- `[deviation]` — hiện parse `ttl_seconds` nhưng bỏ qua; đối soát 4.6.6, Đợt 2
+
+**MA-05 — Announce không chứa bí mật.** `gateway/{id}/announce` (retained) chứa `gateway_id`, `imei`, `mac`, `fw_version`, `reset_reason` — **không** chứa claim PIN dạng rõ. Backend xác thực PIN bằng `claim_pin_hash = SHA-256(pin ‖ imei)` có trong announce.
+- Lý do: mọi client có tài khoản MQTT chung đọc được retained announce → đọc được PIN → claim gateway của người khác.
+- `[deviation]` — đối soát 4.6.7 (M5b), Đợt 2 (cần sửa backend claim cùng lúc)
+
+**MA-06 — Gửi lại cấu hình local chưa đồng bộ.** Sửa rule/lịch trên web local lúc mất mạng → đánh dấu `pending_sync` (lưu cùng file §4.3); khi MQTT kết nối lại → publish `rules/sync` / `schedule/sync` kèm `updated_at`. Backend nhận bản có `updated_at` mới hơn bản đang lưu thì ghi đè, cũ hơn thì bỏ và đẩy bản của mình xuống.
+- Lý do: hiện publish thất bại thì nội dung bị bỏ; lần sửa trên web cloud sau đó đè mất thay đổi local.
+- `[deviation]` — đối soát 10.3, Đợt 3
+
+**MA-06b — Không xoá retained config như một cơ chế đồng bộ.** Hiện mỗi lần sửa tại chỗ, firmware publish rỗng retained lên `config/schedule` để xoá bản cũ (`mqtt_adapter.c:197–200, 432–435`) → backend khởi động lại sẽ không còn bản retained, và bản trên broker phụ thuộc vào ai ghi sau cùng. Thay bằng MA-06 + CS-03 (`updated_at`, bản mới hơn thắng); gateway không bao giờ ghi vào topic `config/*`. `[deviation]` — Đợt 3
+
+**MA-07 — Lệnh từ cloud.** `device/{did}/command` → `EVT_DEVICE_COMMAND_REQUEST`; kết quả `EVT_COMMAND_RESPONSE` → `device/{did}/command_ack` (QoS 1). `[implemented]`
+
+**MA-08 — Thử kết nối lại** mỗi ~10 s (mặc định esp-mqtt), không dưới 5 s. `[implemented]`. Backoff mũ + jitter của v1.0 chỉ có ý nghĩa với đội thiết bị lớn → bỏ.
+
+**MA-09 — Tách số đo và sức khoẻ hệ thống.** Số đo cảm biến ở `telemetry` (`device_id`, `temperature`, `humidity?`, `valid`, `measured_at`), sức khoẻ hệ thống ở `health` *(mới)* (`uptime_s`, `free_heap`, `largest_free_block`, `ip`, `rtc_valid`, `rssi`). Không trộn hai loại trên một topic.
+- `[deviation]` — đối soát 8.6, Đợt 3
 
 #### 4.6.3 API
 
 ```c
-void mqtt_adapter_init(const char *broker_uri, const char *gateway_id, const char *username, const char *password);
-// Hành vi: Init esp-mqtt client với TLS (esp_crt_bundle_attach) và LWT ("offline", QoS 1 retained)
-//          Đăng ký handlers: EVT_RULE_ACTION_REQUEST, EVT_COMMAND_RESPONSE
-
+void mqtt_adapter_init(const char *broker_uri, const char *gateway_id,
+                       const char *username, const char *password);
 bool mqtt_adapter_publish(const char *topic_suffix, const char *payload_json);
-// Hành vi: Publish tới "gateway/{id}/{topic_suffix}" với QoS 1 mặc định (non-blocking outbox enqueue)
-
+// v1.1: thêm tham số qos (MA-03) và chuyển sang esp_mqtt_client_enqueue (MA-02)
 bool mqtt_adapter_is_connected(void);
-// Hành vi: Kiểm tra trạng thái kết nối socket MQTT Client
+void mqtt_adapter_disconnect(void);
+void mqtt_adapter_reconnect(void);
 ```
 
-#### 4.6.4 MQTT Topics (Hợp nhất Chuẩn hóa Toàn Hệ Thống)
+#### 4.6.4 MQTT Topics (khớp code; prefix `gateway/{gateway_id}/`)
 
-| Topic | Direction | QoS | Retain | Mô tả |
-|---|---|:---:|:---:|---|
-| `gateway/{id}/status` | Publish | 1 | Yes | "online" lúc kết nối / "offline" qua LWT |
-| `gateway/{id}/device/{did}/telemetry` | Publish | 1 | No | Telemetry thời gian thực từ cảm biến (BLE / MQTT) |
-| `gateway/{id}/device/{did}/command` | Subscribe | 1 | No | Lệnh điều khiển rơ-le/thiết bị từ Backend/Web App |
-| `gateway/{id}/device/{did}/command_ack` | Publish | 1 | No | Phản hồi kết quả thực thi lệnh kèm command_id, mã lỗi |
-| `gateway/{id}/config/#` | Subscribe | 1 | Yes | Backend đẩy cấu hình xuống (`schedule`, `rules`, `devices`) |
-| `gateway/{id}/events` | Publish | 1 | No | Nhật ký sự kiện thời gian thực (báo thức, cutoff, rule trigger) |
-| `gateway/{id}/telemetry/batch` | Publish | 1 | No | Đồng bộ bù (Backfill) dữ liệu từ thẻ nhớ SD khi có mạng lại |
+| Topic | Hướng | QoS | Retain | Nội dung | Trạng thái |
+|---|---|:-:|:-:|---|---|
+| `status` | GW → cloud | 1 | Có | `online` / `offline` (LWT) | `[implemented]` |
+| `announce` | GW → cloud | 1 | Có | định danh + version (MA-05) | `[implemented]`, PIN: `[deviation]` |
+| `telemetry` | GW → cloud | 0 (hiện 1) | Không | số đo cảm biến (MA-09) | topic `[implemented]`; QoS 0 và tách health: `[deviation]` |
+| `health` | GW → cloud | 0 | Không | sức khoẻ hệ thống | `[deviation]` (mới) |
+| `telemetry/batch` | GW → cloud | 1 | Không | backfill từ SD (§4.11) | `[implemented]` |
+| `events` | GW → cloud | 1 | Không | relay đổi trạng thái, cutoff, rule | `[implemented]` |
+| `alarm` | GW → cloud | 1 | Không | báo thức reo/snooze/dismiss | `[implemented]` |
+| `device/{did}/command_ack` | GW → cloud | 1 | Không | kết quả lệnh | `[implemented]` |
+| `schedule/sync`, `rules/sync` | GW → cloud | 1 | Không | sửa cấu hình tại chỗ (MA-06) | `[implemented]`, gửi lại: `[deviation]` |
+| `config/ack` | GW → cloud | 1 | Không | kết quả áp cấu hình (§4.7 RE-09) | `[deviation]` (mới) |
+| `device/{did}/command` | cloud → GW | 1 | Không | `{command, command_id, ttl_seconds, issued_at}` | `[implemented]`, TTL: `[deviation]` |
+| `config/schedule` | cloud → GW | 1 | Có | gộp `{schedules, rules, timezone, ble_sensors}` | `[implemented]` |
+| `system/unclaim` | cloud → GW | 1 | Không | đổi claim PIN, announce lại | `[implemented]` |
+| `system/factory_reset` | GW → cloud | 1 | Không | gateway vừa reset xưởng (WP-07, BE-17) | backend nhận: `[implemented]`; firmware gửi: `[deviation]` |
+| `device/{did}/action` | GW → cloud | 1 | Không | rule kích hoạt lệnh relay (`rule_engine.c:812–818`) | `[implemented]` — trùng nội dung với `events`; gộp vào `events` `[deviation]` 🟡 |
+| `ble/discovered` | GW → cloud | 1 | Không | cảm biến lạ (§4.5 BA-02) | `[deviation]` (mới) |
 
 #### 4.6.5 LWT (Last Will and Testament)
 
@@ -1113,228 +1125,163 @@ Web App                Backend              MQTT Broker          Gateway (mqtt_a
   │    (Cập nhật UI)     │                     │                      │                              │
 ```
 
-> **Lưu ý kiến trúc:** Toàn bộ lệnh điều khiển phần cứng được thực thi bởi `relay_controller` trên 4 kênh GPIO onboard (`relay_1` đến `relay_4`) hoặc chuyển tiếp qua MQTT cho các thiết bị Wi-Fi phụ trợ. Không sử dụng BLE Actuator / GATT Write.
+> Lệnh phần cứng chỉ do `relay_controller` thực thi trên 4 relay onboard. Điều khiển thiết bị Wi-Fi phụ trợ qua MQTT và đẩy trạng thái tới Web App qua SSE/WebSocket: `[deferred]` (Web App hiện polling).
 
+#### 4.6.7 Verification Contracts — MQTT Adapter
 
-#### 4.6.7 MQTT Telemetry Payload Struct
+**FR-MQTT-01 — Mất và có lại broker**
+- **Tier:** manual (broker là EMQX Cloud, không tắt được → tắt router thay thế)
+- **Stimulus:** tắt router 60 s, bật lại.
+- **Expected:** trong ≤ 90 s sau khi mất mạng, web app thấy gateway `offline` (LWT); serial in các lần thử kết nối cách nhau ≥ 5 s; khi có mạng lại, trong ≤ 30 s serial `[MQTT] Connected`, web thấy `online`; relay, rule, BLE chạy bình thường suốt quá trình.
+- **Prohibited:** supervisor reboot; `free_heap` giảm > 4 KB sau sự cố.
 
-```c
-// Struct cho EVT_MQTT_MESSAGE_RECEIVED — tương đương ble_telemetry_t nhưng cho MQTT device
-typedef struct {
-    char  device_id[32]; // khớp device_id đăng ký trên Backend
-    char  payload[128];  // raw JSON payload từ MQTT message
-    float value;         // giá trị đã parse (nếu là telemetry số)
-    bool  valid;         // false nếu parse lỗi hoặc message format sai
-} mqtt_telemetry_t;
-```
-
-#### 4.6.8 Cơ chế Tái Kết Nối Thông Minh (Exponential Backoff) & Giới Hạn Hàng Đợi (Outbox Throttling)
-
-1. **Exponential Backoff với Jitter:**
-   - Khi mất kết nối MQTT Broker (hoặc Wi-Fi rớt), Gateway không được phép reconnect dồn dập làm cạn kiệt tài nguyên CPU và nghẽn vô tuyến RF.
-   - Chu kỳ thử lại bắt đầu từ **1 giây**, nhân đôi sau mỗi lần thất bại: $1\text{s} \rightarrow 2\text{s} \rightarrow 4\text{s} \rightarrow 8\text{s} \rightarrow 16\text{s} \rightarrow 32\text{s} \rightarrow 60\text{s}$ (trần tối đa 60 giây).
-   - Thêm nhiễu ngẫu nhiên (Jitter) $\pm 20\%$ thời gian chờ để triệt tiêu hiện tượng sấm sét đồng loạt (Thundering Herd) khi nhiều Gateway cùng kết nối lại broker sau sự cố điện/mạng diện rộng.
-2. **Kiểm soát hàng đợi Outbox (Outbox Buffer Overflow Protection):**
-   - Khi broker mất kết nối, các bản tin telemetry thời gian thực (QoS 0) **bị hủy bỏ ngay lập tức** (không đọng lại trong RAM).
-   - Dữ liệu lịch sử quan trọng được chuyển tuyến sang thẻ nhớ MicroSD (`sd_logger`) qua cơ chế Store-and-Forward (`sync_queue.bin`), dung lượng RAM dành cho `esp-mqtt` outbox luôn duy trì cố định $\le 10\text{KB}$.
-
-#### 4.6.9 Verification Contract — MQTT Adapter
-
-**Verification Contract — FR-MQTT-01: Tái kết nối Exponential Backoff & Phục hồi phiên LWT**
+**FR-MQTT-02 — Dispatcher không bị chặn bởi mạng (MA-02)**
 - **Tier:** target
-- **Preconditions:** Gateway đã kết nối Wi-Fi và MQTT Broker thành công; topic `gateway/{id}/status` đang có giá trị retained `"online"`.
-- **Stimulus:**
-  1. Tắt dịch vụ MQTT Broker trên máy chủ trong 45 giây (giữ nguyên Wi-Fi AP).
-  2. Khởi động lại dịch vụ MQTT Broker.
-- **Expected:**
-  1. Khi Broker sập: Gateway phát hiện sự cố qua keepalive ping, post `EVT_MQTT_DISCONNECTED`. Broker publish LWT `"offline"`.
-  2. Gateway kích hoạt thuật toán Exponential Backoff: Khoảng cách giữa các lần thử kết nối lại giãn cách đúng quy luật (1s, 2s, 4s, 8s, 16s...); không gây tràn RAM (Heap free dao động $\le 1\text{KB}$); không làm treo Task Supervisor.
-  3. Khi Broker hoạt động trở lại: Gateway tự động kết nối lại thành công, subscribe lại đầy đủ các topic và publish lại trạng thái `"online"` (retained).
-- **Timing / tolerance:** Thời gian phát hiện mất kết nối $\le 10\text{s}$; thời gian tái kết nối thành công $\le 5\text{s}$ sau khi broker sẵn sàng.
-- **Prohibited:** Thử kết nối lại liên tục với chu kỳ ngắn (< 500ms); rò rỉ bộ nhớ (memory leak); task bị kẹt gây Task Supervisor panic reboot.
-- **Operator instructions:**
-  1. Chạy broker Mosquitto trên máy tính thử nghiệm: `mosquitto -v`.
-  2. Nạp firmware Gateway, quan sát terminal: `[MQTT] Connected to broker: mqtt://...`.
-  3. Nhấn `Ctrl+C` tắt Mosquitto: Terminal Gateway hiển thị `[MQTT] Lost connection, retry in 1s`, sau đó `retry in 2s`, `retry in 4s`...
-  4. Chạy lại Mosquitto: Terminal Gateway in `[MQTT] Reconnected! Subscribed to config and command topics`.
+- **Stimulus:** chặn upload của gateway (giới hạn băng thông router hoặc rút dây WAN khi Wi-Fi vẫn còn), đồng thời bấm nút GPIO 4 liên tục và bật/tắt relay từ web local.
+- **Expected:** trang OLED đổi trong ≤ 300 ms mỗi lần bấm; relay phản hồi trong ≤ 300 ms.
+
+**FR-MQTT-03 — Lệnh hết hạn (MA-04)**
+- **Tier:** host (parse + kiểm tra TTL) — test: missing; manual: `mqtt pub` một lệnh có `issued_at` cũ 120 s, `ttl_seconds` 30 → ACK `EXPIRED`, relay không đổi.
+
+**FR-MQTT-06 — Lệnh cloud và thử lại (MA-07, MA-08)**
+- **Tier:** manual · **Stimulus:** bật relay_4 từ web cloud; sau đó tắt router 30 s.
+- **Expected:** relay đổi trạng thái trong ≤ 2 s kể từ lúc bấm, web hiện ACK; khi mất mạng, khoảng cách giữa các dòng log thử kết nối lại trong khoảng 5–15 s.
+
+**FR-MQTT-04 — Announce không có PIN (MA-05)**
+- **Tier:** manual
+- **Stimulus:** dùng MQTT client (vd MQTTX) đăng nhập tài khoản của gateway, subscribe `gateway/+/announce`.
+- **Expected:** bản tin retained không chứa chuỗi PIN đang hiện trên OLED.
 
 ---
-
 
 ### 4.7 Module: Rule Engine (`rule_engine.h/.c`)
 
 #### 4.7.1 Mô tả
-Đánh giá "IF condition THEN action" hoàn toàn tại local. Chỉ xử lý **automation** (điều khiển thiết bị), KHÔNG xử lý alarm (hiển thị/kêu chuông — đó là việc của display.c).
+Đánh giá rule "NẾU số đo của cảm biến X vượt/dưới ngưỡng THÌ gửi lệnh tới relay Y" hoàn toàn tại chỗ, không cần mạng. Rule Engine chỉ **yêu cầu**; mọi kiểm tra an toàn nằm ở `relay_controller` (§4.10) và áp dụng như nhau cho mọi nguồn lệnh. Báo thức không thuộc module này.
 
-#### 4.7.2 Chức năng
-
-| ID | Chức năng | Mô tả |
-|---|---|---|
-| RE-01 | Nạp rule từ storage | Đọc và phân tích cú pháp tệp `/storage/rules.json` |
-| RE-02 | Đánh giá telemetry BLE | Handler `EVT_BLE_DEVICE_DATA`: so khớp rule qua Monotonic Clock |
-| RE-03 | Đánh giá telemetry MQTT | Handler `EVT_MQTT_MESSAGE_RECEIVED`: tương tự |
-| RE-04 | Thực thi automation theo giờ | Handler `EVT_SCHEDULE_AUTOMATION_TRIGGERED` |
-| RE-05 | Post action request | `EVT_RULE_ACTION_REQUEST` → `relay_controller` tiếp nhận |
-| RE-06 | Safe-default | `valid=false` → KHÔNG đánh giá, phát `EVT_SENSOR_VALUE_INVALID` ngắt tải nhiệt |
-| RE-07 | Reload rules | Handler `EVT_CONFIG_UPDATED_FROM_CLOUD` (cờ `CONFIG_TYPE_RULES`) → `rule_engine_reload_rules()` |
-| RE-08 | Xử lý Sensor Offline Fail-Safe | Handler `EVT_DEVICE_OFFLINE_ALERT`: quét rule liên quan, ngắt sưởi 0ms và khóa 300s |
-
-#### 4.7.3 API
+#### 4.7.2 Mô hình rule
 
 ```c
-void rule_engine_init(void);
-// Hành vi: Nạp rules từ storage;
-//          Đăng ký handlers: EVT_BLE_DEVICE_DATA,
-//                            EVT_MQTT_MESSAGE_RECEIVED,
-//                            EVT_SCHEDULE_AUTOMATION_TRIGGERED,
-//                            EVT_RELAY_STATE_CHANGED,
-//                            EVT_DEVICE_OFFLINE_ALERT,
-//                            EVT_CONFIG_UPDATED_FROM_CLOUD
-
-void rule_engine_reload_rules(void);
-// Hành vi: Đọc lại /storage/rules.json và cập nhật danh sách quy tắc trong RAM
-```
-
-#### 4.7.4 Rule Data Model (Chuẩn hóa Monotonic Clock)
-
-```c
-typedef enum {
-    RULE_CONDITION_SENSOR_GT,   // sensor_value >= threshold (Ngưỡng trên, vd: Quạt làm mát)
-    RULE_CONDITION_SENSOR_LT,   // sensor_value <= threshold (Ngưỡng dưới, vd: Máy sưởi nhiệt)
-    RULE_CONDITION_TIME_MATCH,  // Đúng giờ hẹn (do scheduler lọc sẵn)
-} rule_condition_type_t;
-
+typedef enum { METRIC_TEMPERATURE, METRIC_HUMIDITY } rule_metric_t;   // mới
 typedef struct {
-    int                   id;
-    char                  device_id[32];              // Cảm biến phát sinh dữ liệu (vd: "sensor_temp_01")
-    rule_condition_type_t condition_type;
-    float                 threshold;                 // Ngưỡng nhiệt độ / độ ẩm kích hoạt
-    float                 hysteresis;                // Biên trễ chống dao động tiếp điểm (mặc định 1.5°C)
-    uint32_t              cooldown_s;                // Cooldown tối thiểu chiều BẬT (mặc định 60s)
-    char                  target_device_id[32];      // Relay đích ("relay_1", "relay_2", ...)
-    char                  action_command[32];        // "ON", "OFF"
-    bool                  is_active;                 // Trạng thái bật/tắt của luật
-    // Quản lý trạng thái nội bộ bằng Monotonic Clock (esp_timer_get_time())
-    bool                  current_state;             // Đồng bộ 100% hai chiều từ EVT_RELAY_STATE_CHANGED
-    int64_t               last_triggered_mono_us;    // Monotonic timestamp kích hoạt gần nhất (microsecond)
-    int64_t               lockout_until_mono_us;     // Monotonic timestamp hết hạn khóa an toàn 300s sau cutoff
+    int      id;
+    char     sensor_device_id[32];   // khớp CHÍNH XÁC device_id của cảm biến đã đăng ký
+    rule_metric_t metric;            // mới, bắt buộc
+    rule_condition_type_t condition_type;  // SENSOR_GT | SENSOR_LT
+    float    threshold;
+    float    hysteresis;             // mặc định 1.5 (nhiệt độ) / 2.0 (độ ẩm)
+    uint32_t cooldown_s;             // mặc định 60, chỉ chiều BẬT
+    char     target_device_id[32];   // relay_1..relay_4 hoặc alias
+    char     action_command[16];     // "ON" | "OFF"
+    bool     enabled;
+    // trạng thái nội bộ (monotonic)
+    bool     current_state;
+    int64_t  last_triggered_mono_us, lockout_until_mono_us;
 } automation_rule_t;
 ```
 
-#### 4.7.5 Thuật toán Hysteresis, Kích hoạt cạnh (Edge-Triggering) & Đồng bộ Trạng thái Hai Chiều
+Giới hạn: `MAX_RULES = 16`.
 
-1. **Công thức Hysteresis chuẩn xác qua Monotonic Clock:**
-   Toàn bộ việc so sánh thời gian sử dụng $t_{\text{mono}} = \text{esp\_timer\_get\_time()}$ ($\mu\text{s}$), triệt tiêu 100% ảnh hưởng từ bước nhảy NTP hoặc thay đổi RTC:
-   - **Chiều Ngưỡng Trên (`SENSOR_GT` — Quạt làm mát `relay_1`, threshold = 30.0°C, hysteresis = 1.5°C):**
-     - **Kích hoạt BẬT quạt (`relay_1 ON`):** Khi $T \ge 30.0^\circ\text{C}$ VÀ `current_state == false` VÀ $(t_{\text{mono}} - t_{\text{last\_mono}} \ge \text{cooldown\_us})$ VÀ $(t_{\text{mono}} \ge t_{\text{lockout\_mono}})$.
-       - *Chuyển trạng thái:* `current_state = true`, gán $t_{\text{last\_mono}} = t_{\text{mono}}$, post `EVT_RULE_ACTION_REQUEST` (`command = "ON"`). (Lưu ý: Quạt thường không áp dụng Dwell Time 180s của máy nén).
-     - **Giải phóng TẮT quạt (`relay_1 OFF`):** Khi $T \le (30.0 - 1.5) = 28.5^\circ\text{C}$ VÀ `current_state == true`.
-       - *Chuyển trạng thái:* `current_state = false`, **ngay lập tức** post `EVT_RULE_ACTION_REQUEST` (`command = "OFF"`, bypass cooldown).
-     - **Vùng đệm giữ nguyên (Deadband):** Khi $28.5^\circ\text{C} < T < 30.0^\circ\text{C}$, không phát sinh lệnh.
-   - **Chiều Ngưỡng Dưới (`SENSOR_LT` — Máy sưởi điện trở `relay_2`, threshold = 22.0°C, hysteresis = 1.5°C):**
-     - **Kích hoạt BẬT sưởi (`relay_2 ON`):** Khi $T \le 22.0^\circ\text{C}$ VÀ `current_state == false` VÀ $(t_{\text{mono}} - t_{\text{last\_mono}} \ge \text{cooldown\_us})$ VÀ $(t_{\text{mono}} \ge t_{\text{lockout\_mono}})$.
-       - *Chuyển trạng thái:* `current_state = true`, gán $t_{\text{last\_mono}} = t_{\text{mono}}$, post `EVT_RULE_ACTION_REQUEST` (`command = "ON"`). (Lưu ý: Thanh sưởi điện trở thuần không áp dụng Dwell Time 180s của chu kỳ thường).
-     - **Giải phóng TẮT sưởi (`relay_2 OFF`):** Khi $T \ge (22.0 + 1.5) = 23.5^\circ\text{C}$ VÀ `current_state == true`.
-       - *Chuyển trạng thái:* `current_state = false`, **ngay lập tức** post `EVT_RULE_ACTION_REQUEST` (`command = "OFF"`, 0ms trễ, bypass cooldown).
-     - **Vùng đệm giữ nguyên (Deadband):** Khi $22.0^\circ\text{C} < T < 23.5^\circ\text{C}$, không phát sinh lệnh.
+#### 4.7.3 Chức năng
 
-2. **Kích hoạt cạnh (Edge-Triggering):** Lệnh chỉ phát sinh tại thời điểm chuyển trạng thái logic (`false → true` hoặc `true → false`). Khi tiếp tục nhận telemetry trong cùng vùng, Rule Engine bỏ qua, triệt tiêu tiếp điểm chattering.
+**RE-01 — Nạp rule; không có thì rỗng.** Lúc boot và khi có `EVT_CONFIG_UPDATED_FROM_CLOUD` (cờ `CONFIG_TYPE_RULES`), nạp từ storage (§4.3 ST-03). Không có bản hợp lệ → **danh sách rule rỗng**. Firmware không bao giờ tự tạo rule.
+- Lý do: hiện `rule_engine_init()` và `rule_engine_reload_rules()` gọi `load_default_rules()` khi đọc file thất bại → sau khi file hỏng hoặc SPIFFS bị format, thiết bị tự có rule "bật sưởi khi < 22 °C" mà người dùng không tạo. Cùng nguyên tắc Q6.
+- `[deviation]` — mới phát hiện khi viết v1.1 (`rule_engine.c:86, 423, 965`), Đợt 2
 
-3. **Đồng bộ Trạng thái Hai Chiều (Bidirectional State Synchronization):**
-   Khi nhận sự kiện `EVT_RELAY_STATE_CHANGED` (ACK từ Relay Controller khi relay được bật/tắt thủ công qua Web, nút bấm, hay MQTT):
-   - Rule Engine duyệt toàn bộ quy tắc có `target_device_id == rst->device_id`:
-     ```c
-     for (int i = 0; i < s_rule_count; i++) {
-         if (strcasecmp(s_rules[i].target_device_id, rst->device_id) == 0) {
-             s_rules[i].current_state = rst->state; // Cập nhật 100% trạng thái thực (cả true và false)
-             if (!rst->state && (strcmp(rst->reason, "SAFETY_CUTOFF") == 0 ||
-                                 strcmp(rst->reason, "SENSOR_OFFLINE") == 0)) {
-                 s_rules[i].lockout_until_mono_us = esp_timer_get_time() + 300000000ULL; // Khóa an toàn 300s
-             }
-         }
-     }
-     ```
-   - Điều này triệt tiêu hoàn toàn lỗi lệch trạng thái khiến relay không tự tắt được khi người dùng đã bật thiết bị trước đó bằng tay.
+**RE-02 — Rule khai báo rõ đại lượng.** Mỗi rule có `metric` bắt buộc. Rule chỉ được đánh giá với số đo từ cảm biến có `device_id` **trùng chính xác** `sensor_device_id`, dùng đúng đại lượng `metric`. Số đo không có đại lượng đó (vd `has_humidity=false`) → rule bỏ qua số đo này.
+- Lý do: hiện đại lượng được đoán từ tên (`"hum"`, `"dehum"`, `relay_3`), và rule ghép với **mọi** cảm biến có `"temp"` trong tên → ý nghĩa rule phụ thuộc vào cách đặt tên.
+- **Di trú:** rule cũ không có `metric` được suy ra **một lần** lúc nạp (target `relay_3` hoặc tên chứa `hum` → humidity, còn lại → temperature) rồi lưu lại có `metric`. Sau di trú, quy tắc đoán theo tên bị xoá khỏi code.
+- `[deviation]` — đối soát 4.7.4 (B3), Đợt 3
 
-4. **Fail-Safe Phản hồi Mất Cảm Biến (`EVT_DEVICE_OFFLINE_ALERT`):**
-   - Khi nhận `EVT_DEVICE_OFFLINE_ALERT`, Rule Engine kiểm tra các quy tắc liên kết với `alert->device_id`.
-   - Nếu quy tắc điều khiển tải nhiệt (Heater / `relay_2`): Lập tức gán `current_state = false`, thiết lập `lockout_until_mono_us = esp_timer_get_time() + 300000000ULL` (300s), đồng thời phát ngay `EVT_RULE_ACTION_REQUEST` (`target: "relay_2"`, `command: "OFF"`, `reason: "SENSOR_OFFLINE"`) và `EVT_SENSOR_VALUE_INVALID` để cưỡng chế ngắt thanh sưởi tức khắc (0ms trễ).
+**RE-03 — Hysteresis, kích hoạt cạnh, cooldown.**
+- `SENSOR_GT`: BẬT khi `v ≥ threshold` và `current_state=false` và đã qua cooldown; TẮT khi `v ≤ threshold − hysteresis` và `current_state=true`.
+- `SENSOR_LT`: BẬT khi `v ≤ threshold`; TẮT khi `v ≥ threshold + hysteresis`.
+- Trong vùng đệm không phát lệnh. Chỉ phát lệnh khi trạng thái logic đổi. Cooldown chỉ áp cho chiều BẬT; lệnh TẮT không bao giờ bị trì hoãn.
+- `[implemented]` — test: `test/host/test_rule_engine.c` (biên dịch `rule_engine.c` thật)
 
-5. **Điều hướng Chỉ số Đo lường (Multi-Metric Routing - Nhiệt độ / Độ ẩm):**
-   - Đối với các cảm biến môi trường phát đồng thời cả nhiệt độ và độ ẩm (như cảm biến BLE 0x181A hoặc BTHome v2):
-   - Rule Engine tự động chọn giá trị `val = telem->humidity` để so khớp ngưỡng kích hoạt khi: `rule.device_id` chứa `"hum"`, HOẶC `rule.target_device_id` trỏ tới `"relay_3"` (kênh máy hút ẩm), HOẶC `rule.target_device_id` chứa `"dehum"` (và cảm biến có `humidity > 0.0f`).
-   - Mặc định các quy tắc còn lại (làm mát quạt `relay_1`, sưởi ấm `relay_2`): Sử dụng `val = telem->value` (nhiệt độ).
+**RE-04 — Số đo không hợp lệ.** `valid=false` → không đánh giá rule nào; post `EVT_SENSOR_VALUE_INVALID` (relay controller xử lý theo §4.10 RC-08/RC-09).
+- `[implemented]`
 
-#### 4.7.6 Luồng đánh giá Telemetry tổng thể
+**RE-05 — Manual override 30 phút (Q1).** Khi relay đổi trạng thái với lý do `MANUAL_CMD` (web, cloud, CLI, nút):
+- lệnh tay BẬT → mọi rule cùng target bỏ qua relay đó trong 30 phút (`RULE_MANUAL_OVERRIDE_US`);
+- lệnh tay TẮT một relay đang được rule giữ BẬT → cũng override 30 phút;
+- relay bị tắt vì lý do an toàn (`SAFETY_CUTOFF`, `SENSOR_OFFLINE`, `COOLING_OVERRIDE`, `EMERGENCY_SHUTDOWN`) → xoá override.
+- Override **không** miễn trừ bất kỳ giới hạn nào của §4.10 (max-ON, lockout, fail-safe cảm biến, interlock).
+- Lý do: người dùng bấm tay thì kỳ vọng thiết bị nghe theo; nếu rule tắt ngay sau đó, người dùng sẽ thấy thiết bị "tự ý".
+- `[implemented]` (`rule_engine.c:845–885`) · test: missing
 
-```
-on_ble_telemetry(evt)
-    │
-    ├── telem->valid == false?
-    │     ├── YES → post EVT_SENSOR_VALUE_INVALID (relay_controller tự động ngắt relay_2 sưởi 0ms)
-    │     │         return (KHÔNG đánh giá rule)
-    │     └── NO → tiếp tục
-    │
-    ├── now_mono = esp_timer_get_time()
-    ├── Duyệt từng rule trong /storage/rules.json:
-    │     ├── rule.device_id != telem->device_id ──► Bỏ qua
-    │     ├── now_mono < rule.lockout_until_mono_us ──► Bỏ qua (Đang trong 300s Safety Lockout)
-    │     │
-    │     ├── Kiểm tra điều kiện ngưỡng Hysteresis:
-    │     │     ├── Thỏa mãn BẬT & current_state == false & cooldown OK?
-    │     │     │     └── current_state = true, post EVT_RULE_ACTION_REQUEST ("ON")
-    │     │     │
-    │     │     ├── Thỏa mãn TẮT & current_state == true?
-    │     │     │     └── current_state = false, post EVT_RULE_ACTION_REQUEST ("OFF") (bypass cooldown)
-    │     │     │
-    │     │     └── Nằm trong Deadband ─────────────► Giữ nguyên, không làm gì
-```
+**RE-06 — Đồng bộ trạng thái.** Khi nhận `EVT_RELAY_STATE_CHANGED` không phải `MANUAL_CMD`, `current_state` của mọi rule cùng target được gán bằng trạng thái thật của relay.
+- `[implemented]`
 
-#### 4.7.7 Verification Contract — Rule Engine
+**RE-07 — Lockout 300 s sau sự cố.** Relay tắt vì `SAFETY_CUTOFF` hoặc `SENSOR_OFFLINE` → rule cùng target không phát lệnh BẬT trong 300 s (song song với RC-05).
+- `[implemented]`
 
-**Verification Contract — FR-RULE-01: Đánh giá Hysteresis Deadband, Đồng bộ Hai Chiều, Monotonic Clock & Khóa 300s**
-- **Tier:** host
-- **Preconditions:** Khởi tạo Rule Engine với 2 luật tự động:
-  1. Luật làm mát: Cảm biến `temp_01` vượt ngưỡng `gt 30.0°C`, biên trễ `hysteresis = 1.5°C`, cooldown 60s, đích `relay_1` ("ON").
-  2. Luật sưởi ấm: Cảm biến `temp_01` dưới ngưỡng `lt 22.0°C`, biên trễ `hysteresis = 1.5°C`, cooldown 60s, đích `relay_2` ("ON").
-- **Stimulus:**
-  1. Bơm chuỗi nhiệt độ: 29.5°C → 30.2°C → 30.1°C → 29.8°C → 28.4°C.
-  2. Bơm chuỗi nhiệt độ: 23.0°C → 21.8°C → 22.1°C → 23.6°C.
-  3. Phát `EVT_RELAY_STATE_CHANGED` (`relay_1`, `state = true`, `reason = "MANUAL_CMD"`); sau đó bơm nhiệt độ 28.0°C.
-  4. Giả lập bước nhảy thời gian NTP lùi về 1 giờ; đồng thời bơm sự kiện `EVT_DEVICE_OFFLINE_ALERT` cho `temp_01` khi `relay_2` đang chạy.
-  5. Bơm tiếp nhiệt độ 20.0°C trong vòng < 300 giây sau sự cố offline.
-- **Expected:**
-  1. Tại 30.2°C: Rule 1 kích hoạt BẬT (`relay_1` = "ON"); Deadband 30.1°C và 29.8°C không phát thêm event; tại 28.4°C kích hoạt TẮT ("OFF").
-  2. Tại 21.8°C: Rule 2 kích hoạt BẬT (`relay_2` = "ON"); tại 23.6°C kích hoạt TẮT ("OFF").
-  3. Đồng bộ hai chiều: Khi nhận lệnh bật thủ công, `current_state` của Rule 1 tự động chuyển sang `true`; khi nhiệt độ hạ xuống 28.0°C, Rule 1 phát hiện `current_state == true` và phát lệnh TẮT chính xác.
-  4. Monotonic Clock & Offline Alert: Bước nhảy lùi giờ NTP không làm tê liệt logic timer; khi nhận `EVT_DEVICE_OFFLINE_ALERT`, Rule 2 phát lệnh TẮT khẩn cấp `relay_2` ngay lập tức và thiết lập khóa `lockout_until_mono_us` = 300s.
-  5. Trong 300s khóa an toàn: Khi nhiệt độ 20.0°C, Rule 2 bị chặn hoàn toàn, không bật lại máy sưởi.
-- **Timing / tolerance:** Thời gian đánh giá mỗi bản tin telemetry $\le 1\text{ms}$; thời gian phản hồi ngắt offline $\le 5\text{ms}$.
-- **Prohibited:** Bị tê liệt timer khi NTP đổi giờ; không tắt được thiết bị sau khi bật thủ công; sưởi tự bật lại trong 300s lockout; áp dwell time 180s cho quạt hoặc thanh sưởi điện trở thường.
-- **Operator instructions:**
-  1. Chạy test tự động: `pytest tests/host/test_rule_engine.py -v`.
-  2. Xác nhận 100% assertions kiểm tra Hysteresis, Bidirectional Sync, Monotonic Timing và Offline Fail-safe đều PASS.
+**RE-08 — Phản ứng khi cảm biến offline.** Khi nhận `EVT_DEVICE_OFFLINE_ALERT` cho cảm biến X: mọi rule có `sensor_device_id = X` đang `current_state=true` → post lệnh TẮT relay của nó với lý do `SENSOR_OFFLINE`, nếu relay đó là relay 2 hoặc 3; relay 1 và 4 giữ nguyên (bảng §4.10.2).
+- `[deviation]` — handler có, nhưng không có nguồn phát sự kiện (§4.5 BA-04); đối soát 4.7.3, Đợt 3
+
+**RE-09 — Vượt giới hạn thì từ chối, không cắt âm thầm.** Cấu hình có > 16 rule, hoặc rule không hợp lệ (thiếu `metric`, target không tồn tại, ngưỡng không phải số) → **toàn bộ** cấu hình rule mới bị từ chối, giữ cấu hình cũ, báo lỗi lên cloud (`gateway/{id}/config/ack`, `success=false`, lý do).
+- Lý do: hiện rule thứ 17 trở đi bị bỏ âm thầm; người dùng tưởng rule đang chạy.
+- `[deviation]` — đối soát 13.3, Đợt 3
+
+**RE-10 — Telemetry từ thiết bị MQTT.** `[deferred]` (§15).
+
+**RE-11 — Automation theo lịch.** `EVT_SCHEDULE_AUTOMATION_TRIGGERED` → post `EVT_RULE_ACTION_REQUEST` cho target của lịch, nguồn `SCHEDULE`.
+- `[implemented]`
+
+#### 4.7.4 Verification Contracts — Rule Engine
+
+**FR-RULE-01 — Hysteresis và cạnh (RE-03)**
+- **Tier:** host · **Test:** `test/host/test_rule_engine.c` (có thật, chạy `rule_engine.c` thật)
+- **Preconditions:** rule A: `sensor_temp_01`, temperature, GT 30.0, hyst 1.5 → `relay_1` ON. Rule B: `sensor_temp_01`, temperature, LT 22.0, hyst 1.5 → `relay_2` ON.
+- **Stimulus / Expected:** 29.5 → không lệnh; 30.2 → A BẬT; 30.1, 29.8 → không lệnh; 28.4 → A TẮT. 23.0 → không; 21.8 → B BẬT; 22.1 → không; 23.6 → B TẮT.
+- **Prohibited:** hai lệnh BẬT liên tiếp cho cùng rule mà không có TẮT ở giữa.
+
+**FR-RULE-02 — Manual override (RE-05)**
+- **Tier:** host — test: missing
+- **Stimulus / Expected:** rule A đang không kích hoạt; phát `EVT_RELAY_STATE_CHANGED(relay_1, ON, MANUAL_CMD)`; bơm 25 °C (thấp hơn ngưỡng tắt) → **không** có lệnh TẮT trong 30 phút (đồng hồ giả); tại 30 phút + 1 s bơm 25 °C → rule đánh giá lại bình thường. Phát `relay_1 OFF SAFETY_CUTOFF` trong lúc override → override bị xoá.
+
+**FR-RULE-03 — Đúng cảm biến, đúng đại lượng (RE-02)**
+- **Tier:** host — test: missing
+- **Stimulus / Expected:** rule độ ẩm cho `sensor_A`; số đo `sensor_temp_B` (tên chứa "temp") với độ ẩm 90 % → **không** lệnh; số đo `sensor_A` không có độ ẩm → không lệnh; `sensor_A` 80 % → lệnh BẬT.
+
+**FR-RULE-04 — Không tự sinh rule (RE-01)**
+- **Tier:** host — test: missing
+- **Stimulus / Expected:** storage trả "không có bản hợp lệ" → `rule_count == 0`; không có lần ghi storage nào.
+
+**FR-RULE-05 — Offline (RE-08)**
+- **Tier:** host — test: missing
+- **Stimulus / Expected:** rule B đang BẬT relay 2; phát `EVT_DEVICE_OFFLINE_ALERT(sensor_temp_01)` → lệnh TẮT relay 2 lý do `SENSOR_OFFLINE`; trong 300 s bơm 18 °C → không lệnh BẬT.
+
+**FR-RULE-07 — Đồng bộ trạng thái, lockout, lịch (RE-06, RE-07, RE-11)**
+- **Tier:** host — một phần có trong `test_rule_engine.c`; phần còn lại test: missing
+- **Stimulus / Expected:** (a) `EVT_RELAY_STATE_CHANGED(relay_1, ON, RULE_TRIGGER)` → `current_state=true` cho mọi rule target relay_1; (b) `relay_2 OFF SAFETY_CUTOFF` → rule sưởi không phát BẬT trong 300 s, phát được ở 301 s; (c) `EVT_SCHEDULE_AUTOMATION_TRIGGERED(relay_4, ON)` → đúng một `EVT_RULE_ACTION_REQUEST(relay_4, ON)`.
+
+**FR-RULE-06 — Từ chối cấu hình vượt giới hạn (RE-09)**
+- **Tier:** host — test: missing
+- **Stimulus / Expected:** áp cấu hình 17 rule → trả lỗi, danh sách cũ giữ nguyên.
 
 ---
 
 ### 4.8 Module: Scheduler (`scheduler.h/.c`)
 
 #### 4.8.1 Mô tả
-Quét `/storage/schedule.json` mỗi phút, đối chiếu với giờ RTC. Xử lý CẢ HAI loại: automation (→ rule engine) và alarm (→ display). Chạy hoàn toàn offline.
+Nạp lịch từ storage (§4.3, tối đa `MAX_SCHEDULE_ENTRIES = 16`), kiểm tra mỗi 5 s, đối chiếu với giờ RTC. Xử lý CẢ HAI loại: automation (→ rule engine) và alarm (→ display). Chạy hoàn toàn offline.
 
 #### 4.8.2 Chức năng
 
 | ID | Chức năng | Mô tả |
 |---|---|---|
-| SC-01 | Poll mỗi 5s, detect đổi phút | Không dùng `vTaskDelay(60000)` — tránh trôi thời gian (drift) |
-| SC-02 | Chống bắn trùng (Rollover Guard) | `s_last_triggered_minute` — mỗi phút chỉ trigger đúng 1 lần |
-| SC-03 | Trigger automation | type="automation" → post `EVT_SCHEDULE_AUTOMATION_TRIGGERED` |
-| SC-04 | Trigger alarm | type="alarm"/"personal_event" → post `EVT_SCHEDULE_ALARM_TRIGGERED` |
-| SC-05 | Reload schedule | Handler `EVT_CONFIG_UPDATED_FROM_CLOUD` (cờ `CONFIG_TYPE_SCHEDULE`) → nạp lại an toàn |
-| SC-06 | Khóa giờ không hợp lệ (RTC Guard) | Kiểm tra `rtc_is_valid()`, tạm dừng kích hoạt khi chưa có giờ tin cậy (Epoch < 2020) |
-| SC-07 | Bù lịch khi Time Jump | Quét bù (Catch-up Scan) tối đa 15 phút khi NTP nhảy thời gian về phía trước |
-| SC-08 | Quản lý Snooze (+9 phút) | Hỗ trợ hoãn báo thức 9 phút; tự động reo lại sau 9 phút nếu chưa dismiss |
-| SC-09 | Chống reo chuông quá khứ (No Retroactive Ring) | Khi khởi động, khởi tạo `last_checked_ts = rtc_get_time()`, không kích hoạt lịch của giờ đã qua |
+| SC-01 | Poll mỗi 5s, detect đổi phút | Không dùng `vTaskDelay(60000)` — tránh trôi. `[implemented]` |
+| SC-02 | Chống bắn trùng | Mỗi phút chỉ trigger 1 lần. `[implemented]` (`scheduler.c:~693`) |
+| SC-03 | Trigger automation | type="automation" → `EVT_SCHEDULE_AUTOMATION_TRIGGERED`. `[implemented]` |
+| SC-04 | Trigger alarm | type="alarm" → `EVT_SCHEDULE_ALARM_TRIGGERED`. `[implemented]` |
+| SC-05 | Reload schedule | `EVT_CONFIG_UPDATED_FROM_CLOUD` (cờ `CONFIG_TYPE_SCHEDULE`). `[implemented]`; ghi file theo §4.3 ST-02 `[deviation]` |
+| SC-06 | Khóa khi giờ không tin cậy | `rtc_is_valid() == false` → không trigger gì. `[implemented]` (`scheduler.c:690`), nhưng phụ thuộc §4.2 RTC-02/03 (`[deviation]`) |
+| SC-07 | Bù **báo thức** khi giờ nhảy tới | Giờ nhảy tới ≤ 15 phút (NTP chỉnh, đặt tay) → báo thức bị lỡ trong khoảng đó reo **một** lần. **Không** bù lịch automation (bật tải trễ có thể không mong muốn). `[deferred]` — đối soát 4.8.2 |
+| SC-08 | Snooze 9 phút | Nằm ở `display.c` (`display_snooze_alarm(9)`), không phải scheduler. `[implemented]` |
+| SC-09 | Không reo lịch quá khứ lúc boot | `[implemented]` |
+| SC-10 | Vượt giới hạn thì từ chối | > 16 lịch hoặc lịch không hợp lệ → từ chối cả cấu hình, giữ cũ, báo lỗi lên cloud (như §4.7 RE-09). `[deviation]` — Đợt 3 |
+| SC-11 | Lịch một lần đã chạy | Firmware so khớp theo ngày nên không chạy lại; việc tự đặt `enabled=false` `[deferred]` |
 
 #### 4.8.3 API
 
@@ -1344,14 +1291,9 @@ void scheduler_init(void);
 //          Tạo scheduler_task (Core 0, priority 4, stack 4096)
 
 void scheduler_reload(void);
-// Hành vi: Đọc lại /storage/schedule.json và nạp cấu hình mới vào RAM.
+// Hành vi: nạp lại lịch từ storage (§4.3) vào RAM.
 
-void scheduler_snooze_alarm(int schedule_id, int minutes);
-// Hành vi: Đặt trạng thái is_snoozed = true, tính snooze_until_epoch = now + minutes * 60 (mặc định 9m)
-//          Tắt còi buzzer tạm thời, overlay OLED hiển thị "SNOOZE 9m"
-
-void scheduler_dismiss_alarm(int schedule_id);
-// Hành vi: Tắt báo thức triệt để trong ngày, reset trạng thái runtime alarm
+// Snooze/dismiss nằm ở display.c: display_snooze_alarm(int minutes), display_dismiss_alarm()
 ```
 
 #### 4.8.4 Schedule Entry & Active Alarm Data Model
@@ -1385,7 +1327,7 @@ typedef struct {
 ```
 
 > **One-time vs Recurring:**
-> - Nếu `one_time_date` khác rỗng (VD: "2026-08-20"): scheduler so khớp **ngày cụ thể** + giờ:phút. Sau khi trigger xong, Backend tự set `enabled=false` và push config mới về Gateway.
+> - Nếu `one_time_date` khác rỗng (VD: "2026-08-20"): scheduler so khớp **ngày cụ thể** + giờ:phút. (Tự đặt `enabled=false` sau khi chạy: `[deferred]`.)
 > - Nếu `one_time_date` rỗng: scheduler so khớp **thứ trong tuần** qua `repeat_days[]` như cũ.
 > - Hai kiểu này **không cùng tồn tại** trong 1 entry — nếu có `one_time_date` thì `repeat_days` bị bỏ qua.
 
@@ -1405,10 +1347,7 @@ scheduler_task (vòng lặp vô hạn)
     │           ├── is_snoozed = false, is_active = true
     │           └── post EVT_SCHEDULE_ALARM_TRIGGERED (Reo chuông lại sau 9 phút)
     │
-    ├── 3. Phát hiện bước nhảy thời gian (Time Jump Detection):
-    │     ├── Nếu now > last_checked_ts + 65s (NTP nhảy giờ tới trước):
-    │     │     └── Thực hiện Catch-up Scan (quét ngược tối đa 15 phút bỏ lỡ, chỉ trigger 1 lần gần nhất)
-    │     └── last_checked_ts = now
+    ├── 3. (SC-07, [deferred]) Nếu giờ nhảy tới ≤ 15 phút: bù báo thức bị lỡ, không bù automation
     │
     ├── 4. now = rtc_get_time()
     ├── localtime_r(&now, &t)
@@ -1437,6 +1376,7 @@ scheduler_task (vòng lặp vô hạn)
 
 **Verification Contract — FR-SCHED-01: Kiểm tra lịch biểu, Chống bắn trùng, Snooze +9m & RTC Guard**
 - **Tier:** host
+- **Test:** `test/host/test_scheduler.c` biên dịch `scheduler.c` thật — test: missing (`test_scheduler_snooze.c` hiện có chạy bản sao logic; đối soát 4.8.4). Bước 4 (snooze) thuộc `display.c`.
 - **Preconditions:** Nạp lịch biểu gồm 1 automation lúc 07:00 (Bật đèn phòng) và 1 báo thức lúc 06:30 (Dậy đi học).
 - **Stimulus:**
   1. Giả lập `rtc_is_valid() == false` lúc boot: Đồng hồ chạy qua 06:30 và 07:00.
@@ -1451,8 +1391,7 @@ scheduler_task (vòng lặp vô hạn)
 - **Timing / tolerance:** Sai số kích hoạt trong vòng $\le 5\text{s}$ so với đầu phút (do chu kỳ poll 5s).
 - **Prohibited:** Báo thức reo khi RTC chưa có giờ hợp lệ; reo bù sự kiện đã qua lúc boot; bắn trùng nhiều lần trong cùng một phút; quên chuông sau khi Snooze.
 - **Operator instructions:**
-  1. Chạy test tự động: `pytest tests/host/test_scheduler.py -v`.
-  2. Xác nhận 100% assertions về RTC Guard, Rollover Guard, Catch-up Scan và Snooze +9m đều PASS.
+  1. `make -C test/host` — các case RTC Guard, Rollover Guard, No Retroactive Ring PASS.
 
 ---
 
@@ -1465,13 +1404,13 @@ OLED SSD1327 + nút bấm + buzzer. Module hiển thị dữ liệu từ hệ th
 
 | ID | Chức năng | Mô tả |
 |---|---|---|
-| DI-01 | Hiển thị các màn hình luân phiên | Clock/Temp ↔ Upcoming Event ↔ Device Status (kèm icon trạng thái SoftAP/STA) |
-| DI-02 | Auto-refresh clock mỗi giây | `display_task` gọi `display_render()` trực tiếp |
-| DI-03 | Chuyển màn hình khi bấm nút | Handler `EVT_BUTTON_SCREEN_NEXT` (Nút 2 / GPIO 4) |
-| DI-04 | Hiển thị báo thức + bật buzzer | Handler `EVT_SCHEDULE_ALARM_TRIGGERED` |
-| DI-05 | Tắt / Snooze báo thức | Xử lý Direct-to-Task ISR, tắt buzzer và post `EVT_BUTTON_ALARM_STOP` |
-| DI-06 | Cập nhật khi module khác yêu cầu | Handler `EVT_DISPLAY_UPDATE_REQUEST` |
-| DI-07 | Hiển thị màn hình Provisioning | Tự động kích hoạt khi chưa có Wi-Fi Station hoặc sau Factory Reset: Hiển thị SSID SoftAP, Mật khẩu "changeme", IP 192.168.4.1 |
+| DI-01 | Hiển thị các màn hình luân phiên | Clock/Temp ↔ Upcoming Event ↔ Device Status (kèm icon trạng thái SoftAP/STA) `[implemented]` — 4 trang, chuyển bằng nút (không tự luân phiên) |
+| DI-02 | Auto-refresh clock mỗi giây | `display_task` gọi `display_render()` trực tiếp `[implemented]` |
+| DI-03 | Chuyển màn hình khi bấm nút | Handler `EVT_BUTTON_SCREEN_NEXT` (Nút 2 / GPIO 4) `[implemented]` |
+| DI-04 | Hiển thị báo thức + bật buzzer | Handler `EVT_SCHEDULE_ALARM_TRIGGERED` `[implemented]` |
+| DI-05 | Tắt / Snooze báo thức | Xử lý Direct-to-Task ISR, tắt buzzer và post `EVT_BUTTON_ALARM_STOP` `[implemented]` |
+| DI-06 | Cập nhật khi module khác yêu cầu | Handler `EVT_DISPLAY_UPDATE_REQUEST` `[implemented]` |
+| DI-07 | Hiển thị màn hình Provisioning | Tự động kích hoạt khi chưa có Wi-Fi Station hoặc sau Wi-Fi reset: hiển thị SSID `SmartClock-Setup`, **mật khẩu SoftAP riêng của máy** (Q2, §4.4 WP-02), IP 192.168.4.1. `[deviation]` — hiện SoftAP mở, Đợt 2 |
 
 #### 4.9.3 Màn hình OLED
 
@@ -1487,8 +1426,8 @@ Screen 0: CLOCK_TEMP               Screen 1: UPCOMING_EVENT
 Screen 2: DEVICE_STATUS             Screen PROVISIONING (Chưa có Wi-Fi):
 ┌────────────────────┐             ┌────────────────────┐
 │  Thiết bị:         │             │   ⚙️ WI-FI SETUP   │
-│  💡 Đèn phòng  ON  │             │ AP: SmartClock-AP  │
-│  🌡 Sensor    28.5°│             │ Pass: changeme     │
+│  💡 Đèn phòng  ON  │             │ AP: SmartClock-Setup│
+│  🌡 Sensor    28.5°│             │ Pass: <riêng máy>  │
 │  🔌 Quạt     OFF  │             │ IP: 192.168.4.1    │
 └────────────────────┘             └────────────────────┘
 
@@ -1508,8 +1447,8 @@ Hệ thống trang bị 2 nút bấm vật lý với hành vi phân định rõ 
 
 | Nút bấm | Chân GPIO | Hành vi khi chuông báo thức đang kêu | Hành vi khi hoạt động bình thường |
 |---|:---:|---|---|
-| **Nút 1 (`BTN_BOOT`)** | **GPIO 0** | **Nhấn nhanh (< 2s): SNOOZE (+9 phút)**<br>Còi tắt ngay, OLED hiển thị `SNOOZE 9m`, Scheduler tự kích hoạt reo lại sau đúng 9 phút. (Khóa an toàn: Giữ nút khi chuông reo KHÔNG BAO GIỜ kích hoạt Factory Reset). | **Nhấn giữ ≥ 5s: Factory Reset NVS**<br>Xóa sạch cấu hình Wi-Fi, reset mật khẩu SoftAP về `changeme` và reboot. (Chỉ cho phép khi chuông KHÔNG kêu). |
-| **Nút 2 (`BTN_SCREEN_NEXT`)** | **GPIO 4** | **Nhấn nhanh (< 500ms): TẮT CHUÔNG NGAY (DISMISS)**<br>Còi tắt ngay lập tức, tắt chuông triệt để, OLED trở về màn hình chính, post `EVT_BUTTON_ALARM_STOP`. | **Nhấn nhanh (< 500ms): Chuyển màn hình OLED**<br>Luân phiên: Đồng hồ ↔ Lịch biểu ↔ Trạng thái Rơ-le ↔ Cài đặt Wi-Fi Provisioning. |
+| **Nút 1 (`BTN_BOOT`)** | **GPIO 0** | **Nhấn < 2 s: SNOOZE 9 phút** (`display_snooze_alarm(9)`).<br>**Giữ ≥ 2 s: TẮT CHUÔNG.**<br>Giữ nút khi chuông reo không bao giờ kích hoạt Wi-Fi reset. `[implemented]` | **Giữ ≥ 5 s: reset xưởng** (§4.4 WP-07). `[deviation]` (phạm vi xoá và reboot chưa đúng) |
+| **Nút 2 (`BTN_SCREEN_NEXT`)** | **GPIO 4** | **Nhấn nhanh (< 500ms): TẮT CHUÔNG NGAY (DISMISS)**<br>Còi tắt ngay lập tức, tắt chuông triệt để, OLED trở về màn hình chính, post `EVT_BUTTON_ALARM_STOP`. | **Nhấn nhanh (< 500ms): Chuyển màn hình OLED**<br>Nút active-HIGH. Luân phiên 4 trang: 1/4 đồng hồ + nhiệt/ẩm, 2/4 lịch sắp tới, 3/4 trạng thái relay, 4/4 ghép nối cloud (IMEI + claim PIN). `[implemented]` |
 
 > **Ưu điểm thiết kế chống nhầm lẫn:**
 > - Tắt chuông hoàn toàn chỉ cần 1 cú click nhanh (< 500ms) vào Nút 2 (`GPIO 4`), khớp tuyệt đối với tiêu chí nghiệm thu **M13** và **UC-04**.
@@ -1530,11 +1469,11 @@ void display_handle_alarm_button_press(bool is_dismiss) {
     if (is_dismiss) {
         // Tắt chuông hoàn toàn (Nút 2)
         s_alarm_active = false;
-        scheduler_dismiss_alarm(s_current_alarm_id);
+        display_dismiss_alarm();  // display.c
     } else {
         // Hoãn báo thức +9 phút (Nút 1)
         s_alarm_active = false;
-        scheduler_snooze_alarm(s_current_alarm_id, 9);
+        display_snooze_alarm(9);  // display.c
     }
     
     // 2. Post sự kiện lên Event Bus để sd_log_task ghi audit log và uplink_task gửi MQTT
@@ -1547,8 +1486,8 @@ void display_handle_alarm_button_press(bool is_dismiss) {
 
 | Thành phần | Chip/Type | Giao tiếp | Ghi chú |
 |---|---|---|---|
-| OLED | SSD1327 | I2C hoặc SPI | 128x128 grayscale, thư viện u8g2 |
-| Buzzer | Passive buzzer | GPIO PWM (LEDC) | Cho báo thức |
+| OLED | SSD1327 (MSP1503) | I2C0 (dùng chung DS3231) | 128x128 grayscale 4-bit, driver tự viết trong `display.c` |
+| Buzzer | Active buzzer | GPIO 5, mức số, active-LOW | Cho báo thức |
 | Nút bấm | Mechanical switch | GPIO + ngắt cạnh xuống | Có debounce phần cứng hoặc software |
 
 #### 4.9.7 Verification Contracts — Display & User Interaction
@@ -1559,17 +1498,17 @@ void display_handle_alarm_button_press(bool is_dismiss) {
 - **Stimulus:**
   1. Nhấn Nút 1 (`BTN_BOOT` / GPIO 0) nhanh < 2 giây.
   2. Kích hoạt báo thức lại, sau đó nhấn Nút 2 (`BTN_SCREEN_NEXT` / GPIO 4) nhanh < 500ms.
-  3. Cố tình nhấn giữ Nút 1 (`BTN_BOOT` / GPIO 0) quá 5 giây trong lúc chuông đang reo.
+  3. Cố tình nhấn giữ Nút 1 (`BTN_BOOT` / GPIO 0) quá 5 giây trong lúc chuông đang reo (kỳ vọng: tại mốc 2 s chuông tắt hẳn).
 - **Expected:**
   1. Khi nhấn Nút 1 (GPIO 0): Còi buzzer ngừng kêu ngay lập tức; màn hình OLED hiển thị `SNOOZE 9m`; Scheduler tự động dời chuông sau 9 phút. Cấu hình Wi-Fi NVS không bị xóa.
   2. Khi nhấn Nút 2 (GPIO 4): Direct-to-Task Notification (`vTaskNotifyGiveFromISR`) gửi thẳng đến `display_task`, còi buzzer tắt hoàn toàn trong thời gian $\le 500\text{ms}$; OLED trở về màn hình chính; ghi bản tin nhật ký `alarm_stopped`.
-  3. Khi giữ Nút 1 $\ge 5\text{s}$ lúc chuông đang reo: Cơ chế an toàn chặn hoàn toàn lệnh Factory Reset; chỉ thực hiện Snooze báo thức, bảo vệ an toàn cấu hình Wi-Fi của người dùng.
+  3. Khi giữ Nút 1 $\ge 5\text{s}$ lúc chuông đang reo: Tại mốc 2 s chuông tắt hẳn (dismiss); không có Wi-Fi reset.
 - **Timing / tolerance:** Thời gian trễ từ thời điểm nhấn Nút 2 đến khi còi câm $\le 500\text{ms}$ (đáp ứng nghiệm thu M13 và UC-04).
 - **Prohibited:** Nút bấm bị lag/đơ do Event Bus bị đầy; người dùng bấm tắt chuông nhưng vô tình xóa Wi-Fi; còi tiếp tục kêu sau khi bấm nút.
 - **Operator instructions:**
-  1. Dùng lệnh CLI đặt báo thức thử: `schedule add 99 alarm 12:00`.
+  1. Dùng lệnh CLI đặt báo thức thử: `schedule add 99 alarm 12:00 Test`.
   2. Đặt giờ giả lập hoặc đợi chuông reo: xác nhận còi kêu và OLED hiển thị overlay ALARM.
-  3. Khi chuông kêu, nhấn giữ Nút 1 trong 6 giây. Xác nhận còi tắt, vào chế độ Snooze, cấu hình Wi-Fi vẫn nguyên vẹn.
+  3. Khi chuông kêu, nhấn giữ Nút 1 trong 6 giây. Xác nhận còi tắt hẳn tại mốc 2 s, cấu hình Wi-Fi vẫn nguyên vẹn.
   4. Bấm Nút 2 (GPIO 4): Xác nhận còi tắt tức thì, màn hình hiển thị bình thường.
 
 **Verification Contract — FR-DISP-02: Màn hình OLED Provisioning & Prompt khi chưa kết nối Wi-Fi**
@@ -1582,7 +1521,7 @@ void display_handle_alarm_button_press(bool is_dismiss) {
 - **Expected:**
   1. Ngay khi boot chưa có Wi-Fi, màn hình OLED tự động hiển thị trang Provisioning:
      * Dòng tiêu đề: `WI-FI SETUP`
-     * Thông số SoftAP: SSID `SmartClock-Setup`, Pass `changeme`
+     * Thông số SoftAP: SSID `SmartClock-Setup`, Pass = mật khẩu riêng của máy (8+ ký tự)
      * Hướng dẫn truy cập: `192.168.4.1`
   2. Khi bấm Nút 2: Màn hình cho phép chuyển luân phiên sang xem `CLOCK/TEMP` hoặc `DEVICE STATUS`, nhưng biểu tượng mạng hiển thị rõ `◐ AP` (SoftAP đang chờ cấu hình).
   3. Khi Wi-Fi Station kết nối thành công (`EVT_WIFI_CONNECTED`): Màn hình OLED tự động thoát trang Provisioning, chuyển sang màn hình chính `CLOCK/TEMP` với biểu tượng Wi-Fi sáng `● OK`.
@@ -1590,7 +1529,7 @@ void display_handle_alarm_button_press(bool is_dismiss) {
 - **Prohibited:** Màn hình để trống (blank screen) khi chưa có mạng; không hiển thị mật khẩu SoftAP khiến người dùng không biết cách kết nối; đơ giao diện khi bấm nút chuyển trang.
 - **Operator instructions:**
   1. Reset cấu hình Wi-Fi bằng cách giữ nút BOOT 5s.
-  2. Quan sát màn hình OLED SSD1327: xác nhận xuất hiện giao diện `WI-FI SETUP` với đầy đủ SSID, Password `changeme`, IP `192.168.4.1`.
+  2. Quan sát màn hình OLED SSD1327: xác nhận xuất hiện giao diện `WI-FI SETUP` với đầy đủ SSID, mật khẩu riêng của máy (giống nhau qua các lần reset), IP `192.168.4.1`.
   3. Bấm Nút 2 để kiểm tra luân chuyển trang mượt mà.
   4. Kết nối Wi-Fi cho Gateway qua điện thoại và kiểm tra màn hình OLED tự động chuyển sang hiển thị đồng hồ bình thường.
 
@@ -1598,110 +1537,139 @@ void display_handle_alarm_button_press(bool is_dismiss) {
 
 ### 4.10 Module: Bộ Điều Khiển Relay & Cơ Cấu Chấp Hành (`relay_controller.h/.c`)
 
+> **Q9 — Treo:** relay chưa lắp trên board (13/12/2026). Các `[deviation]` của §4.10 vẫn đúng, nhưng sửa code và kiểm thử trên tải thuộc **Đợt R**, làm sau khi lắp relay. `FR-RELAY-02`, `RC-13`, `BOOT-01` chờ phần cứng. Test host `FR-RELAY-01` (không cần phần cứng) có thể làm sớm.
+
 #### 4.10.1 Mô tả
 Quản lý trực tiếp 4 kênh Relay vật lý trên bo mạch (GPIO 15, 16, 17, 18). Tiếp nhận các yêu cầu điều khiển từ Rule Engine, Scheduler, Web Dashboard hoặc MQTT Cloud Downlink; bắt buộc thi hành cơ chế **Khóa liên động an toàn phần cứng (Interlocking)**, bảo vệ chống cháy nổ nhiệt và sinh phản hồi ACK (`command_ack_t`).
 
 #### 4.10.2 Bảng phân bổ kênh, Định danh chuẩn & Ma trận an toàn Fail-Safe (Monotonic Clock)
 
-| Kênh Relay | Chân GPIO | Tên định danh chuẩn | Tên định danh tương thích (Alias) | Tải điều khiển | Giới hạn thời gian bật liên tục tối đa (Monotonic Clock) | Hành vi khi cảm biến lỗi / Timeout (>60s) |
+| Kênh Relay | Chân GPIO | Tên định danh chuẩn | Tên định danh tương thích (Alias) | Tải điều khiển | Giới hạn bật liên tục (`RELAY_n_MAX_ON_SEC`) | Khi cảm biến giám sát mất > 60 s / báo `valid=false` |
 |---|:---:|---|---|---|:---:|---|
-| **RELAY_1** | **GPIO 15** | `relay_1` | `fan_01`, `fan_relay_01` | Quạt làm mát (Fan) | 4 giờ (240 phút) | TẮT (OFF) hoặc Giữ BẬT tối đa 4h |
-| **RELAY_2** | **GPIO 16** | `relay_2` | `heater_01`, `heater_relay_01` | Máy sưởi nhiệt (Heater) | **30 phút** (Emergency Cutoff) | **CƯỠNG CHẾ TẮT NGAY LẬP TỨC (0ms trễ, OFF)** |
-| **RELAY_3** | **GPIO 17** | `relay_3` | `dehum_01`, `dehumidifier_01` | Máy hút ẩm (Dehum - Compressor) | 60 phút | TẮT (OFF) |
-| **RELAY_4** | **GPIO 18** | `relay_4` | `aux_01`, `light_01` | Đèn / Thiết bị phụ trợ | Không giới hạn | Giữ nguyên trạng thái cuối |
+| **RELAY_1** | **GPIO 15** | `relay_1` | `fan_01`, `fan_relay_01` | Quạt làm mát | 4 giờ (14 400 s) | Giữ nguyên (làm mát không gây nguy hiểm); vẫn chịu giới hạn 4 giờ |
+| **RELAY_2** | **GPIO 16** | `relay_2` | `heater_01`, `heater_relay_01` | Máy sưởi | **30 phút (1 800 s)** | **TẮT ngay** + lockout 300 s |
+| **RELAY_3** | **GPIO 17** | `relay_3` | `dehum_01`, `dehumidifier_01` | Máy hút ẩm (máy nén) | 60 phút (3 600 s) | **TẮT** (Q7) — dwell 180 s áp dụng như bình thường |
+| **RELAY_4** | **GPIO 18** | `relay_4` | `aux_01`, `light_01` | Đèn / phụ trợ | Không giới hạn | Giữ nguyên |
 
-*Toàn bộ thời gian bảo vệ (cooldown, lockout 300s, thời gian bật tối đa 30m/4h, dwell 180s máy nén) được tính toán bằng Monotonic Clock (`esp_timer_get_time()`), loại trừ 100% rủi ro do điều chỉnh múi giờ hoặc bước nhảy NTP.*
+*Mọi thời gian bảo vệ (max-ON, lockout 300 s, dwell 180 s, chống rung 1 s) đo bằng `esp_timer_get_time()` (monotonic). Đổi giờ dân dụng, NTP, múi giờ không ảnh hưởng.*
 
-#### 4.10.3 Khóa liên động an toàn (Interlocking), Ưu tiên giải nhiệt & Khóa chu kỳ ngắn (Anti-Short-Cycle)
+**Cảm biến giám sát (guard sensor) của một relay** — định nghĩa dùng cho mọi điều khoản fail-safe:
+- Là tập các cảm biến **đã đăng ký** (§4.5) được tham chiếu bởi các rule **đang bật** có `target` là relay đó.
+- Nếu tập này rỗng (relay chỉ được điều khiển bằng tay hoặc lịch): là tập mọi cảm biến đã đăng ký có đo nhiệt độ (với relay 2) hoặc độ ẩm (với relay 3).
+- Một cảm biến **tươi** khi có số đo hợp lệ trong 60 s gần nhất.
 
-Để loại trừ triệt để nguy cơ cháy nổ do xung đột lệnh từ các nguồn khác nhau:
-1. **Khóa liên động độc quyền (Interlocking Rule):** Quạt làm mát (`relay_1`) và Máy sưởi nhiệt (`relay_2`) **tuyệt đối không bao giờ được phép BẬT đồng thời**.
-2. **Quy tắc thực thi bất đối xứng trong `relay_controller_set_state()`:**
-   - **Lệnh BẬT Sưởi khi Quạt đang ON $\rightarrow$ TỪ CHỐI (REJECT):**
-     Nếu `relay_1` đang BẬT: Từ chối thực thi lệnh bật `relay_2`.
-     Bộ điều khiển trả về Command ACK lỗi: `success = false`, `error_code = 3` (`ERR_RELAY_INTERLOCK_CONFLICT`), `message = "Cannot turn ON Heater while Fan is running"`.
-     Giữ nguyên trạng thái Quạt, tuyệt đối **không tự ý tắt quạt** của người dùng.
-   - **Lệnh BẬT Quạt khi Sưởi đang ON $\rightarrow$ ƯU TIÊN GIẢI NHIỆT (Cooling Safety Override):**
-     Làm mát và chống quá nhiệt là ưu tiên an toàn cao nhất trong nhà.
-     Nếu `relay_2` đang BẬT mà có lệnh BẬT `relay_1`: Cưỡng chế ngắt ngay lập tức `relay_2 = OFF` (0ms trễ, lý do `"COOLING_OVERRIDE"`), phát `EVT_RELAY_STATE_CHANGED`, sau đó đóng rơ-le Quạt `relay_1 = ON`.
-3. **Bỏ qua Cooldown khi TẮT (Immediate Shutoff):**
-   Mọi lệnh hoặc điều kiện bảo vệ yêu cầu TẮT rơ-le (đặc biệt là Máy sưởi `relay_2`) **bắt buộc thực thi ngay lập tức (0ms trễ, bypass toàn bộ cooldown)**. Cooldown chỉ áp dụng cho chiều BẬT để chống rung tiếp điểm cơ.
-4. **Phân định phạm vi Khóa chu kỳ ngắn (Anti-Short-Cycle Dwell Time):**
-   - **CHỈ áp dụng Dwell Time 180s cho Relay 3 (Máy hút ẩm / Tải máy nén lạnh - Compressor):** Khi Relay 3 vừa ngắt về OFF, bộ điều khiển kích hoạt timer monotonic khóa tối thiểu **180 giây** trước khi cho phép đóng lại kênh đó. Lệnh kích hoạt trong thời gian này bị từ chối với mã lỗi `ERR_RELAY_DWELL_LOCKED` (code 4) nhằm chống kẹt áp suất khí gas máy nén.
-   - **Relay 1 (Quạt) & Relay 4 (Aux):** Bỏ Dwell Time 180s; chỉ áp dụng thời gian chống rung cơ học (Mechanical Debounce $\le 1\text{s}$).
-   - **Relay 2 (Sưởi điện trở):** Bỏ Dwell Time 180s của chu kỳ thường; chỉ kích hoạt **Safety Lockout 300 giây (5 phút)** khi có sự cố ngắt khẩn cấp (`SAFETY_CUTOFF`, `SENSOR_OFFLINE`, chạy quá 30 phút).
+#### 4.10.3 Khóa liên động an toàn (Interlocking), Ưu tiên giải nhiệt & Khóa chu kỳ ngắn
 
-#### 4.10.4 Đồng bộ trạng thái Rule Engine & Thời gian khóa an toàn (Lockout)
+**RC-01 — Interlock quạt/sưởi.** `relay_1` và `relay_2` không bao giờ cùng BẬT.
+- Lệnh BẬT sưởi khi quạt đang BẬT → **từ chối**, ACK `success=false`, `error_code=3` (`ERR_RELAY_INTERLOCK_CONFLICT`). Quạt giữ nguyên.
+- Lệnh BẬT quạt khi sưởi đang BẬT → tắt sưởi trước (lý do `COOLING_OVERRIDE`, kích hoạt lockout 300 s), rồi bật quạt. Lý do: làm mát luôn an toàn hơn sưởi.
+- `[implemented]` — `relay_controller.c` · test: missing (test hiện có chạy bản sao logic, đối soát 4.10.5)
 
-- Khi một kênh Relay bị cưỡng chế TẮT do vượt quá thời gian tối đa (Máy sưởi quá 30 phút) hoặc do cảm biến mất tín hiệu (>60s) / báo lỗi:
-  - `relay_controller` xuất mức LOW ra GPIO ngay lập tức và phát sự kiện `EVT_RELAY_STATE_CHANGED` (`state = false`, `reason = "SAFETY_CUTOFF"` hoặc `"SENSOR_OFFLINE"`, kèm `monotonic_time_us`).
-  - `rule_engine` bắt sự kiện này và **đồng bộ lại trạng thái nội bộ**: gán `current_state = false`.
-  - Thiết lập **thời gian khóa bảo vệ (Safety Lockout = 300s / 5 phút)**: `lockout_until_mono_us = esp_timer_get_time() + 300000000ULL`. Rule Engine không cho phép bất kỳ quy tắc tự động nào kích hoạt bật lại Máy sưởi trong vòng 5 phút tiếp theo để thanh nhiệt hoàn toàn nguội.
+**RC-02 — Lệnh TẮT không bao giờ thất bại.** Lệnh TẮT (mọi nguồn, mọi relay) hạ GPIO xuống LOW **trước** mọi kiểm tra, khoá hay chờ đợi. Không có điều kiện nào (mutex bận, dwell, lockout, interlock, chống rung) được phép làm lệnh TẮT trả lỗi hoặc trễ quá 50 ms.
+- Lý do: hiện tại lệnh TẮT có thể bị bỏ khi mutex bận 100 ms → sưởi có thể không tắt khi cần.
+- `[deviation]` — đối soát 4.10.2 (M2), Đợt 2
 
-#### 4.10.5 C API (`relay_controller.h`)
+**RC-03 — Dwell máy nén 180 s.** Sau khi `relay_3` TẮT, lệnh BẬT `relay_3` trong 180 s bị từ chối, ACK `error_code=4` (`ERR_RELAY_DWELL_LOCKED`). Chỉ áp dụng relay 3.
+- `[implemented]` · test: missing
+
+**RC-04 — Chống rung relay 1 và 4.** Hai lần **BẬT** liên tiếp cùng relay cách nhau < 1 s → lần sau bị từ chối (`error_code=6`, `ERR_RELAY_DEBOUNCE`). Không áp dụng cho lệnh TẮT (RC-02).
+- Lý do: `TOGGLE` liên tục từ web/cloud có thể đóng cắt tiếp điểm nhanh tùy ý.
+- `[deviation]` — đối soát 4.10.3, Đợt 2
+
+**RC-05 — Lockout sưởi 300 s.** Sau khi `relay_2` bị tắt vì `SAFETY_CUTOFF`, `SENSOR_OFFLINE` hoặc `COOLING_OVERRIDE`, mọi lệnh BẬT `relay_2` (kể cả lệnh tay) bị từ chối trong 300 s, ACK `error_code=5` (`ERR_RELAY_LOCKOUT_ACTIVE`).
+- `[implemented]` · test: missing
+
+**RC-06 — Lockout còn hiệu lực sau reboot.** Thời điểm hết lockout được lưu NVS (dưới dạng số giây còn lại, ghi lúc kích hoạt); sau reboot, lockout còn lại được khôi phục. Mất điện quá thời gian lockout thì không còn lockout.
+- Lý do: hiện lockout chỉ ở RAM; một lần reboot do supervisor (thường xảy ra đúng lúc hệ thống có sự cố) xoá lockout.
+- `[deviation]` — đối soát 4.10.6, Đợt 2
+
+#### 4.10.4 Fail-safe theo cảm biến
+
+**RC-07 — Không bật sưởi khi không có cảm biến tươi.** Lệnh BẬT `relay_2` (mọi nguồn) bị từ chối nếu không có cảm biến giám sát nào tươi; ACK `error_code=7` (`ERR_RELAY_NO_SENSOR`).
+- Lý do: hiện tại nếu từ lúc boot chưa có cảm biến nào gửi dữ liệu thì bộ đếm 60 s không chạy (`s_last_valid_sensor_time == 0`), sưởi có thể chạy 30 phút không có phản hồi nhiệt độ.
+- `[deviation]` — mới phát hiện khi viết v1.1, Đợt 3
+
+**RC-08 — Cắt sưởi khi mất cảm biến.** Khi `relay_2` đang BẬT và **không còn cảm biến giám sát nào tươi**, hoặc một cảm biến giám sát gửi `valid=false` → `relay_2` TẮT trong ≤ 1 s, lý do `SENSOR_OFFLINE`, kích hoạt RC-05.
+- Lý do: hiện code dùng "bất kỳ cảm biến nào" — cảm biến ở phòng khác vẫn chạy thì sưởi không bao giờ bị cắt.
+- `[deviation]` — đối soát 4.10.4 (M3), phụ thuộc §4.5 BA-04, Đợt 3
+
+**RC-09 — Cắt máy hút ẩm khi mất cảm biến.** Như RC-08 cho `relay_3` với cảm biến giám sát độ ẩm (Q7). Không kích hoạt lockout 300 s; dwell 180 s vẫn áp dụng.
+- `[deviation]` — đối soát 11.2, Đợt 3
+
+**RC-10 — Giới hạn bật liên tục.** Relay BẬT liên tục quá `RELAY_n_MAX_ON_SEC` (bảng 4.10.2) → TẮT, lý do `SAFETY_CUTOFF`. Áp dụng cho mọi nguồn lệnh, kể cả lệnh tay đang trong manual override (Q1).
+- `[implemented]` · test: missing
+
+**RC-11 — Đồng bộ Rule Engine.** Mọi lần relay đổi trạng thái đều phát `EVT_RELAY_STATE_CHANGED` (`relay_id`, `state`, `reason`, `monotonic_time_us`). Rule Engine dùng sự kiện này để cập nhật trạng thái nội bộ (§4.7).
+- `[implemented]` · contract: điều kiện Prohibited của FR-RELAY-01
+
+#### 4.10.5 Phần cứng & khởi động
+
+**RC-12 — Relay LOW từ trước khi có Event Bus.** `relay_gpio_init()` là bước 2 của boot (§4.14): GPIO 15–18 output LOW, bật pull-down nội (~45 kΩ). Không có yêu cầu giữ trạng thái relay qua reset (`gpio_hold_en` bị cấm, xem §11.3).
+- `[implemented]`
+
+**RC-13 — Mức tích cực của module relay.** Module relay phải là **active-HIGH**: chân điều khiển LOW hoặc thả nổi (chip đang reset) → relay NHẢ.
+- Lý do: nhiều module bán sẵn là active-LOW; với loại đó relay sẽ đóng khi chip reset.
+- `[hw-check]` — đối soát 1.12. Contract thủ công FR-RELAY-02.
+
+#### 4.10.6 C API (`relay_controller.h`)
 
 ```c
-void relay_gpio_init(void);
-// GIAI ĐOẠN 1 (Boot Step 2 — TRƯỚC Event Bus):
-// Cấu hình GPIO 15..18 output mức LOW an toàn, kích hoạt trở kéo xuống 10kΩ phần cứng.
-// Triệt tiêu 100% xung nổi chân rơ-le lúc vừa cấp nguồn.
-
-void relay_controller_init(void);
-// GIAI ĐOẠN 2 (Boot Step 4b — SAU Event Bus):
-// Đăng ký nhận EVT_DEVICE_COMMAND_REQUEST, EVT_RULE_ACTION_REQUEST,
-// EVT_SENSOR_VALUE_INVALID, EVT_DEVICE_OFFLINE_ALERT. Khởi tạo monotonic timers.
-
-esp_err_t relay_controller_set_state(const char *target_id, bool state, const char *cmd_id, const char *source);
-// Hành vi: Tra cứu alias (fan_01 -> relay_1, heater_01 -> relay_2, dehum_01 -> relay_3)
-//          Kiểm tra Interlock (Heater vs Fan) theo quy tắc bất đối xứng
-//          Kiểm tra Dwell Time 180s (CHỈ áp dụng cho relay_3 máy nén)
-//          Ghi GPIO vật lý, cập nhật monotonic timestamp đếm thời gian bật liên tục
-//          Phát EVT_COMMAND_RESPONSE gửi ACK về Cloud/MQTT
-
-esp_err_t relay_controller_process_command(const device_command_req_t *cmd);
-// Hành vi: Xử lý chuỗi lệnh điều khiển; hỗ trợ đầy đủ các bí danh (aliases):
-//          - BẬT: "ON", "TURN_ON" -> state = true
-//          - TẮT: "OFF", "TURN_OFF" -> state = false
-//          - ĐẢO: "TOGGLE" -> state = !current_state
-
-bool relay_controller_get_state(int relay_id);
-// Hành vi: Đọc mức logic hiện tại của rơ-le (1..4)
-
-void relay_controller_emergency_shutdown_all(void);
-// Hành vi: Ngắt khẩn cấp toàn bộ 4 rơ-le về mức LOW (dùng trong panic/shutdown)
+void relay_gpio_init(void);                 // Boot bước 2: GPIO 15..18 LOW, pull-down nội
+void relay_controller_init(void);           // Boot bước 4: đăng ký handler, mutex, timer an toàn 1 s
+esp_err_t relay_controller_set_state(const char *target_id, bool state,
+                                     const char *cmd_id, const char *source);
+bool relay_controller_get_state(int relay_id);          // 1..4
+uint32_t relay_controller_get_on_duration(int relay_id);// giây BẬT liên tục
+void relay_controller_emergency_shutdown_all(void);     // 4 relay LOW
 ```
 
-#### 4.10.6 Verification Contract — Relay Controller
+Lệnh `device_command_req_t` hỗ trợ `ON`/`TURN_ON`, `OFF`/`TURN_OFF`, `TOGGLE`; action khác → ACK `error_code=2`.
 
-**Verification Contract — FR-RELAY-01: Khóa liên động bất đối xứng, Dwell máy nén & Ngắt khẩn cấp an toàn**
+Mã lỗi ACK: 2 = action không hỗ trợ, 3 = interlock, 4 = dwell, 5 = lockout, 6 = chống rung *(mới)*, 7 = không có cảm biến tươi *(mới)*.
+
+#### 4.10.7 Verification Contract — Relay Controller
+
+**FR-RELAY-01 — Logic an toàn relay (RC-01…RC-11)**
 - **Tier:** host
-- **Preconditions:** Khởi tạo `relay_controller`, toàn bộ 4 kênh GPIO 15..18 ở mức LOW.
-- **Stimulus:**
-  1. Gửi lệnh BẬT `fan_01` (`relay_1 = ON`). Khi `relay_1` đang ON, gửi lệnh BẬT `heater_01` (`relay_2 = ON`).
-  2. Tắt `relay_1`, bật `relay_2 = ON`. Khi `relay_2` đang ON, gửi lệnh BẬT `fan_01` (`relay_1 = ON`).
-  3. Giả lập duy trì `relay_2` BẬT liên tục trong 31 phút (dùng monotonic clock).
-  4. Bơm sự kiện `EVT_SENSOR_VALUE_INVALID` hoặc `EVT_DEVICE_OFFLINE_ALERT` khi `relay_2` đang BẬT.
-  5. Tắt `relay_3` (Máy hút ẩm), ngay sau đó (sau 5 giây) gửi lệnh BẬT lại `relay_3`.
-  6. Tắt `relay_1` (Quạt), sau 2 giây gửi lệnh BẬT lại `relay_1`.
-- **Expected:**
-  1. Interlock Reject: Khi Quạt đang ON, lệnh bật Sưởi bị TỪ CHỐI (`success = false`, `error_code = 3`, `ERR_RELAY_INTERLOCK_CONFLICT`), Quạt vẫn tiếp tục chạy ON bình thường.
-  2. Cooling Safety Override: Khi Sưởi đang ON, lệnh bật Quạt được CHẤP NHẬN; Sưởi bị cưỡng chế ngắt tức khắc (`relay_2 = OFF`, reason `"COOLING_OVERRIDE"`), sau đó Quạt bật ON.
-  3. Emergency Cutoff: Sau đúng 30 phút monotonic, `relay_2` tự động ngắt về LOW, phát `EVT_RELAY_STATE_CHANGED` (`reason = "SAFETY_CUTOFF"`).
-  4. Fail-Safe Offline: Khi cảm biến lỗi / offline, `relay_2` ngắt về LOW ngay lập tức (0ms trễ).
-  5. Anti-Short-Cycle Máy nén: Lệnh BẬT lại `relay_3` sau 5s bị từ chối (`ERR_RELAY_DWELL_LOCKED`, error_code = 4) do chưa đủ 180s dwell time.
-  6. Quạt không bị dwell: Lệnh BẬT lại `relay_1` sau 2s được chấp nhận ngay lập tức (vượt qua debounce 1s, không bị kẹt 180s).
-- **Timing / tolerance:** Thời gian phản hồi ngắt an toàn $\le 50\text{ms}$; sai số timer monotonic $\le 1\text{s}$.
-- **Prohibited:** Relay 1 và Relay 2 cùng ON tại bất kỳ thời điểm nào; tự ý tắt quạt của người dùng khi có lệnh bật sưởi; Relay 2 tiếp tục đóng khi mất cảm biến; áp dwell 180s cho quạt hoặc sưởi thường.
+- **Test:** `test/host/test_relay_controller.c` biên dịch `firmware/main/relay_controller.c` **thật**, stub `gpio_set_level` (ghi lại mức), `esp_timer_get_time` (đồng hồ điều khiển được), event bus (ghi lại sự kiện). — test: missing (Đợt 0)
+- **Preconditions:** 4 relay LOW; đồng hồ giả = 0; một cảm biến giám sát nhiệt độ và một độ ẩm đã đăng ký.
+- **Stimulus và Expected** (mỗi dòng một test case):
+
+| # | Stimulus | Expected | Điều khoản |
+|---|---|---|---|
+| 1 | Quạt BẬT; lệnh BẬT sưởi | ACK code 3; quạt vẫn BẬT; sưởi LOW | RC-01 |
+| 2 | Sưởi BẬT; lệnh BẬT quạt | Sưởi LOW (lý do `COOLING_OVERRIDE`) **trước khi** quạt HIGH; lockout 300 s bắt đầu | RC-01, RC-05 |
+| 3 | Giữ mutex từ "task khác"; lệnh TẮT sưởi | GPIO 16 LOW trong ≤ 50 ms; không trả lỗi | RC-02 |
+| 4 | Tắt relay 3; sau 5 s lệnh BẬT | ACK code 4; sau 180 s lệnh BẬT được chấp nhận | RC-03 |
+| 5 | BẬT quạt, TẮT, BẬT lại sau 0.5 s | ACK code 6; sau 1 s được chấp nhận | RC-04 |
+| 6 | Sưởi bị `SAFETY_CUTOFF`; lệnh tay BẬT sau 10 s; sau 301 s | Lần đầu code 5; lần sau chấp nhận | RC-05 |
+| 7 | Lockout đang còn 200 s; mô phỏng reboot (gọi lại init với NVS giả) | Lệnh BẬT sưởi bị từ chối code 5 tới hết 200 s | RC-06 |
+| 8 | Không có cảm biến nào gửi dữ liệu; lệnh BẬT sưởi | ACK code 7; sưởi LOW | RC-07 |
+| 9 | Sưởi BẬT; cảm biến giám sát im lặng 61 s, cảm biến **không** giám sát vẫn gửi | Sưởi LOW trong ≤ 1 s sau mốc 60 s, lý do `SENSOR_OFFLINE` | RC-08 |
+| 10 | Máy hút ẩm BẬT; cảm biến độ ẩm giám sát im lặng 61 s | Relay 3 LOW, lý do `SENSOR_OFFLINE` | RC-09 |
+| 11 | Sưởi BẬT bằng lệnh tay; chạy 1 801 s | Sưởi LOW, `SAFETY_CUTOFF` | RC-10 |
+
+- **Prohibited:** relay 1 và 2 cùng HIGH ở bất kỳ bước nào; lệnh TẮT trả lỗi; relay đổi trạng thái mà không có `EVT_RELAY_STATE_CHANGED`.
+- **Lệnh chạy:** `make -C test/host` — mọi case PASS.
+
+**FR-RELAY-02 — Relay nhả khi chip reset (RC-12, RC-13)**
+- **Tier:** manual
+- **Preconditions:** board đang chạy, tải (hoặc đèn báo trên module relay) quan sát được.
+- **Stimulus:** bật quạt (relay 1) và đèn (relay 4) từ web; nhấn **giữ** nút RESET 3 s; thả ra.
+- **Expected:** trong lúc giữ RESET cả 4 relay NHẢ; sau khi thả, trong suốt quá trình boot cho tới khi log `[BOOT]` cuối cùng xuất hiện, không relay nào đóng.
+- **Prohibited:** bất kỳ relay nào đóng (kể cả chớp) trong lúc giữ RESET hoặc lúc boot.
 - **Operator instructions:**
-  1. Chạy test tự động: `pytest tests/host/test_relay_controller.py -v`.
-  2. Xác nhận 100% assertions về Interlock Asymmetry, Cooling Override, Monotonic Safety Cutoff và Selective Dwell Time đều PASS.
+  1. Mở web app, bật Quạt và Đèn, xác nhận hai đèn báo trên module relay sáng.
+  2. Nhấn và giữ nút RESET trên board 3 giây, nhìn đèn báo relay.
+  3. Thả nút, tiếp tục nhìn đèn báo tới khi OLED hiện đồng hồ.
+  4. Báo lại: các đèn báo tắt ngay khi nhấn hay không; có chớp lên lúc boot hay không.
 
 ---
 
 ### 4.11 Module: SD Card Storage & Store-and-Forward Queue (`sd_logger.h/.c`)
 
 #### 4.11.1 Mô tả
-Chịu trách nhiệm toàn bộ thao tác I/O với thẻ nhớ MicroSD qua chuẩn SPI và hệ thống tệp FATFS (`esp_vfs_fat_sdspi_mount`). Module hoạt động hoàn toàn bất đồng bộ thông qua `sd_log_task` trên Core 1, tiếp nhận bản tin qua `s_sd_log_queue` (30 slots) để đảm bảo không làm nghẽn các tác vụ thời gian thực. Cung cấp chức năng ghi log lịch sử, log sự cố (crash log) và cơ chế bộ đệm ngoại tuyến FIFO (**Store-and-Forward**) giúp dữ liệu không bị thất thoát khi mất kết nối mạng dài ngày.
+Chịu trách nhiệm toàn bộ thao tác I/O với thẻ nhớ MicroSD qua chuẩn SPI và hệ thống tệp FATFS (`esp_vfs_fat_sdspi_mount`). Module hoạt động hoàn toàn bất đồng bộ thông qua `sd_log_task` trên Core 1, tiếp nhận bản tin qua `s_sd_log_queue` (16 slots) để đảm bảo không làm nghẽn các tác vụ thời gian thực. Cung cấp chức năng ghi log lịch sử, log sự cố (crash log) và cơ chế bộ đệm ngoại tuyến FIFO (**Store-and-Forward**) giúp dữ liệu không bị thất thoát khi mất kết nối mạng dài ngày.
 
 #### 4.11.2 Cấu trúc thư mục thẻ nhớ SD
 ```
@@ -1712,8 +1680,8 @@ Chịu trách nhiệm toàn bộ thao tác I/O với thẻ nhớ MicroSD qua chu
 │   │   └── YYYY-MM-DD.csv      # Telemetry cảm biến theo ngày: timestamp,device_id,val,valid
 │   └── sync_queue.bin          # File nhị phân FIFO lưu trữ bản tin chưa gửi lên Cloud
 └── logs/
-    ├── system_YYYY-MM.log      # Log vận hành hệ thống (INFO, WARN, ERROR)
-    └── crash.log               # Dump nhật ký sự cố, task treo, panic stacktrace
+    ├── system_YYYY-MM.log      # [deferred]
+    └── crash.log               # SD-05: một dòng mỗi lần boot sau reset bất thường
 ```
 
 #### 4.11.3 Cơ chế Store-and-Forward Sync Queue (`sync_queue.bin`) & Circular Ring Buffer
@@ -1755,10 +1723,18 @@ Chịu trách nhiệm toàn bộ thao tác I/O với thẻ nhớ MicroSD qua chu
   5. Sau khi nhận đủ `PUBACK` cho cả batch từ Broker, `sd_log_task` cập nhật `read_offset` mới và gọi `f_sync()` để lưu con trỏ trạng thái xuống thẻ SD.
   6. Lặp lại cho tới khi `read_offset == write_offset` (hàng đợi rỗng hoàn toàn).
 
-#### 4.11.4 Chống hỏng tệp khi mất điện đột ngột (Power Loss Safe)
-- Không mở và đóng file liên tục trong vòng lặp nhỏ.
-- Định kỳ gọi `f_sync()` sau mỗi **10 bản ghi** hoặc tối đa sau mỗi **5 giây** để ép flush cache từ RAM xuống sector vật lý của thẻ SD.
-- Nếu Gateway mất điện đột ngột: Dữ liệu tối đa bị mất chỉ là trong 5 giây cuối cùng; cấu trúc bảng FAT và file `sync_queue.bin` không bị lỗi filesystem (corrupt).
+#### 4.11.4 Yêu cầu (v1.1)
+
+| ID | Yêu cầu | Trạng thái |
+|---|---|---|
+| SD-01 | Hàng đợi ghi SD 16 mục (`SD_QUEUE_DEPTH`); handler chỉ copy vào hàng đợi, không I/O. Thẻ vắng mặt → RAM fallback 50 bản ghi; thử mount lại mỗi 20 s | Hàng đợi, fallback, mount lại: `[implemented]`. "Handler không I/O": `[deviation]` — `on_mqtt_connected` gọi `sd_logger_trigger_backfill()` đọc file và publish trong dispatcher (`sd_logger.c:536–540`) |
+| SD-02 | **Có trần:** `sync_queue.bin` ≤ 50 000 bản ghi (~8.6 MB). Chạm trần → bỏ bản ghi **cũ nhất** (tăng `read_offset`), đếm số bản bị bỏ và gửi kèm batch kế tiếp | `[deviation]` — hiện file chỉ lớn lên; đối soát 4.11.3, Đợt 2 |
+| SD-03 | **Thu gọn khi rỗng:** khi `read_offset == write_offset` → truncate file về header, đặt hai offset về đầu | `[deviation]` — Đợt 2 |
+| SD-04 | **`read_offset` chỉ tiến sau PUBACK:** gắn `msg_id` của từng batch; chỉ khi `MQTT_EVENT_PUBLISHED` với `msg_id` đó mới tăng `read_offset` và ghi header. Mất kết nối trước PUBACK → gửi lại batch đó | `[deviation]` — hiện tăng ngay khi vào outbox; đối soát 4.11.4, Đợt 2 |
+| SD-05 | **Ghi lý do reset:** lúc boot, nếu `esp_reset_reason()` ≠ power-on/software, hoặc có crash dump của supervisor → ghi một dòng vào `logs/crash.log` (thời điểm, lý do, task treo) và đưa vào `announce` (`reset_reason`) | `[deviation]` — `sd_logger_append_crash_log()` có nhưng không ai gọi; đối soát 1.21, 4.13.5, Đợt 2 |
+| SD-06 | **Đồng bộ xuống thẻ:** `fflush` + `fsync(fileno(f))` sau mỗi 10 bản ghi hoặc 5 s, tuỳ điều kiện nào tới trước. Mất điện → mất tối đa 5 s dữ liệu, header luôn nhất quán (header ghi **sau** dữ liệu) | `[deviation]` — hiện chỉ `fflush`; đối soát 4.11.5, 11.6, Đợt 2 |
+| SD-07 | **Nhãn thời gian:** bản ghi có `timestamp` epoch khi `rtc_is_valid()`; khi giờ chưa tin cậy, đặt `flags` bit 2 = `uptime` và `timestamp` = uptime giây. Backend không được hiểu uptime là epoch | `[deviation]` — hiện dùng uptime nhưng không đánh dấu (`sd_logger.c:320, 348`) |
+| SD-08 | Backfill: QoS 1, topic `telemetry/batch`, **gộp 20 bản ghi một bản tin**, cách nhau ≥ 100 ms | `[deviation]` — hiện mỗi bản ghi một bản tin, không giãn cách (`sd_logger.c:405`) |
 
 #### 4.11.5 Verification Contracts — SD Card Logger
 
@@ -1766,7 +1742,7 @@ Chịu trách nhiệm toàn bộ thao tác I/O với thẻ nhớ MicroSD qua chu
 - **Tier:** target
 - **Preconditions:** Thẻ nhớ MicroSD định dạng FAT32 được cắm vào khe thẻ (GPIO 11, 12, 13, 10).
 - **Stimulus:** Khởi động hệ thống, để hệ thống thu thập dữ liệu cảm biến BLE và nội bộ trong 30 giây.
-- **Expected:** Thẻ SD mount thành công, LED báo SD sáng (hoặc log xác nhận). Sau 30s, file `/sdcard/data/telemetry/YYYY-MM-DD.csv` được tạo ra chứa các dòng dữ liệu định dạng chuẩn: `timestamp,device_id,value,valid`.
+- **Expected:** Log `[SD] FATFS mounted` xuất hiện. Sau 30s, file `/sdcard/data/telemetry/YYYY-MM-DD.csv` được tạo ra chứa các dòng định dạng `ts,id,value,humidity,OK|ERR` (`sd_logger.c:282`).
 - **Timing / tolerance:** Thời gian mount FATFS lúc boot $\le 300\text{ms}$; thời gian ghi mỗi bản ghi $\le 10\text{ms}$.
 - **Prohibited:** Treo Core 0 khi thẻ nhớ trễ I/O; rò rỉ bộ đệm FATFS.
 - **Operator instructions:**
@@ -1785,12 +1761,12 @@ Chịu trách nhiệm toàn bộ thao tác I/O với thẻ nhớ MicroSD qua chu
   1. Struct packing khớp chính xác 100% (Header 24B, Record 172B), không bị lỗi compiler padding.
   2. Tốc độ xuất bản bù được điều tiết chính xác trong khoảng **20 đến 50 records/giây** (batch size 20, interval $\ge 100\text{ms}$).
   3. Xuất bản lên đúng topic `gateway/{id}/telemetry/batch` với QoS 1.
-  4. Con trỏ `read_offset` chỉ tịnh tiến khi nhận được `PUBACK`. Sau khi gửi hết 100 bản ghi, `unacked_count` trở về 0.
+  4. Con trỏ `read_offset` chỉ tịnh tiến khi nhận được `PUBACK` (SD-04, `[deviation]`). Sau khi gửi hết 100 bản ghi, `unacked_count` trở về 0.
 - **Timing / tolerance:** Tốc độ backfill: 20–50 records/s; sai số CRC32 = 0.
 - **Prohibited:** Bản ghi bị mất thông tin command UUID do payload quá ngắn (< 128B); tràn RAM outbox; tốc độ backfill vượt quá 50 records/s gây nghẽn mạng; cập nhật `read_offset` trước khi có `PUBACK`.
 - **Operator instructions:**
-  1. Chạy test tự động: `pytest tests/host/test_sync_queue.py -v`.
-  2. Xác nhận 100% assertions về Record Size 172B, Header 24B, CRC32, và Backfill Batching đều PASS.
+  1. `test/host/test_sync_queue.c` biên dịch `sd_logger.c` (phần queue) thật trên file tạm, với MQTT giả trả `msg_id` và PUBACK theo lệnh — test: missing (Đợt 2). `tests/host/test_native_assertions.py` hiện có chỉ tính `struct.calcsize` trong Python, không kiểm tra code nên không được tính.
+  2. Thêm case: mất kết nối trước PUBACK → batch được gửi lại, không mất bản ghi (SD-04); chạm trần 50 000 → bỏ bản cũ nhất (SD-02); drain hết → kích thước file = 24 byte (SD-03).
 
 ---
 
@@ -1799,7 +1775,7 @@ Chịu trách nhiệm toàn bộ thao tác I/O với thẻ nhớ MicroSD qua chu
 #### 4.12.1 Mô tả
 Chịu trách nhiệm lưu trữ, quản lý và cập nhật toàn bộ tham số hoạt động của Gateway bao gồm: cấu hình mạng Wi-Fi, địa chỉ Server/Broker, múi giờ (POSIX ICT-7), danh sách ánh xạ cảm biến không dây BLE và thiết bị chấp hành, cùng các ngưỡng cảnh báo. Cung cấp cơ chế **cấu hình tại chỗ không phụ thuộc Cloud** thông qua 3 kênh: nạp tệp `config.json` từ thẻ nhớ Flash/SD, giao diện Dark Mode **Web Dashboard** (Port 80) và console **Serial CLI** tương tác qua cổng USB UART0 (115200 baud).
 
-#### 4.12.2 Định dạng tệp `/storage/config.json`
+#### 4.12.2 Định dạng tệp cấu hình tại chỗ (`/sdcard/config.json` nạp một lần, CFG-04; hoặc `/spiffs/config.json`)
 ```json
 {
   "gateway_id": "gw_smartclock_01",
@@ -1821,62 +1797,45 @@ Chịu trách nhiệm lưu trữ, quản lý và cập nhật toàn bộ tham s�
       "device_id": "sensor_temp_01",
       "name": "Cảm biến nhiệt ẩm phòng ngủ",
       "mac_address": "A4:C1:38:12:34:56",
-      "parser_type": "sig_181a"
     },
     {
       "device_id": "sensor_livingroom",
       "name": "Cảm biến phòng khách",
       "mac_address": "11:22:33:44:55:66",
-      "parser_type": "bthome_v2"
     }
   ]
 }
 ```
 
-#### 4.12.3 Tập lệnh Serial CLI (UART0 Console, 115200 bps)
-| Lệnh | Cú pháp | Chức năng |
+#### 4.12.3 Serial CLI (USB Serial/JTAG, `/dev/ttyACM0`)
+
+Bảng đầy đủ là output của lệnh `help` (`serial_cli.c:53–101`); FSD không chép lại để tránh lệch. Các nhóm: `status`, `time [set|sync]`, `sd status|mount`, `ble status|start|stop|reg|test`, `wifi status|scan|select|connect|reset`, `mqtt status|pub`, `config show|reset-pin|import|set wifi|set mqtt <uri> [interval_s]|set apikey|set gwid`, `rule list|add|test|delete|clear`, `schedule list|add|test|clear`, `alarm dismiss|snooze`, `screen`, `relay status|on|off|emergency`, `rgb`, `cmd send`, `test freeze|burst`, `system factory-reset`, `reboot`.
+
+**CFG-01 — `ble reg` lưu bền.** `ble reg <device_id> [mac]` ghi vào bảng cảm biến **và** storage (§4.5 BA-01). `[deviation]` — hiện chỉ RAM; đối soát 4.12.6
+
+**CFG-02 — Lệnh test được đánh dấu.** `ble test`, `rule test`, `test freeze`, `test burst` in cảnh báo `[TEST HOOK]` và mọi event/bản tin sinh ra mang `source=test`. `[deviation]` · contract: chạy `ble test 35` khi đang subscribe `gateway/+/telemetry` → bản tin có `"source":"test"`.
+
+#### 4.12.4 Web Dashboard cục bộ & REST API (port 80)
+
+| Phương thức | Endpoint | Xác thực |
 |---|---|---|
-| `help` | `help` | Hiển thị danh sách câu lệnh hỗ trợ |
-| `status` | `status` | In trạng thái hệ thống, Uptime, Heap, Active & Alive Heartbeat Mask (`0x7F`) |
-| `time` | `time` | In thời gian hiện hành (ICT-7) và epoch timestamp |
-| `config show` | `config show` | In toàn bộ cấu hình đang chạy (Wi-Fi, MQTT Broker, Gateway ID, BLE Devices) |
-| `config set wifi` | `config set wifi <ssid> <pass>` | Cập nhật SSID và mật khẩu Wi-Fi vào NVS |
-| `config set mqtt` | `config set mqtt <uri>` | Cập nhật Broker URI lên Cloud |
-| `ble status` | `ble status` | Hiển thị trạng thái NimBLE Scanner và danh sách cảm biến đã đăng ký |
-| `ble reg` | `ble reg <device_id> [mac]` | Đăng ký cảm biến BLE mới và gán vào bảng ánh xạ |
-| `ble test` | `ble test [val]` | Bơm dữ liệu telemetry BLE giả lập (mặc định 32.5°C) để kiểm tra Rule Engine |
-| `rule list` / `rule add` | `rule add [id] <cond> <target> <cmd>` | Thêm/xem các quy tắc tự động hóa IF-THEN |
-| `schedule list` / `add` | `schedule add [id] <alarm\|auto> <HH:MM>` | Thêm/xem lịch báo thức và lịch tự động hóa |
-| `reboot` | `reboot` | Khởi động lại Gateway an toàn |
+| GET | `/`, `/api/status`, `/api/telemetry`, `/api/devices`, `/api/rules`, `/api/schedules`, `/scan` | không |
+| POST | `/api/relay`, `/api/rules`, `/api/rules/test`, `/api/schedules`, `/api/alarm`, `/api/time`, `/api/mqtt/control`, `/api/softap/set_password` | API key |
+| DELETE | `/api/rules`, `/api/schedules` | API key |
+| GET/POST | `/api/wifi/saved`, `/api/wifi/save`, `/api/wifi/delete`, `/api/wifi/connect`, `/save` | API key **hoặc** client đang ở SoftAP |
+| POST | `/api/system/reboot`, `/api/system/factory_reset` (body `{"confirm":true}`, reset xưởng §4.4 WP-07), `/api/system/ota` | API key |
 
-#### 4.12.4 Web Dashboard Cục bộ & Tập Endpoint Local REST API (Port 80)
+API key gửi qua header `X-API-Key`, 8–32 ký tự, so sánh thời gian hằng.
 
-Gateway tích hợp HTTP Web Server (`web_server.c`, Port 80) phục vụ giao diện cấu hình Dark Mode và API điều khiển cục bộ khi mất kết nối Cloud hoặc hoạt động trong mạng LAN:
+**CFG-03 — Dữ liệu bí mật cần có mặt vật lý hoặc API key.** `GET /api/status` chỉ trả `claim_pin` khi client kết nối qua SoftAP hoặc gửi API key đúng. Không có → trường bị bỏ.
+- Lý do: bất kỳ thiết bị nào trong mạng LAN (khách, thiết bị IoT bị chiếm) hiện đọc được PIN → claim gateway trên cloud trước chủ nhà.
+- `[deviation]` — `web_server.c:811–813`; đối soát 4.12.4 (M5a), Đợt 2
 
-| Nhóm chức năng | Phương thức & Đường dẫn | Xác thực `X-API-Key` | Chức năng chi tiết |
-|---|---|:---:|---|
-| **Portal & UI** | `GET /` | Không | Giao diện điều khiển Dark Mode Dashboard (HTML/CSS/JS nhúng) |
-| | `GET /hotspot-detect.html`, `/generate_204`, v.v. | Không | Captive Portal redirect về trang cấu hình khi kết nối SoftAP |
-| **Wi-Fi Provisioning** | `GET /scan` | Không | Quét danh sách các mạng Wi-Fi lân cận kèm RSSI và Auth Mode |
-| | `POST /save` | Không | Lưu thông tin kết nối Wi-Fi ban đầu (`ssid`, `password`) |
-| | `POST /api/softap/set_password` | **Bắt buộc** | Cập nhật mật khẩu mạng SoftAP cục bộ (tối thiểu 8 ký tự) |
-| **Quản lý Wi-Fi** | `GET /api/wifi/saved` | **Bắt buộc** | Lấy SSID đang kết nối và danh sách mạng đã lưu (Bảo vệ thông tin LAN) |
-| | `POST /api/wifi/save` | **Bắt buộc** | Thêm mạng Wi-Fi vào danh sách lưu trữ |
-| | `POST /api/wifi/delete` | **Bắt buộc** | Xóa một mạng Wi-Fi đã lưu |
-| | `POST /api/wifi/connect` | **Bắt buộc** | Kích hoạt kết nối sang SSID đã chọn |
-| **Giám sát & Dữ liệu** | `GET /api/status` | Không | Trạng thái hệ thống: Uptime, Free Heap, Wi-Fi, MQTT, Task Health |
-| | `GET /api/telemetry` | Không | Dữ liệu telemetry mới nhất từ các cảm biến môi trường |
-| **Điều khiển & Tự động**| `POST /api/relay` | **Bắt buộc** | Đóng/ngắt Relay onboard cục bộ (`{"channel": 1, "state": true}`) |
-| | `GET /api/rules` | Không | Lấy danh sách quy tắc tự động hóa IF-THEN trong RAM |
-| | `POST /api/rules` | **Bắt buộc** | Thêm mới hoặc cập nhật quy tắc tự động hóa tại chỗ |
-| | `DELETE /api/rules` | **Bắt buộc** | Xóa quy tắc tự động hóa theo ID (`?id=<rule_id>`) |
-| **Hệ thống** | `POST /api/system/reboot` | **Bắt buộc** | Khởi động lại Gateway một cách an toàn |
-| | `POST /api/system/factory_reset` | **Bắt buộc** | Khôi phục toàn bộ cài đặt gốc NVS và xóa file cấu hình |
+**CFG-04 — Không để lại bí mật dạng rõ trên thẻ SD.** Sau khi nạp `/sdcard/config.json` thành công vào NVS → **xoá** file (không đổi tên `.bak`). Nạp thất bại → giữ nguyên file, log lỗi.
+- Lý do: file `.bak` chứa mật khẩu Wi-Fi, API key, mật khẩu MQTT dạng rõ; ai rút thẻ cũng đọc được.
+- `[deviation]` — đối soát 4.12.1, Đợt 2
 
-> **Bảo vệ An Toàn Mạng LAN (Anti-Timing Attack & Header Authentication):**
-> - Các endpoint có yêu cầu xác thực bắt buộc truyền header `X-API-Key: <api_key>`.
-> - Gateway thi hành hàm so sánh chuỗi ở thời gian hằng số `constant_time_eq()` để đối soát API Key, triệt tiêu nguy cơ suy đoán khóa bằng phân tích thời gian phản hồi (Timing Side-Channel Attack).
-> - Request thiếu hoặc sai API Key đều nhận mã lỗi `HTTP 401 Unauthorized`.
+**CFG-05 — GET không xác thực chỉ trả dữ liệu không nhạy cảm.** Danh sách rule/lịch/cảm biến và telemetry được coi là không nhạy cảm trong LAN gia đình (chấp nhận rủi ro, ghi rõ). Mọi thao tác ghi cần API key. `[implemented]`
 
 #### 4.12.5 Verification Contracts — Config Manager & Local Web Server
 
@@ -1886,15 +1845,15 @@ Gateway tích hợp HTTP Web Server (`web_server.c`, Port 80) phục vụ giao d
 - **Stimulus:** Khởi động lại Gateway.
 - **Expected:** Gateway phát hiện `config.json`, nạp thành công vào NVS, cập nhật bảng ánh xạ cảm biến BLE. Log serial xuất hiện `[CFG] Loaded configuration successfully`.
 - **Operator instructions:**
-  1. Tạo file `config.json` và lưu vào thư mục lưu trữ `/storage/config.json`.
+  1. Tạo file `config.json` và chép vào thẻ SD: `/sdcard/config.json`.
   2. Khởi động lại Gateway qua lệnh `reboot`.
   3. Gõ `config show` và `ble status` xác nhận danh sách cảm biến khớp hoàn toàn với cấu hình.
 
 **Verification Contract — FR-CFG-02: Cấu hình qua Serial CLI và Đăng ký Cảm biến BLE**
 - **Tier:** target
-- **Preconditions:** Gateway kết nối với máy tính qua cổng USB Type-C (UART0).
+- **Preconditions:** Gateway kết nối với máy tính qua cổng USB Type-C (USB Serial/JTAG).
 - **Stimulus:** Mở terminal 115200 baud, gõ lệnh `ble reg sensor_balcony 22:33:44:55:66:77`.
-- **Expected:** Gateway ghi nhận cảm biến mới vào bảng ánh xạ động trong RAM và NVS, in `OK: Registered BLE device 'sensor_balcony'`. Gõ `config show` in ra thông số hệ thống rõ ràng.
+- **Expected:** Gateway ghi nhận cảm biến mới vào bảng trong RAM **và storage** (CFG-01, `[deviation]`); sau `reboot`, `ble status` vẫn liệt kê nó; in `OK: Registered BLE device 'sensor_balcony'`. Gõ `config show` in ra thông số hệ thống rõ ràng.
 - **Operator instructions:**
   1. Mở terminal Serial Monitor ở baudrate 115200.
   2. Nhấn Enter thấy dấu nhắc lệnh `gateway>`.
@@ -1904,6 +1863,19 @@ Gateway tích hợp HTTP Web Server (`web_server.c`, Port 80) phục vụ giao d
 ---
 
 ### 4.13 Module: Task Supervisor & Watchdog (`supervisor.h/.c`)
+
+#### 4.13.0 Yêu cầu và trạng thái (v1.1)
+
+| ID | Yêu cầu | Trạng thái |
+|---|---|---|
+| SUP-01 | Supervisor phần mềm: 7 task báo nhịp tim (mask `0x7F`), kiểm tra mỗi 1 s, task nào im > 15 s → ghi crash dump vào RTC memory rồi `esp_restart()` | `[implemented]` |
+| SUP-02 | **So sánh thời gian không bị tràn số:** đọc `now` trong cùng vùng khoá với `last_seen`; nếu `last_seen > now` thì coi là vừa báo danh. Không bao giờ reboot vì phép trừ không dấu bị âm | `[deviation]` — `supervisor.c:86, 95` có thể reboot nhầm (M1), Đợt 2 |
+| SUP-03 | **Người giám sát người giám sát:** `supervisor_task` đăng ký vào TWDT phần cứng (`esp_task_wdt_add`, timeout 30 s) và gọi `esp_task_wdt_reset()` mỗi vòng | `[deviation]` — hiện không dùng `esp_task_wdt_*`; đối soát 4.13.1, 11.4, Đợt 2 |
+| SUP-04 | **Ghi mọi lý do reset:** lúc boot đọc `esp_reset_reason()` (panic, brownout, TWDT, supervisor…), in `[BOOT] reset_reason=<...>`, đưa vào `announce` và `crash.log` (§4.11 SD-05) | `[deviation]` — hiện chỉ ghi crash do supervisor; đối soát 4.13.5, Đợt 2 |
+| SUP-05 | **Chống bootloop tối giản:** đếm số lần reset bất thường liên tiếp (RTC memory, xoá sau 120 s chạy ổn định). ≥ 3 → boot ở chế độ an toàn: **không nạp** rule/lịch từ storage, relay giữ LOW, Wi-Fi/MQTT/web vẫn chạy để sửa cấu hình; OLED hiện `SAFE MODE` | `[deviation]` — đối soát 4.13.4, Đợt 2 |
+| SUP-06 | Mặt nạ động khi thiếu SD/OLED | `[dropped]` **Bỏ** — `sd_log_task`, `display_task` vẫn chạy và báo nhịp tim khi thiếu phần cứng (đối soát 4.13.3) |
+
+Các mô tả bên dưới (từ v1.0) chỉ còn giá trị tham khảo ở những điểm không mâu thuẫn với bảng trên. Log thật: `[SYS HEALTH] Active: 0x7F | Alive: 0x7F` và `[SUP] CRASH DUMP DETECTED FROM PREVIOUS RUN!`.
 
 #### 4.13.1 Mô tả
 Module đóng vai trò "người giám sát độc lập" (Watchdog Supervisor) chịu trách nhiệm đảm bảo tính khả dụng 24/7 của toàn bộ hệ thống. Sử dụng kết hợp **Hardware Watchdog (WDT)** của SoC ESP32 và cơ chế **Heartbeat Bitmask** trên FreeRTOS để theo dõi từng task nghiệp vụ riêng lẻ. Nếu bất kỳ task nào (dù là task mạng, task BLE, task thẻ nhớ, task lịch biểu hay task hiển thị) bị rơi vào trạng thái treo (Deadlock, stuck ở hàm I/O blocking hoặc vòng lặp vô hạn), Supervisor sẽ phát hiện, ghi lại chẩn đoán lỗi vào vùng nhớ RTC Slow SRAM (`RTC_NOINIT_ATTR`) và kích hoạt reset an toàn.
@@ -1945,12 +1917,12 @@ Module đóng vai trò "người giám sát độc lập" (Watchdog Supervisor) 
     3. Mở SoftAP cứu hộ `SmartClock-Recovery` và phát cảnh báo nhấp nháy LED trạng thái.
 - **Ghi chẩn đoán sự cố vào RTC Slow Memory:**
   - Khi phát hiện bất kỳ task nào không báo nhịp tim quá **15 giây**:
-  - In cảnh báo khẩn cấp ra cổng Serial Console UART0: `[SUP] CRITICAL: Task '%s' STALLED! Dumping to RTC Memory & restarting...`.
+  - In cảnh báo khẩn cấp ra console USB Serial/JTAG: `[SUP] CRITICAL: Task '%s' STALLED! Dumping to RTC Memory & restarting...`.
   - Gọi hàm khởi động lại an toàn: `esp_restart()`.
   - Khi boot lại: Kiểm tra magic `0xDEADBEEF`, in báo cáo chẩn đoán sự cố ra terminal, đồng bộ append vào `/sdcard/logs/crash.log` và xóa cờ magic.
 
 #### 4.13.3 Chu trình giám sát & Xử lý sự cố
-1. `supervisor_task` chạy ở mức ưu tiên cao nhất (**Priority 7**, Core 0), thức dậy mỗi **1000ms**. Định kỳ gọi `esp_task_wdt_reset()` để nuôi phần cứng TWDT của chip ESP32-S3.
+1. `supervisor_task` chạy ở mức ưu tiên cao nhất (**Priority 7**, Core 0), thức dậy mỗi **1000ms**. Gọi `esp_task_wdt_reset()` để nuôi TWDT (SUP-03, `[deviation]`).
 2. Tất cả 7 task định kỳ báo danh qua hàm `supervisor_report_heartbeat(task_mask)`.
 3. `serial_cli_task` sử dụng hàm đọc `uart_read_bytes` kèm timeout `pdMS_TO_TICKS(1000)` để đảm bảo vòng lặp không bị kẹt vô hạn khi không có người gõ phím.
 4. `ble_scan_task` sử dụng khoảng delay 1 giây và định kỳ báo nhịp tim, loại bỏ hoàn toàn hiện tượng delay kéo dài gây reset nhầm.
@@ -1966,7 +1938,7 @@ Module đóng vai trò "người giám sát độc lập" (Watchdog Supervisor) 
 - **Prohibited:** Reset ngẫu nhiên khi hệ thống đang xử lý tải bình thường; bỏ sót task không giám sát.
 - **Operator instructions:**
   1. Khởi động thiết bị, mở serial monitor ở baudrate 115200.
-  2. Quan sát log định kỳ: `[SUP] System healthy. Heap free: XXX KB, All tasks alive (mask=0x7F)`.
+  2. Quan sát log định kỳ: `[SYS HEALTH] Active: 0x7F | Alive: 0x7F`.
   3. Xác nhận sau 10 phút không có sự cố reboot.
 
 **Verification Contract — FR-SUP-02: Bắt lỗi Task bị treo & Tự khôi phục an toàn**
@@ -1975,7 +1947,7 @@ Module đóng vai trò "người giám sát độc lập" (Watchdog Supervisor) 
 - **Stimulus:** Gửi lệnh qua Serial CLI: `test freeze event_bus` (khiến `event_dispatcher_task` rơi vào vòng lặp vô hạn mà không báo heartbeat).
 - **Expected:**
   1. Sau đúng 15 giây (± 1s), `supervisor_task` phát hiện thiếu cờ `TASK_HEARTBEAT_EVENT_BUS`.
-  2. Ghi cảnh báo ra log Serial: `[SUP] CRITICAL: Task 'event_dispatcher' stalled > 15s! Flushing crash log...`.
+  2. Ghi cảnh báo ra log Serial: `[SUP] CRITICAL: Task 'event_bus' STALLED > 15s! Dumping to RTC Memory & restarting...` (`supervisor.c:114`).
   3. Chẩn đoán sự cố được lưu thành công vào RTC Slow Memory với mã lỗi `TASK_STALL_EVENT_BUS` (và đồng bộ append vào `/sdcard/logs/crash.log` sau khi reboot).
   4. Gateway thực hiện `esp_restart()` và khởi động lại hoàn tất trong < 3 giây.
 - **Timing / tolerance:** Thời gian phát hiện treo: 15s ± 1s; thời gian reboot: 2.5s ± 0.5s.
@@ -1983,45 +1955,42 @@ Module đóng vai trò "người giám sát độc lập" (Watchdog Supervisor) 
 - **Operator instructions:**
   1. Mở Serial terminal, gõ `test freeze event_bus`.
   2. Bấm đồng hồ đếm: Đúng 15 giây sau, xác nhận thấy log crash và gateway tự reboot.
-  3. Sau khi reboot, kiểm tra terminal xác nhận dòng log: `[BOOT] Last reset caused by Task Supervisor Watchdog! Failed task: event_dispatcher`.
+  3. Sau khi reboot, kiểm tra terminal xác nhận dòng log: `[SUP] CRASH DUMP DETECTED FROM PREVIOUS RUN!` kèm tên task `event_bus` (lệnh thử là `test freeze event_bus`).
 
 ---
 
-### 4.14 Boot Sequence tổng thể (Hoàn chỉnh & Chuẩn hóa)
+### 4.14 Boot Sequence tổng thể (khớp `main.c`)
 
 ```
 app_main()
-    │
-    ├── 1. nvs_flash_init()                          ← Khởi tạo NVS Flash lưu tham số Wi-Fi, System, Timezone
-    ├── 2. relay_gpio_init()                         ← PHẦN CỨNG AN TOÀN (GIAI ĐOẠN 1): Kéo GPIO 15..18 LOW ngay lập tức (10kΩ pull-down)
-    ├── 3. event_bus_init()                          ← Khởi tạo Event Queue trung tâm (64 slots) trước khi các module đăng ký
-    ├── 4. supervisor_init()                         ← Khởi tạo Task Supervisor (Core 0, Priority 7, Mask 0x7F, Timeout 15s)
-    │       ├── Khởi tạo phần cứng TWDT 15s
-    │       ├── Kiểm tra & in chẩn đoán từ RTC Slow Memory (nếu có sau sự cố trước đó)
-    │       └── Đăng ký Active Task Mask = 0x7F (7 tasks production)
-    │
-    ├── 5. relay_controller_init()                   ← ĐĂNG KÝ HANDLER BUS (GIAI ĐOẠN 2): Đăng ký nhận command, rule action & fail-safe alert
-    ├── 6. rtc_init()                                ← Khởi tạo bus I2C0 (GPIO 8/9), đọc UTC từ DS3231, nạp POSIX TZ "ICT-7"
-    ├── 7. display_init()                            ← Khởi tạo OLED SSD1327 (I2C0 0x3C), nút bấm (GPIO 0/4), buzzer (GPIO 1)
-    │       └── VẼ MÀN HÌNH ĐỒNG HỒ NGAY LẬP TỨC! (Đạt KPI-BOOT-01 < 1.5s độc lập hoàn toàn với mạng & SD card)
-    │
-    ├── 8. storage_init()                            ← Gắn kết (Mount) phân vùng LittleFS /storage (chứa config, schedule, rules)
-    ├── 9. sd_logger_init()                          ← Khởi tạo SPI2 host & khe MicroSD (nếu chưa cắm thẻ -> fallback /storage)
-    ├── 10. config_manager_init()                    ← Nạp cấu hình từ /storage/config.json
-    ├── 11. wifi_provisioning_init() & web_server()  ← Khởi tạo Wi-Fi SoftAP Portal & Web Dashboard (Port 80)
-    ├── 12. mqtt_adapter_init() & uplink_init()      ← Khởi tạo MQTT Client kết nối Broker (Core 1, QoS 1)
-    ├── 13. rule_engine_init()                       ← Nạp /storage/rules.json, sẵn sàng đánh giá Hysteresis
-    ├── 14. scheduler_init()                         ← Nạp /storage/schedule.json, tạo scheduler_task (Core 0, Priority 4)
-    ├── 15. ble_adapter_init()                       ← Khởi tạo ngăn xếp NimBLE, bắt đầu passive scan cảm biến (Core 0, Prio 5)
-    ├── 16. serial_cli_init()                        ← Giao diện dòng lệnh cứu hộ UART0 (Core 1, Priority 2, timeout 1s)
-    │
-    └── 17. event_bus_start_dispatcher()             ← BẮT ĐẦU ĐIỀU PHỐI EVENT BUS (SAU CÙNG)
-            ├── Tạo event_dispatcher_task (Core 0, Priority 6)
-            └── Bắt đầu chu trình xử lý sự kiện toàn hệ sinh thái
+    ├── 0. board_led_init()                ← tắt LED RGB WS2812 trên board
+    ├── 1. nvs_flash_init()
+    ├── 2. relay_gpio_init()               ← GPIO 15..18 LOW + pull-down nội (RC-12)
+    ├── 3. event_bus_init()                ← queue 64 slot
+    ├── 4. relay_controller_init()         ← đăng ký handler, timer an toàn; khôi phục lockout từ NVS (RC-06)
+    ├── 5. supervisor_init()               ← mask 0x7F, timeout 15 s, đọc crash dump + esp_reset_reason (SUP-04/05)
+    ├── 6. app_rtc_init()                  ← I2C0 GPIO 8/9, DS3231 tuỳ chọn, TZ (RTC-01..03)
+    ├── 7. display_init()                  ← OLED, nút GPIO 0/4, buzzer GPIO 5; vẽ đồng hồ (hoặc --:--)
+    ├── 8. storage_init()                  ← mount SPIFFS /spiffs, di trú A/B (§4.3)
+    ├── 9. sd_logger_init()                ← SPI SD; vắng thẻ → RAM fallback 50 bản ghi
+    ├── 10. config_manager_init()          ← nạp /sdcard/config.json (nếu có) hoặc NVS
+    ├── 11. wifi_provisioning_init()       ← STA + SoftAP (WP-02, WP-08) + web server
+    ├── 12. uplink_init()                  ← MQTT client
+    ├── 13. rule_engine_init()             ← nạp rule; không có → rỗng (RE-01)
+    ├── 14. scheduler_init()
+    ├── 15. ble_adapter_init()             ← nạp danh sách cảm biến TRƯỚC khi quét (BA-01)
+    ├── 16. serial_cli_init()
+    └── 17. event_bus_start_dispatcher()   ← luôn cuối cùng
 ```
 
+Log boot phải dùng một mẫu đánh số thống nhất `[BOOT] n/17` (hiện code lẫn `x/16` và `x/17`; đối soát 4.14.1, `[deviation]` 🟡).
+
+**BOOT-01 — Không có relay nào đóng từ lúc cấp điện tới bước 17**, trừ khi có lệnh hợp lệ sau bước 17. Contract: §4.10 FR-RELAY-02. `[hw-check]`
+
+**BOOT-02 — Đồng hồ hiện trong ≤ 1.5 s** từ lúc cấp điện (KPI-BOOT-01). `[hw-check]` — đo bằng timestamp log `[BOOT]` bước 7.
+
 > **Tại sao tách relay_gpio_init và relay_controller_init?** 
-> - `relay_gpio_init()` phải chạy **ngay ở Bước 2** trước mọi thao tác phần mềm khác để thiết lập cấu hình chân GPIO về output mức LOW với trở kéo xuống phần cứng 10kΩ, triệt tiêu 100% hiện tượng xung áp trôi nổi (floating voltage) có thể kích đóng nhầm rơ-le sưởi/quạt lúc chip vừa cấp nguồn.
+> - `relay_gpio_init()` phải chạy **ngay ở Bước 2** trước mọi thao tác phần mềm khác để thiết lập chân GPIO về output mức LOW với pull-down nội, triệt tiêu 100% hiện tượng xung áp trôi nổi (floating voltage) có thể kích đóng nhầm rơ-le sưởi/quạt lúc chip vừa cấp nguồn.
 > - `relay_controller_init()` chỉ được gọi **sau khi `event_bus_init()` đã tạo queue thành công** ở Bước 3, bảo đảm việc đăng ký các hàm event handler không bao giờ bị crash do hàng đợi rỗng.
 
 > **Tại sao supervisor_init trước dispatcher?** Supervisor cần sẵn sàng giám sát ngay từ thời điểm dispatcher và các tác vụ bắt đầu nhận tải sự kiện đầu tiên. Dispatcher luôn là bước kích hoạt cuối cùng để mọi module đã đăng ký handler đầy đủ.
@@ -2034,30 +2003,66 @@ app_main()
 
 ### 5.1 Mô tả tổng quan
 
-Backend server làm trung gian giữa Web App và Gateway. Là **source of truth** cho config (schedule, device list), lưu trữ dữ liệu lịch sử (telemetry, event log), và cung cấp REST API + MQTT broker.
+Backend (Node.js/Express 4, Prisma 5, PostgreSQL trên Aiven, triển khai Render free tier) làm trung gian giữa Web App và Gateway. Backend là **client** MQTT của broker EMQX Cloud (TLS), không phải broker. Backend là nơi lưu cấu hình cloud và lịch sử, nhưng **gateway vẫn tự chạy được khi backend vắng mặt** (§13).
 
 ### 5.2 Chức năng
 
-| ID | Chức năng | Mô tả |
+| ID | Chức năng | Trạng thái |
 |---|---|---|
-| BE-01 | Quản lý Gateway | Đăng ký, xem trạng thái online/offline |
-| BE-02 | Quản lý Device | CRUD thiết bị, lưu device_type, protocol, status |
-| BE-03 | Quản lý Schedule | CRUD automation + alarm + personal event |
-| BE-04 | Quản lý Automation Rule | CRUD rule "IF condition THEN action" |
-| BE-05 | Nhận telemetry | Lưu trữ dữ liệu sensor từ Gateway |
-| BE-06 | Nhận event log | Lưu log sự kiện từ Gateway (alarm stopped, rule executed...) |
-| BE-07 | Sync & Config Topics | Cung cấp MQTT topics để Backend đẩy config (retained) + nhận log/telemetry |
-| BE-08 | MQTT broker relay | Chuyển tiếp lệnh từ Web App → Gateway |
-| BE-09 | Authentication | (Should-have) JWT/API Key |
+| BE-01 | Quản lý gateway: claim bằng IMEI + PIN, unclaim, xem online/offline | `[implemented]` |
+| BE-02 | CRUD thiết bị, lịch, rule; đẩy cấu hình gộp xuống `config/schedule` (retained) | `[implemented]` |
+| BE-03 | Nhận telemetry, event, backfill; lưu `TelemetryLog`, `EventLog` | `[implemented]` |
+| BE-04 | Chuyển lệnh Web App → `device/{did}/command`, nhận `command_ack` | `[implemented]` |
 
-### 5.3 Technology Stack đề xuất
+**BE-05 — Xác thực bắt buộc, mặc định đóng (Must).** Mọi route `/api/v1/**` trừ đăng ký/đăng nhập cần JWT hợp lệ. Thiếu `JWT_SECRET` → server **không khởi động**. Biến `REQUIRE_AUTH` chỉ được tắt xác thực khi đặt tường minh `REQUIRE_AUTH=false` **và** `NODE_ENV !== 'production'`.
+- Lý do: hiện thiếu `REQUIRE_AUTH` thì mở toàn bộ; có `'fallback_secret'` khi thiếu `JWT_SECRET`.
+- `[implemented]` — Đợt 1 (13/12/2026): `middleware/auth.js` (`isAuthDisabled`, `assertAuthConfig`), `app.js` `startServer`. Test: `website/backend/tests/dot1_backend.test.js` › BE-05
 
-| Thành phần | Đề xuất | Lý do |
-|---|---|---|
-| Language | Node.js (Express) hoặc Python (FastAPI) | Nhanh phát triển, nhiều tài liệu |
-| Database | PostgreSQL hoặc MySQL | Quan hệ, phù hợp model dữ liệu |
-| MQTT Broker | Mosquitto | Nhẹ, dễ cài, hỗ trợ LWT |
-| ORM | Prisma (Node.js) hoặc SQLAlchemy (Python) | Giảm boilerplate SQL |
+**BE-06 — Kiểm tra chủ sở hữu ở mọi route có `gateway_id` (Must).** Middleware chung gắn bằng `router.param('gateway_id')` cho gateways, devices, schedules, rules, events, telemetry: gateway phải tồn tại và `gateway.userId === req.user.id`, ngược lại 404 (không tiết lộ gateway có tồn tại hay không).
+- Lý do: hiện chỉ route gateways kiểm tra; user A đọc/sửa rule, bật relay của user B được nếu biết `gateway_id` (IDOR).
+- `[implemented]` — Đợt 1: `middleware/gatewayOwner.js`, `router.param` trong 6 router. Test: `website/backend/tests/dot1_backend.test.js` › BE-06 (20 route), `gateway_claim_pa2.test.js` §4
+
+**BE-07 — Không tự sinh cấu hình điều khiển tải (Q6).** Backend không tạo rule hay lịch nào mà người dùng không tạo. Xoá `ensureDefaultSchedulesAndRules`.
+- Lý do: hiện khi gateway không còn rule/lịch nào, backend tạo lại 3 rule (có "bật sưởi < 22 °C") và 2 lịch rồi đẩy xuống thiết bị; cờ "đã seed" chỉ ở RAM nên Render khởi động lại là seed lại → rule người dùng đã xoá tự sống lại.
+- `[implemented]` — Đợt 1: xoá seeding trong `broker.js`, `ruleController`, `scheduleController`. Test: `website/backend/tests/dot1_backend.test.js` › BE-07, `mqtt_handlers.test.js`
+
+**BE-08 — Không có endpoint claim ẩn.** Xoá `POST /gateways/register-claim`.
+- Lý do: firmware và web app không gọi; endpoint cho mọi user đã đăng nhập đặt `claimCode` tuỳ ý cho gateway chưa có chủ (IMEI suy ra từ MAC công khai) rồi claim, và đổi gateway đã claim đang offline thành `unclaimed`.
+- `[implemented]` — Đợt 1. Test: `website/backend/tests/dot1_backend.test.js` › BE-08, `backend_compliance.test.js` §2
+
+**BE-09 — Thiết bị chỉ được tạo bởi người dùng.** Telemetry từ `device_id` chưa có trong DB **không** tạo `Device` mới; được lưu vào danh sách "phát hiện" (từ `ble/discovered`) để web hiển thị nút Thêm. Chỉ thiết bị người dùng thêm mới được đẩy xuống gateway trong `ble_sensors`.
+- `[deviation]` — đối soát 1.16, 10.1, Đợt 3
+
+**BE-10 — Chịu được việc backend ngủ.** MQTT client của backend dùng `clientId` cố định từ env `MQTT_CLIENT_ID` và `clean: false`, subscribe QoS 1 → broker giữ bản tin QoS 1 khi Render ngủ.
+- Không đặt `MQTT_CLIENT_ID` (chạy local) → clientId ngẫu nhiên + clean session, để bản local không chiếm phiên của Render. Bản tin chỉ được giữ trong thời hạn phiên mà EMQX cho phép.
+- `[implemented]` — Đợt 1: `broker.js` `startBroker`, `render.yaml` `MQTT_CLIENT_ID`. Test: `website/backend/tests/dot1_backend.test.js` › BE-10
+
+**BE-11 — Giới hạn khớp với firmware.** Từ chối (400) cấu hình có > 16 rule, > 16 lịch, > 16 cảm biến mỗi gateway; rule thiếu `metric`.
+- Giới hạn 16/16/16: `[implemented]` — Đợt 1, `controllers/limits.js`. Test: `website/backend/tests/dot1_backend.test.js` › BE-11. Rule thiếu `metric`: `[deviation]` — Đợt 3
+
+**BE-12 — CORS đúng origin.** Chỉ cho các origin liệt kê trong `ALLOWED_ORIGIN` (danh sách phân tách bằng dấu phẩy) và `http://localhost:*` khi không phải production. Thiếu `ALLOWED_ORIGIN` ở production → không khởi động. Không wildcard `*.github.io`.
+- `[deviation]` — hiện phản chiếu mọi origin khi thiếu biến; đối soát 12.4. **Chưa làm ở Đợt 1:** cần đặt `ALLOWED_ORIGIN` trên Render trước, nếu không server ở production sẽ không khởi động
+
+**BE-13 — Lưu trữ telemetry có hạn.** Xoá `TelemetryLog` cũ hơn 30 ngày (biến `TELEMETRY_RETENTION_DAYS`), chạy lúc khởi động và mỗi 24 h khi tiến trình còn thức. `[implemented]` — Đợt 1, `jobs/telemetryRetention.js`. Test: `website/backend/tests/dot1_backend.test.js` › BE-13
+
+**BE-14 — Thời gian của số đo.** Telemetry trực tiếp: `recordedAt` = `measured_at` của gateway nếu có và gateway báo giờ tin cậy, ngược lại giờ server. Backfill: luôn dùng giờ gateway; bản ghi có cờ `uptime` (§4.11 SD-07) được lưu với `recordedAt = null` và `uptimeS`. `[deviation]` — đối soát 7.6
+
+**BE-15 — Migration an toàn.** Thay `prisma db push --accept-data-loss` lúc khởi động bằng `prisma migrate deploy` với migration baseline. `[deferred]` — cần sao lưu DB Aiven trước (đối soát M7)
+
+**BE-16 — Xoá gateway xoá dữ liệu con.** `EventLog`, `TelemetryLog` có `onDelete: Cascade`. `[deviation]` — đối soát 7.5
+
+**BE-17 — Nhận reset xưởng từ gateway.** Khi nhận `gateway/{id}/system/factory_reset`: gỡ claim (`userId = null`, trạng thái `unclaimed`), xoá rule, lịch, thiết bị của gateway, xoá retained `config/schedule`, ghi `EventLog`. Bản tin announce tiếp theo (PIN mới) mở lại khả năng claim. Backend: `[implemented]` — Đợt 1, `broker.js` `handleGatewayFactoryReset`, test `website/backend/tests/dot1_backend.test.js` › BE-17. Firmware gửi bản tin: `[deviation]` — Đợt 2
+
+### 5.3 Technology Stack (thực tế)
+
+| Thành phần | Dùng |
+|---|---|
+| Runtime | Node.js, Express 4 |
+| Database | PostgreSQL (Aiven), Prisma 5 |
+| MQTT | EMQX Cloud Serverless (TLS 8883), thư viện `mqtt` |
+| Mật khẩu | scrypt + salt, so sánh `timingSafeEqual` |
+| Triển khai | Render (free tier, ngủ khi không có HTTP), `render.yaml` |
+| Test | Jest (`website/backend/tests/*.test.js`) |
 
 ---
 
@@ -2082,7 +2087,7 @@ Giao diện duy nhất để user quản lý hệ thống (không có mobile app
 
 | Chức năng | Mô tả |
 |---|---|
-| Thêm thiết bị | Form: device_id, tên, protocol (BLE/MQTT), MAC/topic |
+| Thêm thiết bị | Form: device_id, tên, MAC (BLE). Mục "Cảm biến phát hiện" liệt kê cảm biến lạ gateway thấy, có nút Thêm (BE-09, `[deviation]`). Thiết bị MQTT: `[deferred]` |
 | Sửa thiết bị | Cập nhật tên, cấu hình |
 | Xóa thiết bị | Xóa khỏi hệ thống + xóa rule liên quan |
 | Xem trạng thái | Online/offline, last_seen, telemetry cuối cùng |
@@ -2104,7 +2109,7 @@ Giao diện duy nhất để user quản lý hệ thống (không có mobile app
 | Chức năng | Mô tả |
 |---|---|
 | Danh sách rule | Bảng: sensor, điều kiện, threshold, target, action |
-| Thêm rule | Form: IF [sensor] [>/<] [threshold] THEN [device] = [command] |
+| Thêm rule | Form: IF [cảm biến] [nhiệt độ/độ ẩm] [>/<] [ngưỡng] THEN [relay] = [ON/OFF]. Trường đại lượng bắt buộc (§4.7 RE-02, `[deviation]`) |
 | Sửa/Xóa | |
 | Bật/Tắt | Toggle enable/disable |
 
@@ -2120,9 +2125,8 @@ Giao diện duy nhất để user quản lý hệ thống (không có mobile app
 
 | Chức năng | Mô tả |
 |---|---|
-| Gateway config | MQTT broker URL, Gateway ID |
-| Wi-Fi reset | Trigger force reset provisioning |
-| OTA update | (Should-have) Upload firmware mới |
+| Thông tin gateway | gateway ID, IMEI, phiên bản firmware **thật** từ announce; không biết → hiện "không rõ" (hiện hiện số giả "1.6.0": `[deviation]`, đối soát 5.4) |
+| Đổi broker, Wi-Fi reset, OTA từ cloud | `[deferred]` — làm tại chỗ qua web local |
 
 ---
 
@@ -2156,7 +2160,7 @@ Giao diện duy nhất để user quản lý hệ thống (không có mobile app
 | id | INT | PK, AUTO_INCREMENT | |
 | username | VARCHAR(64) | UNIQUE, NOT NULL | |
 | email | VARCHAR(128) | UNIQUE | |
-| password_hash | VARCHAR(256) | NOT NULL | bcrypt |
+| password_hash | VARCHAR(256) | NOT NULL | scrypt + salt |
 | created_at | TIMESTAMP | DEFAULT NOW() | |
 
 #### 7.2.2 Gateway
@@ -2177,7 +2181,7 @@ Giao diện duy nhất để user quản lý hệ thống (không có mobile app
 | Field | Type | Constraint | Mô tả |
 |---|---|---|---|
 | id | INT | PK, AUTO_INCREMENT | |
-| device_id | VARCHAR(32) | UNIQUE | VD: "sensor_01" |
+| device_id | VARCHAR(32) | UNIQUE theo `(gateway_id, device_id)` | VD: "sensor_01"; hai nhà cùng có `relay_1` |
 | gateway_id | VARCHAR(32) | FK → Gateway.id | |
 | name | VARCHAR(64) | NOT NULL | VD: "Cảm biến nhiệt phòng ngủ" |
 | device_type | ENUM | 'sensor','actuator' | |
@@ -2218,7 +2222,8 @@ Giao diện duy nhất để user quản lý hệ thống (không có mobile app
 | id | INT | PK, AUTO_INCREMENT | |
 | gateway_id | VARCHAR(32) | FK → Gateway.id | |
 | sensor_device_id | VARCHAR(32) | FK → Device.device_id | Sensor trigger |
-| condition_type | ENUM | 'gt','lt','eq' | Greater than, less than, equal |
+| condition_type | ENUM | 'gt','lt' | `eq` bị bỏ: so bằng số thực không có nghĩa với cảm biến |
+| metric | ENUM | 'temperature','humidity' | **mới**, bắt buộc (§4.7 RE-02) |
 | threshold | FLOAT | NOT NULL | Ngưỡng so sánh |
 | hysteresis | FLOAT | DEFAULT 1.5 | Biên trễ chống dao động tiếp điểm rơ-le (mặc định 1.5) |
 | target_device_id | VARCHAR(32) | FK → Device.device_id | Actuator đích |
@@ -2248,120 +2253,48 @@ Giao diện duy nhất để user quản lý hệ thống (không có mobile app
 | unit | VARCHAR(16) | | VD: "°C", "%", "lux" |
 | recorded_at | TIMESTAMP | NOT NULL | |
 
-### 7.3 JSON Schema — schedule.json (trên Gateway Flash /storage)
+### 7.3 Schema cấu hình gateway (v1.1 — một schema duy nhất, có version)
+
+Một tài liệu JSON dùng chung cho: bản tin `config/schedule` (cloud → gateway), `rules/sync` / `schedule/sync` (gateway → cloud), và nội dung các file storage (§4.3).
 
 ```json
-[
-  {
-    "id": 101,
-    "type": "automation",
-    "hour": 7,
-    "minute": 0,
-    "repeat": [1, 2, 3, 4, 5],
-    "date": null,
-    "enabled": true,
-    "target_device_id": "bedroom_light",
-    "action_command": "ON"
-  },
-  {
-    "id": 201,
-    "type": "alarm",
-    "hour": 6,
-    "minute": 30,
-    "repeat": [1, 2, 3, 4, 5],
-    "date": null,
-    "enabled": true,
-    "title": "Dậy đi học",
-    "buzzer": true
-  },
-  {
-    "id": 301,
-    "type": "personal_event",
-    "hour": 14,
-    "minute": 0,
-    "repeat": null,
-    "date": "2026-08-20",
-    "enabled": true,
-    "title": "Họp nhóm đồ án",
-    "buzzer": false
-  }
-]
+{
+  "schema": 1,
+  "updated_at": "2026-12-13T08:00:00Z",
+  "timezone": "Asia/Ho_Chi_Minh",
+  "schedules": [
+    {"id": 101, "type": "automation", "hour": 7, "minute": 0,
+     "repeat_days": [1,2,3,4,5], "one_time_date": null, "enabled": true,
+     "target_device_id": "relay_4", "action_command": "ON"},
+    {"id": 201, "type": "alarm", "hour": 6, "minute": 30,
+     "repeat_days": null, "one_time_date": "2026-12-20", "enabled": true,
+     "title": "Dậy đi học", "buzzer": true}
+  ],
+  "rules": [
+    {"id": 1, "sensor_device_id": "sensor_temp_01", "metric": "temperature",
+     "condition_type": "gt", "threshold": 30.0, "hysteresis": 1.5, "cooldown_s": 60,
+     "target_device_id": "relay_1", "action_command": "ON", "enabled": true}
+  ],
+  "ble_sensors": [
+    {"device_id": "sensor_temp_01", "name": "Phòng ngủ", "mac": "A4:C1:38:12:34:56",
+     "metrics": ["temperature", "humidity"]}
+  ]
+}
 ```
 
-> **Ghi chú:**
-> - `repeat` dùng mảng số (0=CN, 1=T2, ..., 6=T7) thay vì chuỗi "MON,TUE" để tiết kiệm parse trên ESP32.
-> - `date` và `repeat` là **mutually exclusive**: nếu `date` khác null thì `repeat` phải null và ngược lại.
-> - Entry có `date` sẽ được Backend tự set `enabled=false` sau khi Gateway đã trigger và báo lại qua event log.
-> - **Mapping tên field:** Backend lưu DB là `one_time_date` (§7.2.4), khi serialize ra file JSON local cho Gateway thì rút gọn thành `date` để tiết kiệm kích thước file trên flash ESP32. Firmware parse JSON dùng key `date`, map vào C struct field `one_time_date`. Đây là quyết định thiết kế có chủ đích, không phải lỗi đặt tên.
+**CS-01 — Một cách viết cho mỗi trường.** `repeat_days`: mảng số 0 = CN … 6 = T7, hoặc `null`. `one_time_date`: `"YYYY-MM-DD"` hoặc `null`; đúng một trong hai khác `null`. `type` ∈ {`automation`, `alarm`}. Rule dùng `sensor_device_id`, `condition_type` ∈ {`gt`,`lt`}, `metric` ∈ {`temperature`,`humidity`}.
+- Lý do: hiện firmware nhận 3 cách viết cho ngày lặp (`repeat_days` chuỗi, `repeat_days_indices`, `repeat_days_mask`) và nhiều alias (`device_id`/`sensor_device_id`, `condition`/`condition_type`); backend thì gán `sensor_temp_01` khi thiếu cảm biến (`broker.js:947`). Mỗi alias là một đường dữ liệu không được test.
+- `[deviation]` — đối soát 7.7, Đợt 3
 
-### 7.3.2 JSON Schema — rules.json (trên Gateway Flash /storage)
+**CS-02 — Từ chối thay vì đoán.** Trường thiếu, sai kiểu, khoá lạ, hoặc `schema` khác 1 → **cả tài liệu** bị từ chối (gateway: giữ cấu hình cũ, publish `config/ack` lỗi; backend: HTTP 400). Không có giá trị mặc định cho `sensor_device_id`, `metric`, `target_device_id`.
+- `[deviation]` — Đợt 3
 
-Tệp lưu trữ danh sách các quy tắc tự động hóa IF-THEN cục bộ trên chip:
+**CS-03 — Bản mới hơn thắng.** `updated_at` do bên sửa đặt. Bên nhận chỉ áp dụng nếu `updated_at` mới hơn bản đang có (§4.6 MA-06).
+- `[deviation]` — đối soát 10.3, Đợt 3
 
-```json
-[
-  {
-    "id": 1,
-    "sensor_device_id": "sensor_temp_01",
-    "condition_type": "gt",
-    "threshold": 30.0,
-    "hysteresis": 1.5,
-    "target_device_id": "fan_relay_01",
-    "action_command": "ON",
-    "enabled": true
-  },
-  {
-    "id": 2,
-    "sensor_device_id": "sensor_temp_01",
-    "condition_type": "lt",
-    "threshold": 22.0,
-    "hysteresis": 1.5,
-    "target_device_id": "heater_relay_01",
-    "action_command": "ON",
-    "enabled": true
-  }
-]
-```
+**CS-04 — Di trú.** `[deviation]` — Đợt 3. Gateway đọc được định dạng cũ (không có `schema`) **chỉ một lần** lúc boot đầu tiên với firmware mới, chuyển sang schema 1 và lưu lại (§4.3.3). Sau đó định dạng cũ bị từ chối như CS-02.
 
-### 7.4 JSON Schema — device_list.json (trên Gateway Flash /storage)
-
-```json
-[
-  {
-    "device_id": "sensor_temp_01",
-    "name": "Cảm biến nhiệt ẩm phòng ngủ",
-    "protocol": "ble",
-    "mac_address": "A4:C1:38:12:34:56",
-    "parser_type": "bthome_v2",
-    "bindkey": "0123456789abcdef0123456789abcdef",
-    "device_type": "sensor"
-  },
-  {
-    "device_id": "sensor_livingroom",
-    "name": "Cảm biến phòng khách",
-    "protocol": "ble",
-    "mac_address": "11:22:33:44:55:66",
-    "parser_type": "sig_0x181a",
-    "bindkey": null,
-    "device_type": "sensor"
-  },
-  {
-    "device_id": "smart_socket_01",
-    "name": "Ổ cắm thông minh Wi-Fi",
-    "protocol": "mqtt",
-    "mqtt_topic": "device/socket_01",
-    "device_type": "actuator"
-  }
-]
-```
-
-> **Quy chuẩn Định danh Tài nguyên & Phân loại Actuator:**
-> - **4 Kênh Relay Onboard:** Là tài nguyên phần cứng tích hợp sẵn của Gateway (`relay_1` đến `relay_4`, tương ứng GPIO 15..18). Hệ thống quản lý tập trung qua module `relay_controller`, không đưa vào danh sách protocol ngoại vi với nhãn `"internal_gpio"`.
-> - **Cảm biến BLE (Passive Observer):** Bắt buộc thuộc `protocol: "ble"`. Hỗ trợ 3 kiểu phân tích gói tin (`parser_type`):
->   1. `"sig_0x181a"`: Chuẩn Bluetooth SIG Environmental Sensing (UUID 0x181A).
->   2. `"bthome_v2"`: Chuẩn BTHome V2 mở (hỗ trợ cả dạng plaintext và ciphertext có bindkey).
->   3. `"mijia_v2"`: Chuẩn Xiaomi MiBeacon V2/V3/V4 (giải mã AES-128 CCM với `bindkey` 16 bytes).
-> - **Thiết bị Chấp hành Ngoại vi:** Bắt buộc thuộc `protocol: "mqtt"` (kết nối qua Wi-Fi), điều khiển qua publish lệnh tới topic `gateway/{id}/device/{did}/command`. Không hỗ trợ BLE Actuator.
+**Thiết bị MQTT, `parser_type`, `bindkey`, Xiaomi MiBeacon:** `[deferred]` (§15).
 
 ### 7.5 Đặc tả Cấu trúc Bản tin Sự kiện (Event Payload Schema — MQTT & Offline MicroSD)
 
@@ -2429,80 +2362,44 @@ Lấy thông tin gateway.
 ```
 
 
-#### POST /gateways/register-claim
+#### Ghép nối (claim) gateway — luồng thực tế (v1.1)
 
-Gateway gọi lên Backend khi vừa kết nối Internet lần đầu để đăng ký mã xác thực cục bộ (Claim Code).
+1. Gateway sinh **claim PIN** 6 ký tự (NVS), hiện trên OLED trang 4/4 và trang setup SoftAP. CLI `config reset-pin` đổi PIN.
+2. Gateway publish retained `gateway/{id}/announce` `{gateway_id, imei, mac, fw_version, claim_pin_hash}` (§4.6 MA-05). Backend tạo/cập nhật bản ghi `unclaimed` với hạn claim 24 h.
+3. Người dùng nhập IMEI + PIN trên Web App → `POST /gateways/claim`.
 
-- **Authentication:** Public / Internal Gateway Provisioning
-- **Rate Limit:** Tối đa 5 request / MAC / giờ.
-- **Request Body (Gateway → Backend):**
-```json
-{
-  "mac_address": "AA:BB:CC:DD:EE:FF",
-  "claim_code": "GW-9821A0",
-  "firmware_version": "1.0.0"
-}
-```
-- **Response 200 OK:**
-```json
-{
-  "status": "UNCLAIMED",
-  "ttl_seconds": 86400,
-  "message": "Gateway registered for claim"
-}
-```
-- **Response 409 Conflict:** Gateway MAC đã được liên kết với một tài khoản khác hoặc đã ACTIVE.
-
----
+**IMEI không phải bí mật.** IMEI được tính tất định từ MAC (`config_manager.c:29`), MAC phát công khai qua sóng. Bí mật duy nhất là **PIN**, và PIN chỉ được xuất hiện ở nơi cần có mặt vật lý: OLED, SoftAP, web local có API key (§4.12 CFG-03).
 
 #### POST /gateways/claim
 
-Người dùng nhập Claim Code hiển thị trên màn hình OLED (Screen 3) vào Web App để nhận quyền sở hữu Gateway.
+**Request:** `{"imei": "<15 chữ số, Luhn hợp lệ>", "claim_pin": "<6 ký tự>", "name": "<tuỳ chọn>"}` (`claim_code` được nhận như alias của `claim_pin`).
 
-- **Authentication:** Bearer User JWT Token (Người dùng đã đăng nhập)
-- **Rate Limit:** Tối đa 5 lần thử sai / IP / 15 phút. Nếu vượt quá, trả lỗi `429 CLAIM_RATE_LIMITED` để ngăn chặn tấn công Brute-Force mã 6 ký tự.
-- **Thời hạn mã (TTL):** 24 giờ kể từ khi Gateway gọi `register-claim`. Nếu quá hạn, trả `410 CLAIM_CODE_EXPIRED`.
-- **Request Body (Web App → Backend):**
-```json
-{
-  "claim_code": "GW-9821A0",
-  "name": "Đồng hồ Phòng khách"
-}
-```
-- **Response 200 OK:**
-```json
-{
-  "gateway_id": "gw_a1b2c3d4",
-  "name": "Đồng hồ Phòng khách",
-  "api_key": "gw_sec_e8b17a02c9124...",
-  "mqtt_broker": {
-    "host": "broker.example.com",
-    "port": 8883,
-    "ssl": true,
-    "username": "gw_a1b2c3d4",
-    "password": "gw_mqtt_token_88912..."
-  },
-  "message": "Gateway claimed successfully"
-}
-```
-- **Hành vi sau khi Claim thành công:**
-  1. Backend chuyển trạng thái Gateway từ `UNCLAIMED` sang `ACTIVE`.
-  2. Mã `claim_code` bị xóa khỏi hệ thống (Single-use Token), vô hiệu hóa hoàn toàn mã cũ.
-  3. Backend publish gói tin MQTT Downlink chứa credentials hoặc cấp phát cấu hình ban đầu.
-  4. Gateway xóa mã `claim_code` trong NVS, chuyển màn hình OLED sang trạng thái vận hành chính thức.
+| Kết quả | HTTP hiện tại | HTTP yêu cầu v1.1 |
+|---|:-:|:-:|
+| Thành công: gán `userId`, xoá PIN khỏi DB, trạng thái `online` | 200 | 200 |
+| IMEI không tồn tại | 404 `GATEWAY_NOT_FOUND` | **403** |
+| Gateway đã có chủ | 409 `GATEWAY_ALREADY_CLAIMED` | **403** |
+| Sai PIN hoặc hết hạn (> 24 h từ announce gần nhất) | 403 | 403 |
+| > 10 lần / 15 phút / IP | 429 | 429 |
 
-##### Verification Contract — Gateway Claim Lifecycle (FR-CLAIM-01)
-- **Preconditions:** Gateway boot lần đầu, sinh `claim_code` (6 ký tự alphanumeric), kết nối Wi-Fi thành công; Backend sẵn sàng tại `POST /api/v1/gateways/register-claim`.
-- **Stimulus:** Gateway gọi `register-claim`; sau đó Web App gọi `claim` với mã đúng, hoặc kẻ tấn công gửi thử sai 6 lần liên tiếp.
-- **Expected:**
-  1. `register-claim` trả HTTP 200 kèm TTL 86400s; DB lưu bản ghi `UNCLAIMED`.
-  2. Web App nhập đúng mã nhận HTTP 200, `gateway_id`, API Key và MQTT credentials; DB chuyển sang `ACTIVE`, `claimCode` bị null hóa.
-  3. Thử sai lần thứ 6 trong 15 phút trả HTTP 429 `CLAIM_RATE_LIMITED`.
-  4. Nhập mã sau 24h trả HTTP 410 `CLAIM_CODE_EXPIRED`.
-- **Timing/Tolerance:** Backend phản hồi trong $\le 500\text{ms}$; thời gian vô hiệu hóa `claimCode` $\le 50\text{ms}$ sau khi claim thành công.
-- **Prohibited:** Nghiêm cấm chấp nhận mã `claim_code` đã claim lần 2 (Replay Attack); cấm bỏ qua rate limiting brute-force.
-- **Tier:** Integration / System Test (`test_gateway_claim_lifecycle.py`).
-- **Operator Instructions:** Sử dụng Postman/curl gửi 6 request sai mã liên tiếp tới `/gateways/claim`, xác minh mã lỗi 429 và thông báo rate limit.
+**CL-01 — Không tiết lộ trạng thái gateway qua mã lỗi.** Mọi thất bại trừ 429 trả cùng 403 và cùng thông báo. Lý do: 404/409 cho phép dò IMEI nào tồn tại và đã có chủ. `[deviation]` — Đợt 1
+
+- Luồng claim IMEI + PIN, rate limit, hết hạn: `[implemented]` (`gatewayController.js:236–300`, `routes/gateways.js:9–62`).
+- So sánh PIN bằng `claim_pin_hash` (MA-05): `[deviation]`, Đợt 2.
+
+**Giới hạn đã biết (chấp nhận, ghi rõ):** mọi gateway dùng chung tài khoản MQTT, nên ai có tài khoản đó có thể publish `announce` giả cho một `gateway_id` chưa có chủ với PIN của họ. Khắc phục triệt để = credential MQTT riêng từng gateway + ACL (`[deferred]`, §12.4).
+
+#### POST /gateways/{gateway_id}/unclaim
+
+Chủ sở hữu bỏ ghép nối → backend publish `system/unclaim`; gateway đổi PIN và announce lại. `[implemented]`
+
+#### ~~POST /gateways/register-claim~~ — xoá (§5 BE-08)
+
+Firmware không gọi endpoint này. Nó cho phép người dùng bất kỳ đặt PIN cho gateway chưa có chủ. `[deviation]` — xoá ở Đợt 1.
+
+**Verification Contract — FR-CLAIM-01**
+- **Tier:** host (Jest, `website/backend/tests/`) — một phần có (`claim` lifecycle, `register-claim` trả 404); thiếu: PIN đúng cho gateway đã có chủ trả 403, lần claim thứ 11 trong 15 phút trả 429.
+- **Prohibited:** claim thành công lần hai với cùng PIN; phản hồi khác nhau giữa "sai PIN", "không tồn tại", "đã có chủ" (CL-01).
 
 #### PUT /gateways/{gateway_id}
 
@@ -2751,13 +2648,9 @@ Xóa rule.
 
 
 
-### 8.6 Quy chuẩn Giao thức Đồng bộ Cấu hình và Dữ liệu (100% MQTT, Không dùng HTTP Sync)
+### 8.6 Đồng bộ cấu hình và dữ liệu (chỉ MQTT)
 
-> [!IMPORTANT]
-> **Loại bỏ hoàn toàn kiến trúc HTTP Sync Polling:**
-> Nhằm tối ưu tài nguyên vi điều khiển ESP32-S3, giảm độ trễ và tiết kiệm băng thông, Gateway **tuyệt đối không sử dụng** các endpoint HTTP để pull cấu hình (`/sync/schedule`, `/sync/devices`) hay push sự kiện (`/sync/events`). Toàn bộ hoạt động đồng bộ tuân thủ mô hình **MQTT Event-Driven**:
-> 1. **Cấu hình (Downlink):** Backend publish cấu hình mới tới topic `gateway/{id}/config/schedule` và `gateway/{id}/config/devices` (QoS 1, retained). Gateway tiếp nhận qua `mqtt_adapter` và lưu atomic vào LittleFS qua `storage_task`.
-> 2. **Dữ liệu & Sự kiện (Uplink):** Gateway đẩy bản tin telemetry thời gian thực qua `gateway/{id}/device/{did}/telemetry`, sự kiện qua `gateway/{id}/events`, và dữ liệu backfill ngoại tuyến từ thẻ nhớ SD qua `gateway/{id}/telemetry/batch` (tất cả đều dùng QoS 1).
+Gateway không gọi HTTP tới backend. Cấu hình xuống: một bản tin retained `config/schedule` theo schema §7.3. Sửa tại chỗ lên: `rules/sync`, `schedule/sync` (§4.6 MA-06). Dữ liệu lên: `telemetry`, `health`, `events`, `alarm`, `telemetry/batch`. Bảng topic đầy đủ và trạng thái: §4.6.4.
 
 ### 8.7 Event Log APIs (Web App gọi)
 
@@ -2810,9 +2703,8 @@ Tất cả các endpoint trả về lỗi đều sử dụng chung format JSON s
 | 409 | `DEVICE_IN_USE` | Thiết bị đang được rule tham chiếu | Xóa sensor/actuator đang có rule (nếu không cascade) |
 | 409 | `ERR_RELAY_DWELL_LOCKED` | Relay đang trong thời gian trễ bảo vệ | Nhận lệnh đóng/ngắt Relay 3 (máy nén) khi chưa hết 180s Dwell Time |
 | 409 | `ERR_RELAY_LOCKOUT_ACTIVE` | Khóa an toàn máy sưởi đang kích hoạt (300s) | Nhận lệnh bật Máy sưởi (Relay 2) khi đang trong 300s Lockout sau sự cố ngắt khẩn cấp |
-| 410 | `CLAIM_CODE_EXPIRED` | Mã xác thực Claim Code đã hết hạn | Nhập mã sau 24 giờ kể từ khi Gateway phát sinh và gửi `register-claim` |
 | 422 | `GATEWAY_OFFLINE` | Gateway không online | POST /command nhưng gateway đang offline |
-| 429 | `CLAIM_RATE_LIMITED` | Quá giới hạn thử mã xác thực | Nhập sai Claim Code quá 5 lần trong 15 phút (chặn brute-force) |
+| 429 | `CLAIM_RATE_LIMITED` | Quá giới hạn thử claim | > 10 lần trong 15 phút / IP |
 | 500 | `INTERNAL_ERROR` | Lỗi server không xác định | DB connection fail, unhandled exception |
 
 #### Ví dụ response lỗi theo endpoint
@@ -2865,106 +2757,53 @@ Tất cả các endpoint trả về lỗi đều sử dụng chung format JSON s
 
 ## 9. Đặc tả giao thức MQTT
 
-### 9.1 Topic Convention
+### 9.1 Topic
 
-```
-gateway/{gateway_id}/                           ← prefix chung
-    status                                       ← "online"/"offline" (retained, LWT, QoS 1)
-    device/{device_id}/
-        telemetry                                ← Gateway → Backend (QoS 1)
-        command                                  ← Backend → Gateway (QoS 1, có command_id & ttl)
-        command_ack                              ← Gateway → Backend (QoS 1, phản hồi kết quả thực thi)
-    telemetry/
-        batch                                    ← Gateway → Backend (QoS 1, backfill khi mạng phục hồi)
-    config/
-        schedule                                 ← Backend → Gateway (QoS 1, retained)
-        devices                                  ← Backend → Gateway (QoS 1, retained, kèm bindkey/parser)
-    events                                       ← Gateway → Backend (QoS 1, luồng sự kiện thời gian thực)
-```
+Bảng topic chuẩn (hướng, QoS, retain, trạng thái) nằm **duy nhất** ở §4.6.4 để tránh hai bảng lệch nhau như v1.0.
 
-### 9.2 Payload Format
+### 9.2 Payload
 
-Tất cả payload dùng JSON.
+Tất cả payload là JSON UTF-8.
 
-#### Telemetry (Gateway → Backend)
+**`telemetry`** (GW → cloud, QoS 0) — §4.6 MA-09:
 ```json
-{
-  "device_id": "sensor_01",
-  "value": 28.5,
-  "unit": "°C",
-  "valid": true,
-  "timestamp": 1723621234
-}
+{"device_id": "sensor_temp_01", "temperature": 28.5, "humidity": 61.0,
+ "valid": true, "measured_at": 1765612800, "time_trusted": true, "source": "ble"}
 ```
+`humidity` vắng mặt khi cảm biến không đo (§4.5 BA-05). `source` = `test` cho dữ liệu bơm từ CLI.
 
-#### Command Downlink (Backend → Gateway)
+**`health`** (GW → cloud, QoS 0, mỗi `publish_interval_s`):
 ```json
-{
-  "command_id": "550e8400-e29b-41d4-a716-446655440000",
-  "target_device_id": "relay_1",
-  "command": "ON",
-  "action": "ON",
-  "ttl_seconds": 60,
-  "source": "web_app",
-  "timestamp": 1723621234
-}
+{"uptime_s": 86400, "free_heap": 123456, "largest_free_block": 65536,
+ "ip": "192.168.1.50", "rssi": -61, "rtc_valid": true, "fw_version": "2.1.0"}
 ```
 
-#### Command ACK Uplink (Gateway → Backend)
-Topic: `gateway/{gateway_id}/device/{device_id}/command_ack`
+**`device/{did}/command`** (cloud → GW, QoS 1):
 ```json
-{
-  "command_id": "550e8400-e29b-41d4-a716-446655440000",
-  "success": true,
-  "error_code": 0,
-  "message": "Relay 1 turned ON successfully",
-  "executed_at": 1723621235
-}
+{"command_id": "550e8400-e29b-41d4-a716-446655440000", "command": "ON",
+ "ttl_seconds": 60, "issued_at": 1765612800, "source": "web_app"}
 ```
 
-#### Status (Gateway → Backend, retained)
+**`device/{did}/command_ack`** (GW → cloud, QoS 1):
 ```json
-"online"
+{"command_id": "550e8400-...", "success": false, "error_code": 3,
+ "message": "Cannot turn ON Heater while Fan is running", "executed_at": 1765612801}
 ```
-hoặc LWT:
-```json
-"offline"
-```
+`error_code`: 0 OK, 2 action không hỗ trợ, 3 interlock, 4 dwell, 5 lockout, 6 chống rung, 7 không có cảm biến tươi, 8 `EXPIRED` (§4.6 MA-04).
 
-### 9.3 QoS & Triển Khai MQTT Broker
+**`status`** (retained): `"online"` / `"offline"` (LWT).
 
-> **Triển khai Broker:** Sử dụng Cloud MQTTS Broker có TLS 1.2/1.3 (ví dụ: EMQX Serverless / HiveMQ Cloud / Eclipse Mosquitto, port 8883). Gateway và Backend bắt buộc kết nối qua `mqtts://` sử dụng xác thực: **Client ID**, **Username**, và **Password**, cùng chứng chỉ Root CA X.509 (`esp_crt_bundle_attach`).
+### 9.3 Broker và phiên
 
-| Topic | QoS | Hướng | Lý do |
-|---|:---:|:---:|---|
-| `gateway/{id}/device/{dev}/telemetry` | 1 | Uplink | Đảm bảo dữ liệu cảm biến đo lường không bị thất lạc |
-| `gateway/{id}/telemetry/batch` | 1 | Uplink | Dữ liệu lưu đệm ngoại tuyến (Store-and-Forward) cần đối soát đủ |
-| `gateway/{id}/device/{dev}/command` | 1 | Downlink | Lệnh điều khiển bắt buộc phải đến đích (At-least once) |
-| `gateway/{id}/device/{dev}/command_ack` | 1 | Uplink | Báo cáo kết quả thực thi lệnh về Backend để cập nhật UI |
-| `gateway/{id}/config/schedule` | 1 | Downlink | Cấu hình lịch biểu và luật tự động hóa, retained |
-| `gateway/{id}/config/devices` | 1 | Downlink | Danh sách cảm biến, parser_type và bindkey, retained |
-| `gateway/{id}/status` | 1 | Uplink | Retained Last Will & Testament (LWT) |
-| `gateway/{id}/events` | 1 | Uplink | Nhật ký sự kiện hệ thống |
+- Broker: EMQX Cloud Serverless, `mqtts://` port 8883, xác thực server bằng CA bundle, user/password.
+- Gateway: keepalive 60 s, clean session (outbox esp-mqtt giữ bản tin QoS 1 chưa PUBACK trong RAM khi đang chạy; dữ liệu cần sống qua reboot đi đường SD §4.11).
+- Backend: `clientId` cố định, `clean: false` (§5 BE-10).
+- Không bao giờ dùng MQTT không mã hoá (1883).
+- **Credential riêng từng gateway + ACL** (gateway X chỉ pub/sub `gateway/X/#`): mục tiêu bảo mật quan trọng nhất còn thiếu. `[deferred]` — đòi hỏi cấp credential lúc claim, lưu NVS, cấu hình ACL broker. Đối soát 1.2, 8.2, 8.9, 12.6.
 
-##### Verification Contract — MQTT Topic Routing & QoS Assurance (FR-MQTT-01)
-- **Preconditions:** Gateway đã kết nối Wi-Fi và thiết lập phiên MQTT thành công tới Broker với `CleanSession = 0`.
-- **Stimulus:**
-  1. Backend gửi lệnh xuống `gateway/{id}/device/{dev}/command` (QoS 1).
-  2. Gateway gửi telemetry, batch backfill, command ACK và events lên Broker.
-  3. Mạng bị ngắt đột ngột trong khi Gateway đang gửi hoặc nhận bản tin QoS 1.
-- **Expected:**
-  1. Toàn bộ bản tin truyền thông qua Broker đều nhận PUBACK xác nhận theo chuẩn QoS 1.
-  2. Gateway phản hồi `command_ack` trong $\le 100\text{ms}$ kể từ khi relay chấp hành xong.
-  3. Khi mất kết nối giữa chừng, bản tin chưa nhận PUBACK được gửi lại (retransmitted) ngay sau khi kết nối phục hồi mà không làm mất dữ liệu.
-  4. Topic LWT tự động chuyển sang `offline` trên Broker khi phát hiện kết nối TCP đứt gãy sau khoảng thời gian KeepAlive (30s).
-- **Timing/Tolerance:** Thời gian xử lý lệnh từ Downlink đến ACK Uplink $\le 200\text{ms}$; backfill rate kiểm soát từ 20 đến 50 bản tin/giây.
-- **Prohibited:** Tuyệt đối không dùng QoS 0 cho telemetry/command/batch/events; không sử dụng HTTP polling thay thế MQTT topic.
-- **Tier:** Integration / Protocol Conformance Test (`test_mqtt_protocol.py`).
-- **Operator Instructions:** Sử dụng Wireshark hoặc Mosquitto Sub giám sát toàn bộ luồng topic `gateway/#`, kiểm tra trường QoS flag trong header gói tin MQTT bắt buộc phải bằng 1.
-
-> **Khuyến nghị môi trường Broker (Bảo mật & Ổn định):**
-> - **Triển khai Production:** Sử dụng **Cloud MQTTS Broker** có chứng thực TLS (cổng 8883) như EMQX Serverless hoặc cụm Mosquitto riêng có cấp phát chứng chỉ X.509 bundle và tài khoản xác thực riêng biệt từng Gateway.
-> - **Cảnh báo Broker không mã hóa:** Tuyệt đối không dùng các giao thức MQTT Plaintext qua cổng 1883 không mã hóa trên môi trường mạng công cộng để tránh rủi ro nghe lén và chiếm quyền điều khiển thiết bị trong nhà.
+#### Verification Contract — FR-MQTT-05 (giao thức)
+- **Tier:** host (Jest cho backend parse/serialize; C host test cho parse lệnh phía firmware) — test: missing cho phần firmware.
+- **Expected:** mỗi payload mẫu ở §9.2 được bên nhận chấp nhận; payload thiếu `command_id` hoặc sai kiểu bị từ chối với ACK lỗi; `telemetry` không có `humidity` được backend lưu `humidity = null`, không phải 0 hay 60.
 
 ## 10. Use Cases
 
@@ -2974,13 +2813,14 @@ hoặc LWT:
 |---|---|
 | **Actor** | User |
 | **Precondition** | Gateway mới, chưa có Wi-Fi config |
-| **Main Flow** | 1. User bật Gateway → OLED hiển thị "Setup Mode" |
-| | 2. User dùng điện thoại/laptop kết nối Wi-Fi "SmartClock-Setup" |
+| **Main Flow** | 1. User bật Gateway → OLED hiển thị "Setup Mode" kèm mật khẩu SoftAP riêng của máy |
+| | 2. User kết nối Wi-Fi "SmartClock-Setup" bằng mật khẩu trên OLED (WPA2) |
 | | 3. Trình duyệt tự mở captive portal |
 | | 4. User nhập SSID + Password (timezone tự lấy từ JS) |
 | | 5. Gateway lưu NVS → kết nối Wi-Fi → set timezone → sync NTP |
-| | 6. Gateway nhận config từ Backend qua MQTT topics → sẵn sàng hoạt động |
-| **Postcondition** | Gateway online, hiển thị đúng giờ, đã sync config |
+| | 6. User claim gateway trên Web App bằng IMEI + PIN trên OLED trang 4/4 (§8.2) |
+| | 7. Sau 5 phút STA ổn định, SoftAP tắt (§4.4 WP-08) |
+| **Postcondition** | Gateway online, đúng giờ, thuộc tài khoản của user, chưa có rule/lịch nào (không tự sinh) |
 
 ### UC-02: Thêm thiết bị
 
@@ -2988,10 +2828,11 @@ hoặc LWT:
 |---|---|
 | **Actor** | User |
 | **Precondition** | Gateway đã online |
-| **Main Flow** | 1. User mở Web App → Thiết bị → Thêm mới |
-| | 2. Nhập: device_id, tên, protocol (BLE/MQTT), MAC/topic |
-| | 3. Backend lưu DB → publish device_list mới cho Gateway qua MQTT |
-| | 4. Gateway nhận → cập nhật `device_list.json` → `ble_adapter` hoặc `mqtt_adapter` nạp device mới |
+| **Main Flow** | 1. Cảm biến mới bật nguồn; gateway thấy nó, ghi vào bảng discovered, publish `ble/discovered` (§4.5 BA-02). Số đo của nó **chưa** vào rule |
+| | 2. User mở Web App → Thiết bị → mục "Cảm biến phát hiện" → Thêm (hoặc nhập tay device_id, tên, MAC) |
+| | 3. Backend lưu DB → publish `config/schedule` có `ble_sensors` mới |
+| | 4. Gateway lưu danh sách vào storage (BA-01) → số đo bắt đầu vào rule engine |
+| **Trạng thái** | `[deviation]` — hiện backend tự tạo Device từ mọi telemetry lạ (đối soát 10.1) |
 | **Postcondition** | Thiết bị xuất hiện trên Gateway, bắt đầu đọc telemetry |
 
 ### UC-03: Tạo automation rule
@@ -3001,7 +2842,7 @@ hoặc LWT:
 | **Actor** | User |
 | **Precondition** | Có ít nhất 1 sensor + 1 actuator đã đăng ký |
 | **Main Flow** | 1. User mở Web App → Automation → Thêm rule |
-| | 2. Nhập: IF sensor_01 > 30°C THEN fan_01 = ON |
+| | 2. Nhập: IF sensor_01 **nhiệt độ** > 30°C THEN relay_1 = ON |
 | | 3. Backend lưu DB → push config mới cho Gateway |
 | | 4. Gateway nhận → `rule_engine_reload_rules()` |
 | | 5. Sensor báo 31°C → Rule Engine match → post EVT_RULE_ACTION_REQUEST |
@@ -3032,7 +2873,7 @@ hoặc LWT:
 | **Trigger** | Mất Internet |
 | **Main Flow** | 1. Wi-Fi Provisioning post EVT_WIFI_LOST, MQTT Adapter post EVT_MQTT_DISCONNECTED |
 | | 2. uplink_task chuyển sang cơ chế Store-and-Forward sang thẻ nhớ SD |
-| | 3. RTC giữ giờ chính xác (DS3231 pin backup) |
+| | 3. RTC giữ giờ (DS3231 nếu có; không có DS3231 thì giờ hệ thống tiếp tục chạy nếu đã đồng bộ trước đó) |
 | | 4. Scheduler vẫn chạy: poll 5s, trigger automation/alarm đúng giờ |
 | | 5. Rule Engine vẫn đánh giá telemetry BLE (BLE không cần Internet) |
 | | 6. Dữ liệu sự kiện và telemetry ghi đệm vào thẻ nhớ SD (`sync_queue.bin`) |
@@ -3046,27 +2887,26 @@ hoặc LWT:
 | **Precondition** | Gateway offline, có event log và telemetry trong `sync_queue.bin` |
 | **Trigger** | Wi-Fi kết nối lại |
 | **Main Flow** | 1. wifi_provisioning post EVT_WIFI_CONNECTED |
-| | 2. rtc: sync NTP (Smooth Slew) → ghi lại DS3231 |
-| | 3. mqtt_adapter kết nối lại Broker (Exponential Backoff), post EVT_MQTT_CONNECTED |
+| | 2. rtc: NTP đồng bộ khi có mạng (§4.2 RTC-05) → ghi lại DS3231 |
+| | 3. mqtt_adapter kết nối lại Broker (thử mỗi ~10 s), post EVT_MQTT_CONNECTED; gửi lại cấu hình sửa tại chỗ chưa đồng bộ (MA-06) |
 | | 4. Tiến trình đồng bộ bù (Backfill): |
 | | &nbsp;&nbsp;&nbsp;&nbsp;a. Backend publish cấu hình mới qua MQTT Downlink (`gateway/{id}/config/#`) |
-| | &nbsp;&nbsp;&nbsp;&nbsp;b. Gateway nạp cấu hình mới qua storage LittleFS (Atomic Write) |
+| | &nbsp;&nbsp;&nbsp;&nbsp;b. Gateway áp dụng nếu `updated_at` mới hơn (CS-03), lưu A/B (§4.3) |
 | | &nbsp;&nbsp;&nbsp;&nbsp;c. uplink_task đọc `sync_queue.bin` publish bù telemetry/events theo batch (tối đa 50 rec/s) |
 | | &nbsp;&nbsp;&nbsp;&nbsp;d. Nhận PUBACK từ Broker → cập nhật read_offset |
 | | 5. rule_engine + scheduler tự reload khi có config mới |
 | **Postcondition** | Config đồng bộ, queue offline đã gửi bù sạch, hệ thống up-to-date |
 
-### UC-07: Force reset Wi-Fi
+### UC-07: Đổi Wi-Fi / reset xưởng
 
 | | |
 |---|---|
 | **Actor** | User |
 | **Precondition** | Gateway đã cấu hình Wi-Fi |
 | **Trigger** | User giữ nút reset > 5 giây |
-| **Main Flow** | 1. GPIO ISR detect giữ nút > 5s |
-| | 2. `wifi_provisioning_force_reset()` |
-| | 3. Xóa NVS "wifi_cfg" |
-| | 4. Bật lại SoftAP "SmartClock-Setup" |
+| **Main Flow** | 1. Nút BOOT giữ ≥ 5 s khi không có chuông |
+| | 2. Đổi Wi-Fi: giữ nút GPIO 7 ≥ 3 s → SoftAP mở 10 phút, cấu hình giữ nguyên (WP-11). Bán/cho lại máy: giữ BOOT ≥ 5 s → reset xưởng (WP-07) |
+| | 3. Reboot; SoftAP "SmartClock-Setup" bật với mật khẩu riêng của máy |
 | | 5. User cấu hình lại (UC-01) |
 | **Postcondition** | Gateway ở trạng thái setup |
 
@@ -3078,14 +2918,14 @@ hoặc LWT:
 
 | Lỗi | Phát hiện bởi | Xử lý | Hậu quả |
 |---|---|---|---|
-| BLE sensor mất kết nối / đọc timeout | `ble_scan_task` | Post event với `valid=false` | Rule engine giữ safe-default |
-| MQTT broker mất kết nối | esp-mqtt stack | Post `EVT_MQTT_DISCONNECTED`, Exponential Backoff | MQTT device không điều khiển được, BLE device vẫn OK |
+| Cảm biến BLE im > 60 s | `ble_adapter` (BA-04) | Post `EVT_DEVICE_OFFLINE_ALERT` | Sưởi và máy hút ẩm của nó TẮT (§4.10 RC-08/09). `[deviation]` |
+| MQTT broker mất kết nối | esp-mqtt stack | Post `EVT_MQTT_DISCONNECTED`, thử lại ~10 s | Mất điều khiển từ cloud; mọi chức năng tại chỗ vẫn chạy |
 | Wi-Fi mất | esp_wifi stack | Post `EVT_WIFI_LOST` | Chuyển sang offline mode, telemetry vào SD queue |
 | Event queue đầy | `event_bus_post()` | Log WARN, trả pdFALSE, tự do giải phóng payload | Không rò rỉ RAM; cần rà soát non-blocking handler |
 | malloc thất bại | Mỗi module tự kiểm tra | Log ERROR, skip lần này | Có thể mất 1 chu kỳ xử lý |
-| LittleFS mount fail | `storage_init()` | Log ERROR, tự format phục hồi partition | Schedule/rule nạp mặc định safe-default |
-| DS3231 I2C fail | `rtc_init()` | Log ERROR, rtc_is_valid() = false | Tạm dừng scheduler theo giờ tới khi có NTP |
-| NTP sync fail | `rtc_sync_from_ntp_and_save()` | Log WARN, giữ giờ DS3231 cũ | Giờ có thể lệch vài giây |
+| SPIFFS mount fail | `storage_init()` | Log ERROR, format, mount lại | Không có rule/lịch (**không** nạp rule mặc định, §4.7 RE-01) cho tới khi cloud gửi lại |
+| DS3231 vắng mặt / mất giờ | `app_rtc_init()` | Log WARN, `rtc_is_valid() = false` (**không** gán giờ giả, RTC-02) | Tạm dừng lịch/báo thức tới khi có NTP |
+| NTP sync fail | `app_rtc_sync_from_ntp_and_save()` | Log WARN, giữ giờ hiện có, thử lại lần sau | Giờ có thể lệch vài giây |
 | Broker / Backend không phản hồi | `uplink_task` | Chuyển dữ liệu vào Store-and-Forward queue trên SD | Gateway chạy bình thường, không mất dữ liệu |
 
 ### 11.2 Safe-default Pattern & Ma Trận Ngắt An Toàn Cơ Cấu Chấp Hành
@@ -3096,13 +2936,14 @@ Cảm biến mất tín hiệu / Hỏng (valid = false hoặc Timeout > 60s)
     ├── Rule Engine: NGỪNG đánh giá các luật tự động liên quan
     │
     ├── RELAY_2 (Máy sưởi nhiệt / Hazard):
-    │     └── BẮT BUỘC NGẮT CƯỠNG CHẾ (OFF) NGAY LẬP TỨC (0ms)
+    │     └── TẮT trong ≤ 1 s (RC-08)
     │         (Không cho phép duy trì trạng thái cũ, cố định timeout 60s, TUYỆT ĐỐI KHÔNG nới lỏng 180s cho tải nhiệt)
     │
-    ├── RELAY_1 (Quạt làm mát / Fan):
-    │     └── Giữ trạng thái ON nếu trước đó nhiệt độ cao, hoặc duy trì tốc độ an toàn
+    ├── RELAY_1 (Quạt làm mát / Fan): giữ nguyên, chịu max-ON 4 h
     │
-    ├── RELAY_3 (Máy hút ẩm / Compressor): TẮT an toàn (OFF) và khóa Dwell Time 180s
+    ├── RELAY_3 (Máy hút ẩm / Compressor): TẮT (Q7), dwell 180 s áp dụng — [deviation], RC-09
+    │
+    ├── RELAY_4: giữ nguyên
     │
     └── Hiển thị cảnh báo lên màn hình OLED & Báo động Web Dashboard
 ```
@@ -3111,7 +2952,7 @@ Cảm biến mất tín hiệu / Hỏng (valid = false hoặc Timeout > 60s)
 
 | Task | Watchdog Mechanism | Chu kỳ nhịp tim | Timeout | Hành vi xử lý khi phát hiện Task bị treo |
 |---|---|:---:|:---:|---|
-| `supervisor_task` | Hardware TWDT (Core 0) | 1000ms | 15s | Phần cứng ESP32-S3 tự động reboot khi supervisor bị kẹt |
+| `supervisor_task` | Hardware TWDT (SUP-03, `[deviation]`) | 1000ms | 30s | TWDT reboot chip khi supervisor bị kẹt |
 | `event_dispatcher_task` | Heartbeat bit 0 | ≤ 1000ms | 15s | Ghi chẩn đoán vào RTC Slow Memory → `esp_restart()` |
 | `ble_scan_task` | Heartbeat bit 1 | 1000ms | 15s | Ghi chẩn đoán vào RTC Slow Memory → `esp_restart()` |
 | `uplink_task` | Heartbeat bit 2 | 1000ms | 15s | Tự kết nối lại Wi-Fi/MQTT; nếu task kẹt loop → Reset an toàn |
@@ -3123,7 +2964,7 @@ Cảm biến mất tín hiệu / Hỏng (valid = false hoặc Timeout > 60s)
 > **Quy chuẩn thời gian khôi phục an toàn (M17):**
 > - Ngưỡng phát hiện task treo: **15 giây** (Chu kỳ kiểm tra 1000ms của `supervisor_task`).
 > - Khi phát hiện treo, thông tin chẩn đoán (Task ID, Tên task, Free Heap, Uptime) được lưu vào **RTC Slow Memory** (không bị mất qua software reset).
-> - Chân relay kích hoạt `gpio_hold_en()` để không chattering tải.
+> - **Không** dùng `gpio_hold_en()` cho relay. (v1.0 yêu cầu giữ trạng thái relay qua reset; điều này mâu thuẫn với RC-12/BOOT-01: sưởi có thể vẫn BẬT trong lúc firmware khởi động hoặc treo. Đã xoá — đối soát 11.3.)
 > - Thời gian khởi động lại chip ESP32-S3 đến khi nạp lại trạng thái: **~2.5 giây**.
 > - Sau khi boot, firmware in báo cáo sự cố từ RTC Slow Memory ra serial console.
 
@@ -3132,7 +2973,7 @@ Cảm biến mất tín hiệu / Hỏng (valid = false hoặc Timeout > 60s)
    - Không nhận được gói tin quảng bá (Advertisement Beacon) của cảm biến trong **60 giây liên tiếp**. Đối với cảm biến gán cho tải nhiệt (Máy sưởi Relay 2), ngưỡng timeout **cố định 60 giây**, tuyệt đối không nới lỏng lên 180s.
    - Gateway tự động đánh dấu `is_online = false`, phát `EVT_DEVICE_OFFLINE_ALERT` mang payload `device_alert_t` (chứa `device_id` và `last_seen_monotonic_us`), đồng thời chuyển trạng thái telemetry sang `valid = false`.
    - Cả `relay_controller` và `rule_engine` đồng thời xử lý sự kiện offline:
-     + `relay_controller`: Cưỡng chế ngắt tức thì (0ms) Relay 2 (Máy sưởi) về mức LOW để triệt tiêu nguy cơ hỏa hoạn do quá nhiệt cục bộ.
+     + `relay_controller`: Cưỡng chế ngắt (≤ 1 s, RC-08) Relay 2 (Máy sưởi) về mức LOW để triệt tiêu nguy cơ hỏa hoạn do quá nhiệt cục bộ.
      + `rule_engine`: Khóa luật điều khiển liên quan (Lockout) trong 300 giây cho đến khi cảm biến hồi phục telemetry hợp lệ.
 2. **Nhiễu sóng 2.4GHz / Xung đột Wi-Fi & Bluetooth (RF Coexistence):**
    - ESP32-S3 sử dụng chung 1 khối vô tuyến 2.4 GHz. Khi Wi-Fi truyền tải nặng (vd: upload sync queue), tính năng **Software Coexistence** (`CONFIG_SW_COEXIST_ENABLE=y`) tự động phân chia thời gian (TDM).
@@ -3144,12 +2985,12 @@ Cảm biến mất tín hiệu / Hỏng (valid = false hoặc Timeout > 60s)
 ### 11.5 Xử lý lỗi thẻ nhớ SD & Điều kiện xấu
 1. **Thẻ nhớ bị rút nóng hoặc chưa cắm khi boot:**
    - Hệ thống tự động chuyển sang chế độ **RAM Buffer Fallback** (lưu tối đa 50 bản tin telemetry mới nhất).
-   - Định kỳ 10 giây một lần, `sd_log_task` thử gọi `esp_vfs_fat_sdspi_mount` để tự nhận lại thẻ khi người dùng cắm vào mà không cần reboot.
+   - Định kỳ 20 giây một lần, `sd_log_task` thử gọi `esp_vfs_fat_sdspi_mount` để tự nhận lại thẻ khi người dùng cắm vào mà không cần reboot.
 2. **Thẻ nhớ đầy bộ nhớ (Disk Full):**
    - Trước mỗi lần ghi file, kiểm tra dung lượng trống qua `f_getfree`.
    - Nếu dung lượng trống < 50MB: Kích hoạt chính sách tự động xóa (FIFO purge) các file telemetry cũ nhất trong `/sdcard/data/telemetry/`, giữ lại tối thiểu 10% dung lượng trống.
 3. **Mất nguồn điện đột ngột (Power Loss Protection):**
-   - Mọi thao tác ghi telemetry và sync queue đều gọi `f_sync()` theo batch (mỗi 10 bản tin hoặc 5s), đảm bảo bảng FAT luôn toàn vẹn sau khi có điện trở lại.
+   - `fsync` theo batch (mỗi 10 bản tin hoặc 5 s) — §4.11 SD-06, `[deviation]`.
 
 ---
 
@@ -3157,60 +2998,64 @@ Cảm biến mất tín hiệu / Hỏng (valid = false hoặc Timeout > 60s)
 
 ### 12.1 Hiệu năng
 
-| Yêu cầu | Chỉ tiêu | Ghi chú |
-|---|---|---|
-| Rule Engine latency | < 50ms từ lúc nhận telemetry tới lúc post action | Đo trên ESP32-S3 240MHz (160MHz nominal) |
-| Scheduler accuracy | ± 5 giây so với RTC | Poll mỗi 5s |
-| BLE scan interval | 10 giây (giữa các vòng poll) | Mỗi device mất 0.5–3s. Với > 3 device, vòng poll > 10s — xem §4.5.4 |
-| OLED refresh rate | 1 FPS (clock screen) | Đủ cho hiển thị đồng hồ |
-| Cloud sync time | < 5 giây/lần (trên mạng ổn định) | Timeout 10s nếu Backend chậm |
-| Boot time | < 5 giây từ power-on tới operational | Không bao gồm Wi-Fi connect |
+v1.0 viết cho một thiết kế cũ (poll BLE GATT 10 s, 240 MHz, queue 20 slot). Bảng dưới là chỉ tiêu v1.1; số nào chưa đo ghi rõ.
+
+| Yêu cầu | Chỉ tiêu | Cách đo | Trạng thái |
+|---|---|---|---|
+| Telemetry → lệnh relay | ≤ 100 ms | timestamp log BLE và log relay | chưa đo |
+| Lệnh TẮT relay | ≤ 50 ms từ khi nhận lệnh (RC-02) | host test + log | chưa đo |
+| Scheduler | ≤ 5 s sau đầu phút | log scheduler | `[implemented]` theo thiết kế (poll 5 s) |
+| BLE | quét thụ động liên tục, 30 % duty | cấu hình | `[implemented]` |
+| Đồng hồ hiện sau cấp điện | ≤ 1.5 s (BOOT-02) | log `[BOOT]` | chưa đo |
+| CPU | 160 MHz | sdkconfig | `[implemented]` |
 
 ### 12.2 Tài nguyên
 
-| Module | RAM ước tính | Ghi chú |
-|---|---|---|
-| Wi-Fi + MQTT stack | ~40-60 KB | Dùng chung buffer |
-| BLE NimBLE stack | ~30-40 KB | Có thể tắt khi không scan |
-| OLED buffer (u8g2) | ~4-8 KB | Tùy độ phân giải |
-| Rule Engine + Scheduler | ~5-10 KB | Tùy số lượng rule |
-| Event bus queue | ~1 KB | 20 slot × ~48 bytes |
-| FreeRTOS task stacks | ~28 KB | 7 tasks × ~4096 bytes (watchdog mask 0x7F) |
-| **Tổng ước tính** | **~115-155 KB** | ESP32-S3 có ~512 KB SRAM nội bộ |
+Không dùng ước tính. Chỉ tiêu đo được qua `health` (§9.2):
+
+| Chỉ tiêu | Ngưỡng |
+|---|---|
+| `free_heap` sau 7 ngày chạy liên tục | không giảm quá 10 % so với giờ thứ nhất |
+| `largest_free_block` | ≥ 16 KB mọi lúc (TLS cần khối liền) |
+| Kích thước app | ≤ 90 % phân vùng 2 MB (hiện 1.53 MB ≈ 73 %) |
+
+PSRAM: `CONFIG_SPIRAM` **không bật**; firmware chỉ dùng SRAM nội. `[hw-check]` module có PSRAM hay không (N16R8 = có).
 
 ### 12.3 Độ tin cậy
 
 | Yêu cầu | Chỉ tiêu |
 |---|---|
-| Uptime | Chạy liên tục 24/7 (có task watchdog) |
-| Data persistence | Schedule/device list survive reboot (SPIFFS /storage), offline sync queue (MicroSD), Wi-Fi creds (NVS) |
-| Clock accuracy | ± 2 phút/tháng (DS3231), hiệu chỉnh mỗi lần có NTP |
-| Offline operation | Vô hạn thời gian (giới hạn bởi MicroSD dung lượng 50.000 records cho sync_queue.bin) |
+| Chạy liên tục | 24/7; mọi reset bất thường được ghi lý do (SUP-04) |
+| Cấu hình sống qua mất điện | Rule, lịch, cảm biến: A/B + CRC trên SPIFFS (§4.3); Wi-Fi, API key, PIN: NVS |
+| Giờ | Có DS3231: lệch ≤ 2 s/ngày; NTP chỉnh lại mỗi 24 h khi có mạng (RTC-05) |
+| Offline | Mọi chức năng tại chỗ chạy vô hạn; backfill tối đa 50 000 bản ghi (SD-02) |
 
-### 12.4 Bảo mật (Should-have)
+### 12.4 Bảo mật (Must)
 
 | Yêu cầu | Mô tả | Ghi chú |
 |---|---|---|
-| MQTT TLS & Auth | Encrypt traffic gateway ↔ broker (HiveMQ Cloud port 8883) | Cấu hình `esp_mqtt_client_config_t`, kết nối bằng Client ID + Username/Password. Xem FR-SEC-01 |
-| API Authentication | Backend Express dùng JWT (cookie/memory), CORS siết chặt | Xem §12.4.1 |
-| Local REST Auth | Gateway API (rơ-le qua LAN) bảo vệ bằng API Key / Basic Auth | Xem FR-SEC-02 |
+| MQTT TLS & Auth | TLS gateway ↔ EMQX Cloud (8883), user/password | `[implemented]`; credential **dùng chung** mọi gateway — riêng từng gateway: `[deferred]` (§9.3) |
+| API Authentication | JWT, mặc định đóng, kiểm tra chủ sở hữu, CORS đúng origin | BE-05, BE-06 `[implemented]`; BE-12 `[deviation]` |
+| Local REST Auth | API key cho mọi thao tác ghi; PIN không lộ qua GET (CFG-03) | `[implemented]` / PIN: `[deviation]` |
+| SoftAP | WPA2, mật khẩu riêng từng máy, tắt khi STA ổn định | `[deviation]` — WP-02, WP-08 |
+| Nguồn số đo BLE | Chỉ cảm biến đã đăng ký; không chống được giả MAC chủ đích (§4.5.1) | `[deviation]` — BA-02 |
 | Wi-Fi WPA2 | STA mode dùng WPA2 (không WEP/open) | ESP-IDF mặc định hỗ trợ |
-| NVS encryption | Encrypt Wi-Fi password trong NVS | ⚠️ Xem §12.4.2 — rủi ro cao |
+| NVS encryption | Mã hoá NVS | `[deferred]` — §12.4.2 |
 
 #### 12.4.1 Phác thảo luồng Authentication & Verification Contracts
 
 Hệ thống bảo mật ở 3 cấp độ: Backend API, MQTT Broker, và ESP32 Local API.
 
 **1. Backend Express / Web App (JWT, CORS, BOLA & Salted Password):**
-- **JWT & Khóa ký:** Web App login thành công nhận JWT. Nghiêm cấm sử dụng fallback default secret trong môi trường Production (`NODE_ENV === 'production'`).
+- **JWT & Khóa ký:** thiếu `JWT_SECRET` → server không khởi động, ở mọi môi trường (BE-05). `[implemented]` — Đợt 1.
 - **Băm mật khẩu (Salted Password Hashing):** Sử dụng thuật toán băm muối an toàn `scrypt` (`crypto.scryptSync(password, salt, 64)`) kèm so sánh thời gian hằng số `crypto.timingSafeEqual()`, triệt tiêu lỗ hổng lưu mật khẩu dạng plaintext và Timing Attack.
-- **Kiểm soát quyền sở hữu (BOLA / IDOR Protection):** Mọi request quản lý Gateway, Device, Schedule, Rule đều kiểm tra `gateway.userId === req.user.id`, ngăn ngừa triệt để người dùng truy cập trái phép thiết bị của người dùng khác.
-- **CORS:** Middleware Backend chỉ cho phép các origins hợp lệ của Web App, nghiêm cấm wildcard `*`.
+- **Kiểm soát quyền sở hữu (BOLA / IDOR Protection):** Mọi request quản lý Gateway, Device, Schedule, Rule đều kiểm tra `gateway.userId === req.user.id`, `[implemented]` — Đợt 1 (BE-06), trả 404. Ngăn người dùng truy cập trái phép thiết bị của người dùng khác.
+- **CORS:** chỉ origin trong `ALLOWED_ORIGIN` (BE-12). `[deviation]` — hiện phản chiếu mọi origin khi thiếu biến, và luôn cho `*.github.io` (`app.js:34–39`).
 - **Authorization:** Tất cả các endpoint `/api/v1/...` (ngoại trừ auth/public) đều yêu cầu header `Authorization: Bearer <token>`.
 
 **2. MQTT Gateway (MQTTS & Credentials):**
 - **Broker:** Sử dụng Cloud MQTTS Broker hỗ trợ TLS 1.2/1.3 (như EMQX Serverless / HiveMQ Cloud / Mosquitto TLS) qua port 8883. Tuyệt đối không dùng broker unencrypted qua port 1883 trên môi trường Internet.
-- **Authentication:** Gateway bắt buộc cung cấp **Client ID**, **Username** và **Password** khi gửi gói `CONNECT`, xác thực chứng chỉ Root CA qua `esp_crt_bundle_attach`. Không cho phép Anonymous connection.
+- **Authentication:** Client ID + username/password, xác thực server bằng `esp_crt_bundle_attach`. Không anonymous. `[implemented]`. Tài khoản dùng chung mọi gateway là rủi ro đã biết (§9.3).
 
 **3. Local REST trên ESP32 (LAN Protection & Anti-Timing Attack):**
 - Ngăn chặn kẻ tấn công trên cùng mạng LAN tự ý gửi request điều khiển rơ-le hoặc đọc trộm danh sách SSID Wi-Fi đã lưu.
@@ -3241,9 +3086,25 @@ Hệ thống bảo mật ở 3 cấp độ: Backend API, MQTT Broker, và ESP32 
   2. Yêu cầu 3 trả về HTTP 200 OK, rơ-le chuyển trạng thái thành công.
 - **Operator Instructions:**
   1. Kết nối PC vào cùng mạng Wi-Fi với Gateway. Lấy IP Gateway (VD: `192.168.1.199`).
-  2. Gửi lệnh cURL: `curl -s -o /dev/null -w "%{http_code}" -X POST http://192.168.1.199/api/relay -d '{"channel":1,"state":true}'`. Xác nhận in ra `401`. Rơ-le không đóng.
+  2. Gửi lệnh cURL: `curl -s -o /dev/null -w "%{http_code}" -X POST http://192.168.1.199/api/relay -d '{"target":"relay_1","command":"ON"}'`. Xác nhận in ra `401`. Rơ-le không đóng.
   3. Gửi lệnh cURL: `curl -s -o /dev/null -w "%{http_code}" -X GET http://192.168.1.199/api/wifi/saved`. Xác nhận in ra `401`.
-  4. Gửi lệnh cURL: `curl -s -o /dev/null -w "%{http_code}" -X POST http://192.168.1.199/api/relay -H 'X-API-Key: <SECRET>' -d '{"channel":1,"state":true}'`. Xác nhận in ra `200`. Rơ-le 1 đóng tiếp điểm thành công.
+  4. Gửi lệnh cURL: `curl -s -o /dev/null -w "%{http_code}" -X POST http://192.168.1.199/api/relay -H 'X-API-Key: <SECRET>' -d '{"target":"relay_1","command":"ON"}'`. Xác nhận in ra `200`. Rơ-le 1 đóng tiếp điểm thành công.
+
+**Verification Contract — FR-SEC-03: Chủ sở hữu và mặc định đóng (BE-05, BE-06, BE-08, BE-12)**
+- **Tier:** host — Jest, `website/backend/tests/dot1_backend.test.js` — bước 1–4 có test và PASS (13/12/2026); bước 5 (CORS, BE-12): test: missing
+- **Preconditions:** user A sở hữu gateway G; user B đăng nhập.
+- **Stimulus / Expected:**
+  1. B gọi GET/POST/PUT/DELETE trên `/gateways/G/{devices,schedules,rules,events}`, `/gateways/G/devices/X/telemetry`, `/gateways/G/devices/X/command` → **404**, DB không đổi, không có publish MQTT.
+  2. A gọi cùng các route → 2xx.
+  3. Khởi động app không có `JWT_SECRET` → process thoát với lỗi.
+  4. `POST /gateways/register-claim` → 404.
+  5. Request có `Origin: https://evil.github.io` → không có header `Access-Control-Allow-Origin`.
+- **Prohibited:** bất kỳ route nào có `gateway_id` trả dữ liệu của gateway không thuộc user.
+
+**Verification Contract — FR-SEC-04: PIN không lộ (CFG-03, MA-05)**
+- **Tier:** manual
+- **Stimulus:** từ máy tính trong LAN: `curl http://<ip>/api/status`; rồi thêm `-H "X-API-Key: <key>"`.
+- **Expected:** lần một không có `claim_pin`; lần hai có. OLED trang 4/4 vẫn hiện PIN.
 
 #### 12.4.2 NVS Encryption — Cảnh báo độ phức tạp
 
@@ -3272,9 +3133,12 @@ Hệ thống bảo mật ở 3 cấp độ: Backend API, MQTT Broker, và ESP32 
 |---|---|
 | **MCU** | Espressif **ESP32-S3** (Dual-Core Xtensa LX7 @ 160MHz) |
 | **Flash** | **16 MB Quad/Octal SPI Flash** (Bố cục phân vùng theo `partitions.csv`) |
-| **SRAM / PSRAM** | 512 KB internal SRAM + **8 MB Embedded PSRAM** |
-| **OLED** | SSD1327 128×128 (Giao tiếp I2C địa chỉ `0x3C`, 4-bit Grayscale) |
-| **RTC** | DS3231 (I2C địa chỉ `0x68`, pin CR2032 backup, lưu UTC chuẩn) |
+| **SRAM / PSRAM** | 512 KB SRAM nội; PSRAM không dùng (`CONFIG_SPIRAM` tắt) — `[hw-check]` module có PSRAM hay không |
+| **OLED** | SSD1327 128×128 (I2C `0x3C`, 4-bit grayscale) |
+| **Relay** | Module 4 kênh **active-HIGH** (RC-13, `[hw-check]`) |
+| **Buzzer** | Active, GPIO 5, active-LOW |
+| **Console** | USB Serial/JTAG native (`/dev/ttyACM0`) |
+| **RTC** | DS3231 **tuỳ chọn** (I2C `0x68`, pin CR2032) |
 | **BLE** | **Bluetooth 5.0 LE** (Apache NimBLE stack, chế độ Passive Central Observer) |
 | **Wi-Fi** | 802.11 b/g/n 2.4 GHz (Station + SoftAP Captive Portal) |
 | **Radio RF** | **Dùng chung 1 transceiver RF 2.4 GHz** cho cả Wi-Fi và BLE (Software Coexistence) |
@@ -3282,29 +3146,29 @@ Hệ thống bảo mật ở 3 cấp độ: Backend API, MQTT Broker, và ESP32 
 
 | Ràng buộc | Mô tả |
 |---|---|
-| Framework | ESP-IDF v5.x (C thuần, không Arduino) |
+| Framework | ESP-IDF **v5.3.1** (C thuần, không Arduino) |
 | RTOS | FreeRTOS (đi kèm ESP-IDF) |
 | BLE stack | NimBLE (nhẹ hơn Bluedroid ~100KB RAM) |
 | JSON parser | cJSON (component "json" có sẵn ESP-IDF) |
-| Filesystem | LittleFS (tương thích SPIFFS partition) |
+| Filesystem | SPIFFS (cấu hình, A/B + CRC — Q4), FATFS (thẻ SD) |
 
 ### 13.3 Giả định & Lưu ý phần cứng
 
 1. **Mạng Wi-Fi gia đình** — băng thông đủ cho MQTT (QoS 1) và NTP, không sử dụng HTTP polling sync.
-2. **Số lượng thiết bị nhỏ** — tối đa 16 BLE sensor + 16 MQTT device, tối đa 32 rule, tối đa 50 schedule entries.
-3. **Backend luôn sẵn sàng** khi có Internet — khi backend mất kết nối, hệ thống chuyển sang Store-and-Forward sang thẻ SD.
+2. **Giới hạn** — 16 cảm biến BLE, 16 rule, 16 lịch (theo code; backend phải kiểm tra cùng giới hạn — BE-11). Thiết bị MQTT: `[deferred]`.
+3. **Backend có thể vắng mặt bất cứ lúc nào**, kể cả khi có Internet (Render free ngủ khi không có HTTP). Gateway không được phụ thuộc vào backend cho bất kỳ chức năng tại chỗ nào; backend phải chịu được việc ngủ (BE-10).
 4. **Một gateway / một user** — không hỗ trợ multi-user cho cùng 1 gateway (trừ khi mở rộng).
 5. **BLE Sensor Peripheral (Passive Central Observer):**
    - Gateway thu thập dữ liệu hoàn toàn bằng hình thức **Passive Advertisement Scanning**, không thực hiện kết nối BLE GATT (GATT Connection-less).
-   - Hỗ trợ giải mã các chuẩn Beacon phổ biến: **BTHome V2** (UUID `0xFCD2`), **Xiaomi Mijia V2** (UUID `0xFE95`, hỗ trợ giải mã AES-128 CCM qua bindkey 16 bytes) và **Bluetooth SIG Environmental Sensing** (UUID `0x181A`).
+   - Định dạng hỗ trợ: §4.5.2 (0x181A, BTHome v2 không mã hoá, `TEMP:`). Mijia và BTHome mã hoá: `[deferred]`.
    - Tuyệt đối không gửi lệnh ghi GATT (GATT write) tới thiết bị BLE.
 6. **Màn hình OLED:**
    - Thiết kế chuẩn dùng **OLED SSD1327 128x128 4-bit grayscale**.
-   - Nếu thay bằng **OLED SSD1306 128x64 đơn sắc**, cần điều chỉnh lại layout 3 màn hình và đổi driver render tương ứng.
-7. **Timezone không đổi** sau khi setup — nếu muốn đổi phải force reset.
+   - Thay OLED khác cần viết lại driver và layout 4 trang.
+7. **Múi giờ đổi được** từ cloud (`timezone` trong `config/schedule`), chỉ nhận giá trị trong bảng §4.2.3.
 8. **BLE/WiFi đồng thời chấp nhận miss** — khi WiFi bận (gửi bù MQTT batch), BLE scan có thể miss 1–2 chu kỳ quảng bá; hệ thống dùng safe-default, không gây lỗi logic.
-9. **Heap fragmentation không đáng kể** trong thời gian demo — với payload đồng nhất (~40–68 bytes) và tần suất malloc/free thấp (~8640 lần/ngày), fragmentation cần tuần/tháng mới thành vấn đề.
-10. **LittleFS thread-safe** — `esp_vfs_littlefs` trong ESP-IDF tích hợp mutex tại VFS layer; kết hợp event bus ordering (ghi xong → post event → handler đọc) đảm bảo an toàn đa luồng.
+9. **Phân mảnh heap** — thiết bị chạy 24/7 thật, không phải demo. Không giả định; đo `largest_free_block` qua `health` trong ≥ 7 ngày (§12.2).
+10. **Truy cập file cấu hình** chỉ qua `storage_save/load` (ST-05), có mutex riêng; không module nào mở file cấu hình trực tiếp.
 
 ---
 
@@ -3316,79 +3180,86 @@ Bảng tiêu chí nghiệm thu dưới đây map từng tính năng Must-have (M
 
 ### 14.2 Bảng nghiệm thu Must-have
 
+> Các dòng M/S là **tiêu chí nghiệm thu** (kịch bản), không phải yêu cầu; trạng thái của chúng là trạng thái của các yêu cầu được trỏ tới (RC-, BA-, BE-…). Kết quả từng lần chạy ghi ở `testing/test-plan.yaml`, không ghi trong FSD.
+
 | ID | Tính năng | UC liên quan | Tiêu chí Pass | Tiêu chí Fail |
 |---|---|---|---|---|
 | M01 | Hiển thị giờ, ngày, nhiệt độ trên OLED | UC-01 | OLED hiển thị đúng giờ hiện tại (± 5s so với NTP), ngày, nhiệt độ đọc từ sensor. Tự cập nhật mỗi giây | Giờ sai > 1 phút, hoặc OLED trống/không phản hồi sau boot |
-| M02 | Quét & Đọc Telemetry BLE Sensor | UC-02, UC-03 | Gateway quét thụ động (Passive Advertisement Scan), bóc tách dữ liệu nhiệt ẩm Service 0x181A từ ≥ 1 BLE sensor đã đăng ký. Hiển thị thông số lên màn hình OLED & Web App | Không nhận được beacon BLE sau 60 giây, hoặc giá trị `valid` luôn false |
+| M02 | Quét & Đọc Telemetry BLE Sensor | UC-02, UC-03 | Gateway quét thụ động (Passive Advertisement Scan), bóc tách nhiệt ẩm từ ≥ 1 BLE sensor **đã đăng ký**; cảm biến chưa đăng ký không ảnh hưởng rule (BA-02). Hiển thị lên OLED & Web App | Không nhận được beacon sau 60 s; `valid` luôn false; **cảm biến lạ điều khiển được relay**; độ ẩm hiển thị khi cảm biến không đo độ ẩm |
 | M03 | Điều khiển cơ cấu chấp hành Relay nội bộ & Phản hồi ACK | UC-02, UC-03 | Gateway nhận lệnh từ Web App/MQTT hoặc Rule Engine, điều khiển bật/tắt đúng kênh Relay vật lý (GPIO 15..18), tuân thủ khóa liên động an toàn và gửi phản hồi ACK thành công | Lệnh điều khiển không làm đổi trạng thái Relay, hoặc vi phạm khóa liên động giữa Quạt và Sưởi |
 | M04 | Rule Engine: IF condition THEN action | UC-03 | Tạo rule "IF sensor_01 > 30 THEN fan_01 = ON" trên Web. Khi sensor báo 31°C → quạt bật trong < 5s. Khi sensor báo 29°C → quạt không bật (hoặc tắt nếu có rule ngược) | Rule không trigger khi điều kiện thỏa, hoặc trigger sai (false positive) |
 | M05 | Local Scheduler: automation/alarm theo giờ | UC-04 | Tạo schedule "17:30 bật đèn" trên Web. Đến 17:30 → đèn bật tự động (± 5s). Tạo alarm "06:30" → đến 06:30 buzzer kêu | Schedule không trigger đúng giờ (sai > 10s), hoặc trigger trùng (bắn 2 lần cùng phút) |
 | M06 | Offline-first: hoạt động khi mất mạng | UC-05 | Ngắt Internet → scheduler vẫn trigger đúng giờ, rule engine vẫn đánh giá BLE telemetry, event log và telemetry ghi vào thẻ nhớ SD | Hệ thống treo/reboot khi mất mạng, hoặc scheduler ngừng hoạt động |
-| M07 | RTC giữ giờ khi mất điện | UC-05 | Rút điện 5 phút → cắm lại → OLED hiển thị đúng giờ (± 2 phút, không cần NTP) | Giờ reset về epoch 0 hoặc sai > 5 phút sau khi mất điện |
+| M07 | RTC giữ giờ khi mất điện | UC-05 | Có DS3231: rút điện 5 phút, tắt router → OLED đúng giờ (± 2 s). DS3231 mất giờ → OLED `--:--`, không lịch nào chạy (FR-RTC-01) | Giờ sai > 5 s; **hiện một giờ bịa** khi chưa có giờ tin cậy |
 | M08 | Cloud Sync: đồng bộ config + event log | UC-06 | Bật Internet → Gateway tự nhận schedule/device_list mới từ MQTT retained config + push dữ liệu bù từ MicroSD qua `gateway/{id}/telemetry/batch`. Backend nhận đủ dữ liệu | Sync không chạy khi có mạng, hoặc config mới không được apply, hoặc dữ liệu bị mất |
-| M09 | Wi-Fi Provisioning: SoftAP WPA2 + Captive Portal & One-shot RTC | UC-01 | Bật Gateway mới → OLED hiển thị "WI-FI SETUP" với AP "SmartClock-Setup" và mật khẩu "changeme" → kết nối SoftAP WPA2-PSK → captive portal tự mở → nhập SSID/password → Gateway kết nối Wi-Fi thành công, đồng bộ NTP đúng 1 lần vào RTC DS3231, SoftAP vẫn duy trì phát sóng | AP không xuất hiện, sai mật khẩu mặc định "changeme", captive portal không mở, hoặc Wi-Fi connect fail sau khi nhập đúng credentials |
-| M10 | REST API quản lý device, schedule, rule | UC-02, UC-03, UC-04 | Tất cả endpoint CRUD (GET/POST/PUT/DELETE) cho device, schedule, rule hoạt động đúng. Response 200/201 cho success, 4xx cho lỗi client | Endpoint trả 500 cho request hợp lệ, hoặc không trả response |
-| M11 | Web App: CRUD device, schedule, xem trạng thái | UC-02, UC-03, UC-04 | Web App hiển thị danh sách device/schedule/rule. Thêm/sửa/xóa hoạt động. Trạng thái device (online/offline) cập nhật | UI không load, CRUD fail, hoặc trạng thái không đồng bộ với thực tế |
+| M09 | Wi-Fi Provisioning: SoftAP WPA2 mật khẩu riêng máy + Captive Portal | UC-01 | Gateway mới → OLED hiện "WI-FI SETUP", AP "SmartClock-Setup" và mật khẩu riêng của máy → kết nối WPA2 → captive portal mở → nhập SSID/password → kết nối Wi-Fi, NTP đồng bộ; sau 5 phút STA ổn định SoftAP tắt (FR-WIFI-01/02) | AP mở hoặc dùng mật khẩu chung; captive portal không mở; Wi-Fi connect fail với credential đúng |
+| M10 | REST API quản lý device, schedule, rule | UC-02, UC-03, UC-04 | Tất cả endpoint CRUD hoạt động đúng; **user khác nhận 404** trên mọi route của gateway không thuộc mình (FR-SEC-03) | Endpoint trả 500 cho request hợp lệ, hoặc không trả response |
+| M11 | Web App: CRUD device, schedule, xem trạng thái | UC-02, UC-03, UC-04 | Thêm/sửa/xoá trên web → trong ≤ 30 s `rule list`/`schedule list` trên gateway khớp với web; trạng thái online/offline trên web đổi trong ≤ 90 s sau khi rút điện gateway | CRUD lỗi; danh sách trên gateway khác web sau 30 s |
 | M12 | Personal schedule/alarm: CRUD + kêu chuông | UC-04 | Tạo personal_event "14:00 Họp nhóm" với `date: 2026-08-20` trên Web. Đến ngày giờ đó → OLED hiển thị + buzzer (nếu bật). Tạo alarm lặp T2-T6 → trigger đúng các ngày | Personal event không hiển thị trên OLED, hoặc alarm không trigger đúng ngày lặp |
 | M13 | Nút tắt/snooze báo thức tại đồng hồ | UC-04 | Alarm đang kêu → bấm nút → buzzer tắt ngay (< 500ms). Event log ghi nhận "alarm_stopped" | Nút không phản hồi, buzzer không tắt, hoặc event log không ghi |
 | **M14** | **BLE Environmental Sensing & Telemetry Ingestion** | **UC-02, UC-03** | **Gateway quét và giải mã thành công gói tin quảng bá BLE (UUID 0x181A / BTHome V2), trích xuất nhiệt độ/độ ẩm và đưa vào Event Bus trong < 500ms.** | **Không quét được cảm biến; sai lệch dữ liệu phân tích.** |
 | **M15** | **SD Card Logger & Offline Store-and-Forward** | **UC-05, UC-06** | **Dữ liệu telemetry ghi vào `/sdcard/data/telemetry/*.csv`. Khi mất mạng, bản tin lưu vào `sync_queue.bin`; khi có mạng lại, tự động gửi bù không sót gói nào.** | **Mất dữ liệu khi offline; crash thẻ nhớ khi mất nguồn đột ngột.** |
-| **M16** | **Config Manager & Dynamic Sensor Registration** | **UC-01** | **Quản lý cấu hình NVS bền vững; lệnh CLI `ble reg`, `wifi scan`, `config show` và Web Dashboard cập nhật thông số hệ thống chính xác.** | **Mất cấu hình khi reset; CLI/Web không lưu được thông số.** |
-| **M17** | **Task Supervisor & Watchdog 24/7** | **UC-05** | **Heartbeat của 7 task production (mask 0x7F) được giám sát liên tục; khi cố tình đóng băng 1 task (vd: test freeze), supervisor ghi chẩn đoán vào RTC Slow Memory và reboot an toàn đúng 15 giây.** | **Hệ thống treo im lặng không tự reset; TWDT không kích hoạt sau 15 giây.** |
+| **M16** | **Config Manager & đăng ký cảm biến** | **UC-01** | **`ble reg` / thêm trên web → cảm biến còn sau reboot (FR-BLE-04); `config show` khớp NVS; reboot không làm mất API key, gateway ID, claim PIN** | **Mất cảm biến đã đăng ký hoặc cấu hình sau reboot** |
+| **M17** | **Task Supervisor & Watchdog 24/7** | **UC-05** | **7 task (mask 0x7F) được giám sát; `test freeze event_bus` → board reset trong 15–17 s, sau boot in `[SUP] CRASH DUMP DETECTED` và `reset_reason`; chính `supervisor_task` được TWDT giám sát (SUP-03)** | **Hệ thống treo im lặng; reboot nhầm khi không có task treo (SUP-02)** |
 
 ### 14.3 Bảng nghiệm thu Should-have
 
 | ID | Tính năng | Tiêu chí Pass | Ghi chú |
 |---|---|---|---|
 | S01 | MQTT over TLS | Gateway kết nối broker qua `mqtts://` port 8883. Wireshark xác nhận traffic encrypted | Cần broker hỗ trợ TLS |
-| S02 | Authentication | Web App login → nhận JWT → gọi API có Bearer token → 200. Gọi không có token → 401 | Xem §12.4.1 |
-| S03 | OTA firmware update | Upload firmware qua Web → Backend gửi → Gateway flash OTA partition → reboot với firmware mới | Kiểm tra rollback nếu firmware lỗi |
-| S04 | BLE auto-discovery | Gateway scan BLE → liệt kê device chưa đăng ký → Web App hiển thị danh sách để user chọn thêm | |
+| S02 | (chuyển lên Must, §12.4) | — | Xem FR-SEC-03 |
+| S03 | OTA firmware update | Upload qua **web local** (API key) → ghi phân vùng OTA → reboot; image lỗi khi boot → tự quay về bản cũ (rollback, `[deviation]` Đợt 4). OTA từ cloud: `[deferred]` | |
+| S04 | BLE discovery | Như UC-02 v1.1 (BA-02, BE-09) | `[deviation]` |
 | S05 | Event logging + lịch sử | Web App hiển thị timeline event, lọc theo loại, phân trang hoạt động | |
-| S06 | Luân phiên màn hình OLED | OLED tự chuyển qua 3 màn hình (Clock → Upcoming → Device Status) mỗi 5-10s. Bấm nút chuyển ngay | |
+| S06 | Trang OLED | 4 trang, chuyển bằng nút GPIO 4 (không tự chuyển) | `[implemented]` |
 | **S07** | **BLE Sensor Dynamic Registration qua Serial CLI & Web** | **Lệnh `ble reg <id> [mac]` đăng ký và gán ID thành công thiết bị cảm biến mới mà không cần biên dịch lại firmware.** | |
-| **S08** | **Cảnh báo mất tín hiệu cảm biến BLE & Kích hoạt Safe-Default** | **Khi cảm biến mất sóng hoặc gửi cờ lỗi (`valid=false`), Rule Engine kích hoạt Safe-Default bảo vệ relay và hiển thị cảnh báo.** | |
+| **S08** | **Mất cảm biến → fail-safe + cảnh báo** | **Như FR-BLE-03 và FR-RELAY-01 case 9–10; OLED hiện cảnh báo, buzzer kêu ngắn một lần** | **Nâng lên Must** vì là điều kiện an toàn của máy sưởi. `[deviation]` |
 
 ### 14.4 Quy trình nghiệm thu
 
 1. **Chuẩn bị:** Gateway đã flash firmware, Backend đang chạy, Web App truy cập được, có ≥ 1 BLE sensor (0x181A / BTHome) + 4 kênh Relay sẵn sàng.
 2. **Thực hiện:** Chạy tuần tự theo ma trận kiểm thử tại `testing/test-plan.yaml` và kịch bản demo (§15.2), đánh dấu pass/fail từng mục **M01–M17** và **S01–S08**.
-3. **Ghi nhận:** Screenshot Web App, log serial console Gateway UART0 (115200 baud), trạng thái màn hình OLED và trạng thái relay vật lý cho mỗi test case.
+3. **Ghi nhận:** Screenshot Web App, log console USB Serial/JTAG, trạng thái màn hình OLED và trạng thái relay vật lý cho mỗi test case.
 4. **Kết quả:**
    - Tất cả **M01–M17** pass = **Đạt chuẩn sản phẩm cốt lõi (Must-have Acceptance Gate)**.
    - Thêm **S01–S08** pass = **Đạt chuẩn sản phẩm thương mại hoàn chỉnh (Should-have Full Feature)**.
 
 ### 14.5 Kiểm thử Firmware Logic trên Native Host & Compile-Time Assertions
 
-Nhằm đảm bảo tính đúng đắn tuyệt đối của các thuật toán an toàn cốt lõi mà không phụ thuộc vào phần cứng vật lý, dự án thiết lập bộ kiểm thử C Native Host chạy trực tiếp trên môi trường máy chủ Linux/CI (sử dụng Unity Test Harness):
+Nhằm đảm bảo tính đúng đắn tuyệt đối của các thuật toán an toàn cốt lõi mà không phụ thuộc vào phần cứng vật lý, dự án thiết lập bộ kiểm thử C Native Host chạy trực tiếp trên môi trường máy chủ Linux/CI (harness riêng `test/host/test_harness.h`):
 
 1. **Compile-Time Static Assertions:**
-   Bắt buộc khai báo tại các header file tương ứng để chặn đứng lỗi padding hoặc lệch kích thước struct trước khi liên kết nhị phân:
+   Khai báo tại header tương ứng:
    ```c
    _Static_assert(sizeof(sync_queue_record_t) == 172, "sync_queue_record_t size must be exactly 172 bytes");
    _Static_assert(sizeof(sync_queue_header_t) == 24, "sync_queue_header_t size must be exactly 24 bytes");
-   _Static_assert(sizeof(event_bus_msg_t) <= 48, "event_bus_msg_t size must not exceed 48 bytes");
    ```
 
-2. **Native Host Logic Test Suites (`test/host/`):**
-   - `test_relay_interlock.c`: Kiểm tra ma trận khóa liên động an toàn bất đối xứng:
-     + Khi Quạt đang ON $\rightarrow$ Gửi lệnh bật Sưởi $\rightarrow$ Lệnh bị từ chối (`ERR_RELAY_INTERLOCK_CONFLICT`), quạt tiếp tục chạy.
-     + Khi Sưởi đang ON $\rightarrow$ Gửi lệnh bật Quạt $\rightarrow$ Sưởi bị ngắt tức thì trong 0ms, Quạt bật thành công (Cooling Override).
-     + Kiểm tra Dwell Time 180s cho Relay 3 (Máy nén lạnh); đảm bảo Relay 1 và Relay 2 đóng cắt tức thì 0ms (không bị dwell time).
-   - `test_monotonic_timing.c`: Giả lập bước nhảy thời gian NTP; kiểm tra toàn bộ timer an toàn (cooldown rule, lockout heater, dwell time compressor) duy trì tính đơn điệu không bị ảnh hưởng bởi NTP step.
-   - `test_ble_parsers.c`: Bơm dữ liệu thô (raw advertisement packets) kiểm thử thuật toán giải mã BTHome V2, Xiaomi Mijia V2 (giải mã AES-128 CCM với mock bindkey), và Bluetooth SIG 0x181A.
-   - `test_scheduler_snooze.c`: Kiểm tra logic báo thức, chức năng Snooze chính xác +9 phút, và xác nhận không kích hoạt chuông báo ngược (no retroactive alarm) khi boot lại lúc quá giờ.
+2. **Native host test (`test/host/`, `make -C test/host`).** Quy tắc v1.1: **một test chỉ được tính nếu nó biên dịch file nguồn thật trong `firmware/main/`**. Test chạy bản sao logic phát hiện được lỗi của bản sao, không phải của firmware.
+
+| File test | Code được test | Trạng thái |
+|---|---|---|
+| `test_rule_engine.c` | `rule_engine.c` thật | ✔ được tính |
+| `test_config_imei.c` | `config_manager.c` thật | ✔ được tính |
+| `test_relay_interlock.c` | bản sao logic | ✘ → thay bằng `test_relay_controller.c` (FR-RELAY-01) |
+| `test_ble_parsers.c` | bản sao logic | ✘ → tách hàm parse khỏi `ble_adapter.c` (FR-BLE-01) |
+| `test_scheduler_snooze.c` | bản sao logic | ✘ → `test_scheduler.c` (FR-SCHED-01) |
+| `test_monotonic_timing.c` | bản sao logic | ✘ → gộp vào test relay/rule với đồng hồ giả |
+| `tests/host/test_native_assertions.py` | chỉ `struct.calcsize` trong Python | ✘ không kiểm tra code; xoá |
+| cần thêm | `event_bus.c`, `storage.c`, `sd_logger.c` (queue), `rtc.c` (múi giờ, cờ tin cậy), `supervisor.c` | test: missing |
+
+3. **CI** (`.github/workflows/ci.yml`) chạy `make -C test/host`, Jest backend, và job `firmware-build` (`espressif/idf:v5.3.1`, `idf.py build`). `[implemented]`
 
 ##### Verification Contract — Native Host Logic Verification & Static Assertions (FR-TEST-01)
 - **Preconditions:** Mã nguồn firmware được cấu hình build native target (`make -C test/host` hoặc `ctest`).
 - **Stimulus:** Chạy script thực thi toàn bộ test harness native trên Linux host mà không gắn board ESP32-S3.
 - **Expected:**
   1. Toàn bộ `_Static_assert` pass 100% khi compile.
-  2. 100% các ca kiểm thử liên quan đến Interlock Logic, Monotonic Timer, BLE Parser và Snooze 9 phút pass mà không có memory leak (kiểm tra qua Valgrind).
+  2. Mọi test case pass, mỗi test biên dịch code thật (bảng trên); chạy dưới `-fsanitize=address,undefined` không có lỗi.
 - **Timing/Tolerance:** Toàn bộ test suite hoàn thành thực thi trong $\le 5$ giây trên CI/CD runner.
 - **Prohibited:** Nghiêm cấm bỏ qua static assertion hoặc cho phép bỏ qua test case interlock an toàn.
 - **Tier:** Unit / Host Logic Test (`test/host/test_runner.c`).
-- **Operator Instructions:** Chạy lệnh `gcc -DTEST_HOST test/host/*.c -o host_tests && ./host_tests` và xác nhận kết quả `ALL TESTS PASSED`.
+- **Operator Instructions:** `make -C test/host` → `ALL TESTS PASSED`.
 
 ---
 
@@ -3406,23 +3277,24 @@ Khớp chuẩn xác với file cấu hình [`partitions.csv`](firmware/partition
 | `factory` | app | factory | `0x20000` | 2 MB (`0x200000`) | Firmware xuất xưởng ban đầu |
 | `ota_0` | app | ota_0 | `0x220000` | 2 MB (`0x200000`) | Khe nạp ứng dụng OTA chính |
 | `ota_1` | app | ota_1 | `0x420000` | 2 MB (`0x200000`) | Khe nạp ứng dụng OTA phụ (đối xứng phục vụ Rollback) |
-| `storage` | data | spiffs | `0x620000` | 2 MB (`0x200000`) | Phân vùng SPIFFS chứa `schedule.json`, `rules.json`, ringbuffer offline |
-| *(reserved)* | data | - | `0x820000` | ~8 MB | Vùng nhớ mở rộng dành cho coredump, font OLED u8g2 và asset |
+| `storage` | data | spiffs | `0x620000` | 2 MB (`0x200000`) | SPIFFS `/spiffs`: cấu hình A/B (§4.3) |
+| *(không cấp phát)* | — | — | `0x820000` | ~8 MB | Trống. Đề xuất `[deferred]`: phân vùng `coredump` 64 KB + bật coredump-to-flash để điều tra panic thật (liên quan SUP-04) |
 
 ---
 
 ### 15.2 Kịch bản demo
 
 1. **Setup lần đầu:** bật đồng hồ → kết nối AP → nhập Wi-Fi → đồng hồ hiển thị đúng giờ
-2. **Thêm thiết bị:** Web App → thêm sensor BLE + actuator MQTT
-3. **Tạo automation:** Web App → IF sensor_01 > 30°C THEN fan_01 = ON
-4. **Tạo schedule:** Web App → 15:30 bật đèn phòng ngủ
+2. **Thêm thiết bị:** bật cảm biến BLE → Web App hiện trong "Cảm biến phát hiện" → bấm Thêm
+3. **Tạo automation:** Web App → IF sensor_01 nhiệt độ > 30°C THEN relay_1 = ON
+4. **Tạo schedule:** Web App → 15:30 bật relay_4 (đèn)
 5. **Tạo alarm:** Web App → 06:30 T2-T6 "Dậy đi học" + buzzer
 6. **Ngắt Internet**
 7. **Chờ 15:30** → đèn vẫn bật (offline execution)
 8. **Giả lập alarm** → chuông kêu → bấm nút tắt (thao tác local)
 9. **Bật Internet** → Backend nhận event log, đồng bộ trạng thái
-10. (Tuỳ chọn) Mô phỏng conflict: sửa schedule trên Web lúc offline, xem sync
+10. (Tuỳ chọn) Sửa rule trên **web local** lúc mất Internet → bật Internet → web cloud hiện bản đã sửa (MA-06, CS-03)
+11. **An toàn:** bật sưởi, tháo pin cảm biến → sau ~60 s sưởi tắt, OLED cảnh báo (RC-08)
 
 ### 15.3 Tham khảo
 
@@ -3430,8 +3302,7 @@ Khớp chuẩn xác với file cấu hình [`partitions.csv`](firmware/partition
 |---|---|
 | tonyp7/esp32-wifi-manager | SoftAP + Captive Portal (dns_server.c, http_app.c) |
 | alvarowolfx/wasm-ble-edge-filter | BLE scan task pattern, main.cpp cấu trúc |
-| ESP-IDF Programming Guide | API reference cho NVS, Wi-Fi, MQTT, NimBLE, LittleFS |
-| u8g2 library | OLED driver cho SSD1327 |
+| ESP-IDF v5.3.1 Programming Guide | NVS, Wi-Fi, esp-mqtt, NimBLE, SPIFFS, FATFS, TWDT |
 
 *— Hết tài liệu FSD —*
 

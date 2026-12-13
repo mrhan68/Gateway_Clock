@@ -1,184 +1,284 @@
 # Smart Clock & Wireless Smart Home IoT Gateway
 
-> **Full-Stack IoT Platform**: ESP32-S3 Industrial Edge Gateway & Smart Clock, BLE Wireless Sensor Hub, On-Device Web Dashboard, Cloud MQTT Uplink, and Management Web App.
+ESP32-S3 smart clock and edge gateway: reads BLE temperature/humidity sensors, runs local automation rules and schedules, drives 4 relays with safety interlocks, shows status on an OLED, and syncs with a cloud backend over MQTT (TLS). A React web app manages the gateway from the cloud; an on-device web page manages it from the LAN.
 
 ---
 
 ## 1. System Overview
 
 ```
-┌─────────────────────────────────┐                 ┌─────────────────────────────────┐
-│        Local Management         │                 │         Cloud Ecosystem         │
-│                                 │                 │                                 │
-│  ┌───────────────────────────┐  │                 │  ┌───────────────────────────┐  │
-│  │   On-Device Web UI        │  │                 │  │   Cloud Web App (React)   │  │
-│  │   http://<gateway-ip>/    │  │                 │  │   (Vite + TailwindCSS)    │  │
-│  └─────────────┬─────────────┘  │                 │  └─────────────┬─────────────┘  │
-│                │ HTTP REST      │                 │                │ REST API       │
-│                ▼                │                 │                ▼                │
-│  ┌───────────────────────────┐  │   MQTT Uplink   │  ┌───────────────────────────┐  │
-│  │   ESP32-S3 Smart Clock    │◄─┼─────────────────┼─►│   Backend Server (Node)   │  │
-│  │   Edge IoT Gateway        │  │ (broker.emqx.io)│  │   Embedded Aedes Broker   │  │
-│  └─────────────┬─────────────┘  │                 │  └─────────────┬─────────────┘  │
-│                │ BLE 5.0        │                 │                │ PostgreSQL     │
-│                ▼                │                 │                ▼                │
-│  ┌───────────────────────────┐  │                 │  ┌───────────────────────────┐  │
-│  │   BLE Wireless Sensors    │  │                 │  │   Aiven Cloud Database    │  │
-│  │   (Temp, Hum, Battery)    │  │                 │  │   (7 Prisma Data Models)  │  │
-│  └───────────────────────────┘  │                 │  └───────────────────────────┘  │
-└─────────────────────────────────┘                 └─────────────────────────────────┘
+┌──────────────────────────────┐                     ┌──────────────────────────────────┐
+│        Local (LAN)           │                     │              Cloud               │
+│                              │                     │                                  │
+│  On-device Web UI            │                     │  Web App (React 18 + Vite)       │
+│  http://<gateway-ip>/        │                     │  GitHub Pages                    │
+│        │ HTTP + X-API-Key    │                     │        │ REST + JWT              │
+│        ▼                     │                     │        ▼                         │
+│  ESP32-S3 Gateway ───────────┼── MQTTS :8883 ──►  EMQX Cloud  ◄── MQTTS ── Backend    │
+│  (ESP-IDF 5.3.1, FreeRTOS)   │                     │   broker            (Node/Express │
+│        ▲                     │                     │                      on Render)   │
+│        │ BLE passive scan    │                     │                         │ Prisma  │
+│  BLE sensors (temp/hum)      │                     │                         ▼         │
+│                              │                     │               PostgreSQL (Aiven)  │
+└──────────────────────────────┘                     └──────────────────────────────────┘
 ```
 
-The **Smart Clock Gateway** serves as a dual-purpose device: an interactive ambient smart clock and an industrial-grade **Edge IoT Automation Controller**:
-- **ESP32-S3 Microcontroller**: Dual-core Xtensa LX7 @ 160MHz with 16MB Flash and 8MB PSRAM running FreeRTOS.
-- **BLE Wireless Environmental Hub**: NimBLE GAP passive observer continuously decoding standard GATT UUID `0x181A` (Temperature/Humidity) and BTHome V2 sensor broadcasts.
-- **Offline-First Rule Engine**: Executes IF-THEN rules with hysteresis and Safe-Default protection directly on-chip without Internet dependency.
-- **Local Scheduler & Alarms**: Manages recurring daily alarms and scheduled automation actions synchronized via SNTP Internet time (ICT-7).
-- **On-Device Web Dashboard**: Built-in HTTP server on port 80 delivering a Dark Mode Single Page Application and full REST API (`/api/status`, `/api/telemetry`, `/api/relay`, `/api/rules`, `/api/wifi`).
-- **High-Reliability Task Supervisor**: FreeRTOS Task Watchdog (TWDT) tracking an 8-task heartbeat mask (`0xD7`) with automatic 15-second hang detection panic restart (`FR-SUP-02`).
-- **Cloud Ecosystem**: Node.js / Express backend with embedded Aedes MQTT broker and PostgreSQL database (Aiven), accompanied by a responsive React 18 / TailwindCSS management dashboard.
+- The MQTT broker is an **external EMQX Cloud** instance. The backend (`website/backend/src/mqtt/broker.js`) is an MQTT **client** that subscribes to `gateway/+/...`; it does not embed a broker.
+- The gateway works **offline**: rules, schedules, alarms, relay interlocks and the local web UI do not need the Internet.
 
 ---
 
-## 2. Project Directory Structure
+## 2. Hardware
+
+| Item | Value (from code) |
+|---|---|
+| MCU | ESP32-S3, 16 MB flash, CPU 160 MHz. PSRAM is **not** enabled (`CONFIG_SPIRAM` unset). |
+| Console | Native USB Serial/JTAG (`/dev/ttyACM0` on Linux), 115200 baud |
+| I2C0 (SDA 8, SCL 9, 400 kHz) | OLED SSD1327 `0x3C`, RTC DS3231 `0x68` (both optional — firmware falls back to virtual display / SNTP clock) |
+| MicroSD (SPI) | CS 10, MOSI 11, CLK 12, MISO 13 |
+| Relays (active-high, boot LOW) | GPIO 15 = Fan, 16 = Heater, 17 = Dehumidifier, 18 = Aux/Light |
+| Buzzer | GPIO 5, active-low |
+| Buttons | GPIO 0 (BOOT): during alarm short press = snooze 9 min, hold 2 s = dismiss; otherwise hold 5 s = reset: clears **rules, schedules, Wi-Fi credentials and SoftAP password**, rotates the claim PIN, and opens the SoftAP (no reboot). GPIO 4 (active-high): next OLED page |
+| On-board RGB LED | Turned off at boot (`board_led.c`, GPIO 48 on DevKitC-1) |
+
+Wiring details: [docs/HARDWARE_WIRING_GUIDE.md](docs/HARDWARE_WIRING_GUIDE.md).
+
+### Relay safety rules (`relay_controller.c`)
+
+| Rule | Behaviour |
+|---|---|
+| Max continuous ON | Fan 4 h, Heater 30 min, Dehumidifier 60 min, Aux unlimited |
+| Fan ON while Heater ON | Heater is cut immediately (cooling wins), heater locked out 300 s |
+| Heater ON while Fan ON | Rejected |
+| Dehumidifier (compressor) | Must stay OFF 180 s before turning ON again |
+| Heater safety cutoff | On invalid sensor data, sensor offline alert, or no valid BLE data for 60 s → OFF + 300 s lockout |
+| OFF commands | Always immediate, bypass cooldowns |
+
+---
+
+## 3. Firmware
+
+Source: `firmware/main/` (ESP-IDF project `smart_clock_gateway`).
+
+### 3.1 Modules
+
+| File | Role |
+|---|---|
+| `main.c` | Boot sequence (17 steps: NVS → relays LOW → event bus → … → dispatcher last) |
+| `event_bus.c/.h` | Central queue (64 slots, max 8 handlers per event). Producer `malloc`s payload, dispatcher `free`s it. |
+| `supervisor.c/.h` | Software heartbeat watchdog for 7 tasks (mask `0x7F`); a task silent > 15 s → crash dump to RTC memory + restart |
+| `relay_controller.c/.h` | 4 relays, interlocks, safety timer (1 s) |
+| `rule_engine.c/.h` | IF-THEN threshold rules with hysteresis, edge trigger, cooldown, 30-min manual override; stored in `/spiffs` |
+| `scheduler.c/.h` | Daily alarms and scheduled relay actions |
+| `ble_adapter.c/.h` | NimBLE passive scanner; parses ESS `0x181A`, BTHome v2, and `TEMP:` manufacturer strings |
+| `display.c/.h` | OLED pages 1/4 clock + temp/hum, 2/4 upcoming schedules, 3/4 relay status, 4/4 cloud pairing (IMEI + PIN); SoftAP setup screen; buzzer, buttons, alarm snooze |
+| `rtc.c/.h` | DS3231 + SNTP (`pool.ntp.org`, `time.google.com`), default TZ `ICT-7` |
+| `storage.c/.h` | SPIFFS mount (`/spiffs`) |
+| `sd_logger.c/.h` | MicroSD CSV log + binary store-and-forward queue (`sync_queue.bin`) with backfill on MQTT reconnect |
+| `config_manager.c/.h` | NVS config, IMEI (derived from MAC, Luhn-valid), claim PIN, local API key |
+| `wifi_provisioning.c/.h` | STA + SoftAP `SmartClock-Setup` (192.168.4.1) captive portal |
+| `web_server.c/.h` | On-device web UI + REST API + OTA upload |
+| `mqtt_adapter.c/.h`, `uplink.c/.h` | MQTT client (TLS, LWT) and periodic telemetry (default every 10 s) |
+| `serial_cli.c/.h` | Serial console (`help` lists commands) |
+| `board_led.c`, `led_strip_encoder.c` | On-board WS2812 LED control |
+
+### 3.2 Tasks
+
+| Task | Core | Prio | Supervised |
+|---|:-:|:-:|:-:|
+| `supervisor_task` | 0 | 7 | — |
+| `event_dispatcher` | 0 | 6 | ✓ |
+| `ble_scan_task` | 0 | 5 | ✓ |
+| `scheduler_task` | 0 | 4 | ✓ |
+| `display_task` | 0 | 3 | ✓ |
+| `sd_log_task` | 1 | 4 | ✓ |
+| `uplink_task` | 1 | 3 | ✓ |
+| `serial_cli_task` | 1 | 2 | ✓ |
+
+### 3.3 Flash layout (`partitions.csv`)
+
+| Name | Offset | Size |
+|---|---|---|
+| nvs | 0x9000 | 24 KB |
+| otadata | 0xF000 | 8 KB |
+| phy_init | 0x11000 | 4 KB |
+| factory | 0x20000 | 2 MB |
+| ota_0 | 0x220000 | 2 MB |
+| ota_1 | 0x420000 | 2 MB |
+| storage (SPIFFS) | 0x620000 | 2 MB |
+
+### 3.4 Local REST API (port 80)
+
+Write endpoints require header `X-API-Key: <key>` (key is generated on first boot; read it with the serial command `config show`, change with `config set apikey <key>`). Wi-Fi endpoints also accept requests coming through the SoftAP without a key.
+
+| Method | Path | Auth |
+|---|---|---|
+| GET | `/`, `/api/status`, `/api/telemetry`, `/api/devices`, `/api/rules`, `/api/schedules`, `/scan` | none |
+| POST | `/api/relay`, `/api/rules`, `/api/rules/test`, `/api/schedules`, `/api/alarm`, `/api/time`, `/api/mqtt/control`, `/api/softap/set_password` | API key |
+| DELETE | `/api/rules`, `/api/schedules` | API key |
+| GET/POST | `/api/wifi/saved`, `/api/wifi/save`, `/api/wifi/delete`, `/api/wifi/connect`, `/save` | API key or SoftAP client |
+| POST | `/api/system/reboot`, `/api/system/factory_reset`, `/api/system/ota` | API key |
+
+`/api/system/factory_reset` (and CLI `system factory-reset`) clears **only** Wi-Fi credentials and the SoftAP password — unlike the 5 s BOOT hold, which also clears rules and schedules and rotates the claim PIN. The two paths share a name but not a behaviour (tracked in the FSD as WP-07).
+
+### 3.5 MQTT topics
+
+Prefix: `gateway/<gateway_id>/` (default `gateway_id` = `gw_smartclock_01`; set a unique one per device with `config set gwid <id>`).
+
+| Direction | Topic suffix | Content |
+|---|---|---|
+| Gateway → cloud | `status` | `online` / `offline` (retained, LWT) |
+| Gateway → cloud | `announce` | gateway_id, IMEI, MAC, claim PIN, firmware version (retained) |
+| Gateway → cloud | `telemetry`, `telemetry/batch` | live / backfilled sensor and system data |
+| Gateway → cloud | `events`, `alarm` | relay state changes, alarm events |
+| Gateway → cloud | `device/<id>/command_ack` | command result |
+| Gateway → cloud | `schedule/sync`, `rules/sync` | local edits pushed to cloud |
+| Cloud → gateway | `device/<id>/command` | `{"command":"ON|OFF|TOGGLE","command_id":...}` |
+| Cloud → gateway | `config/schedule` | schedules, rules, timezone, BLE sensor list |
+| Cloud → gateway | `system/unclaim` | rotate claim PIN and re-announce |
+
+---
+
+## 4. Cloud
+
+### 4.1 Backend (`website/backend`)
+
+Node.js + Express 4, Prisma 5 (PostgreSQL), `mqtt` client, JWT auth. Deployed on Render via `render.yaml`.
+
+| Mount | Endpoints |
+|---|---|
+| `/health`, `/` | health check, service info |
+| `/auth` | `POST /login`, `POST /register`, `GET /me` |
+| `/api/v1/gateways` | `GET /`, `POST /`, `POST /claim`, `POST /:gateway_id/unclaim`, `GET /:gateway_id`, `PUT /:gateway_id` |
+| `/api/v1/gateways/:gateway_id` | `devices` (CRUD + `POST /devices/:device_id/command`), `schedules` (CRUD + `PATCH /schedules/:id/toggle`), `rules` (CRUD), `GET /events`, `GET /devices/:device_id/telemetry`, `POST /telemetry/backfill` |
+
+- Authentication is on by default. It is off only with `REQUIRE_AUTH=false`, and never when `NODE_ENV=production`. The server refuses to start without `JWT_SECRET`.
+- Every route with `:gateway_id` checks that the gateway belongs to the logged-in user. Another user's gateway and a non-existent one both return `404 GATEWAY_NOT_FOUND`.
+- The backend never creates rules or schedules on its own. Limits match the firmware: 16 rules, 16 schedules and 16 BLE sensors per gateway (400 beyond that).
+- MQTT: with `MQTT_CLIENT_ID` set (Render), the backend uses that client id and a persistent session, so EMQX keeps QoS 1 messages while Render sleeps. Leave it unset locally.
+- `gateway/{id}/system/factory_reset` from a gateway unclaims it and deletes its rules, schedules and devices.
+- `TelemetryLog` rows older than `TELEMETRY_RETENTION_DAYS` (default 30) are deleted at startup and every 24 h.
+- Claiming a gateway: user enters the IMEI + 6-character pairing PIN shown on the OLED / setup page. PIN expires after 24 h; 10 attempts per 15 min per IP.
+- Database models (`prisma/schema.prisma`): `User`, `Gateway`, `Device`, `Schedule`, `AutomationRule`, `EventLog`, `TelemetryLog`.
+
+Environment variables (see `website/backend/.env.example` and `.env.example` at repo root): `DATABASE_URL`, `MQTT_URI`, `MQTT_USER`, `MQTT_PASS`, `JWT_SECRET` (required), `REQUIRE_AUTH`, `MQTT_CLIENT_ID`, `TELEMETRY_RETENTION_DAYS`, `ALLOWED_ORIGIN` (optional CORS list), `PORT`.
+
+### 4.2 Web app (`website/web-app`)
+
+React 18, React Router 6, Vite 5, TailwindCSS 3, axios. Pages: Login, Dashboard, Devices, Schedules, Rules, Events, Settings. Deployed to GitHub Pages by `.github/workflows/deploy-pages.yml` with `VITE_API_URL=https://smartclock-backend.onrender.com`.
+
+---
+
+## 5. Repository Layout
 
 ```text
 qwen-test/
-├── firmware/                       # ESP32-S3 Firmware (ESP-IDF v5.3.1)
-│   ├── CMakeLists.txt              # Build configuration
-│   ├── sdkconfig.defaults          # Pinned configurations (16MB Flash, NimBLE, HTTPD)
-│   ├── partitions.csv              # Flash memory map (bootloader, nvs, factory, storage)
-│   └── main/                       # Firmware C source modules
-│       ├── main.c                  # Bootstrap & module initialization
-│       ├── ble_adapter.c/.h        # NimBLE GAP central scanner & packet parser
-│       ├── web_server.c/.h         # On-device Web Dashboard & REST API
-│       ├── wifi_provisioning.c/.h  # SoftAP Captive Portal & Wi-Fi scanner
-│       ├── mqtt_adapter.c/.h       # MQTT client & topic router
-│       ├── uplink.c                # Telemetry publisher task
-│       ├── rule_engine.c/.h        # Offline-first automation engine
-│       ├── scheduler.c/.h          # Real-time alarms & schedule executor
-│       ├── supervisor.c/.h         # Task Supervisor & Watchdog panic recovery
-│       ├── config_manager.c/.h     # NVS Flash parameter storage
-│       ├── serial_cli.c/.h         # Interactive UART0 console interpreter
-│       ├── mock_peripherals.c/.h   # Mock peripherals subsystem & fault injector
-│       └── rtc.c/.h                # System clock & SNTP synchronization
-├── tests/                          # Automated Testing Suites
-│   └── host/                       # Host-tier pure logic tests (pytest)
-│       ├── test_ble_parser.py      # BLE Advertisement & Service Data parsing
-│       ├── test_rule_engine.py     # Rule condition evaluation & Safe-Default
-│       ├── test_modbus_crc.py      # Modbus RTU CRC-16 calculation
-│       ├── test_sync_queue.py      # Binary FIFO storage packaging
-│       └── test_mqtt_adapter.py    # MQTT topic routing & JSON telemetry
-├── scripts/                        # Target Hardware Test & Monitoring Tools
-│   ├── monitor.py                  # Serial terminal monitor (115200 baud)
-│   ├── test_bareboard_suite.py     # 8-in-1 automated hardware test suite
-│   └── test_ble_battery.py         # 6-in-1 BLE scanner target verification
-├── website/                        # Cloud & Web Platform
-│   ├── backend/                    # Node.js Express REST API + Aedes MQTT broker
-│   │   ├── prisma/schema.prisma    # PostgreSQL schema (7 models)
-│   │   ├── src/                    # Controllers, routes, and MQTT relay
-│   │   └── Dockerfile              # Container deployment for Render
-│   └── web-app/                    # React 18 + Vite + TailwindCSS frontend
-│       └── src/                    # Pages (Dashboard, Devices, Schedules, Rules)
-├── docs/                           # Three-Plane Documentation Model
-│   ├── Functionality/FSD.md        # WHAT Plane (Authoritative FSD)
-│   ├── Method/                     # HOW Plane (Architecture & Build Standards)
-│   └── UserDocumentation/          # OPERATE Plane (Operator & User Manual)
-├── testing/                        # AICLP Verification Assets
-│   ├── test-plan.yaml              # Master test plan tracking verification contracts
-│   └── debugging-agenda.md         # Hardware bringup burndown checklist
-├── fsd-smart-clock-gateway.md      # Root FSD Specification Mirror
-├── PROGRESS.md                     # Detailed engineering progress tracker
-├── PROJECT_SUMMARY.md              # Executive architectural summary
-├── DEV_LOG.md                      # Chronological development journal
-└── MOCK_PERIPHERALS.md             # Virtual peripherals configuration guide
+├── firmware/                  ESP32-S3 firmware (ESP-IDF 5.3.1)
+│   ├── CMakeLists.txt, sdkconfig.defaults, partitions.csv
+│   └── main/                  C modules (see §3.1), secrets.example.h
+├── test/host/                 C host tests (gcc + stubs)
+├── tests/host/                Python host checks (pytest)
+├── scripts/                   Serial monitor and on-hardware test scripts
+├── website/
+│   ├── backend/               Express API + MQTT client + Prisma
+│   └── web-app/               React management app
+├── docs/                      Architecture, ADRs, API, wiring, user manual
+├── fsd-smart-clock-gateway.md Functional specification (FSD)
+├── docker-compose.yml         Local Postgres + backend + frontend
+├── render.yaml                Render deployment
+└── .github/workflows/         CI + GitHub Pages deploy
 ```
 
 ---
 
-## 3. Quick Start
+## 6. Quick Start
 
-### 3.1. ESP32-S3 Firmware Build & Flash
+### 6.1 Firmware
 
 ```bash
-# 1. Navigate to firmware directory and configure target
-cd firmware
-idf.py set-target esp32s3
-
-# 2. Build firmware
-idf.py build
-
-# 3. Flash to board (e.g., /dev/ttyACM0 at 460800 baud)
-esptool.py --chip esp32s3 -p /dev/ttyACM0 -b 460800 --before default_reset --after hard_reset write_flash \
-  --flash_mode dio --flash_size 16MB --flash_freq 40m \
-  0x0 build/bootloader/bootloader.bin \
-  0x8000 build/partition_table/partition-table.bin \
-  0x20000 build/smart_clock_gateway.bin
-
-# 4. Open Serial Monitor (115200 baud)
-python ../scripts/monitor.py
+cp firmware/main/secrets.example.h firmware/main/secrets.h   # fill in MQTT broker URI / user / password
 ```
 
-### 3.2. Running Automated Verification Suites
-
 ```bash
-# Run Host Automated Unit Tests (17 tests, ~0.05s)
-pytest tests/host/ -v
-
-# Run Bare-Board Hardware Test Suite (requires connected ESP32-S3 on /dev/ttyACM0)
-python scripts/test_bareboard_suite.py
-
-# Run BLE Scanner Target Battery (requires connected ESP32-S3 on /dev/ttyACM0)
-python scripts/test_ble_battery.py
+cd firmware && idf.py set-target esp32s3 && idf.py build
 ```
 
-### 3.3. Cloud Backend Setup (Node.js & PostgreSQL)
-
 ```bash
-cd website/backend
-npm install
-cp .env.example .env
-# Configure DATABASE_URL in .env
-npx prisma db push
-npm run dev
-# Backend runs at http://localhost:3000 (REST) and mqtt://localhost:1883
+cd firmware && idf.py -p /dev/ttyACM0 flash monitor
 ```
 
-### 3.4. Management Web App (React & Vite)
+Manual flashing with esptool (offsets match `partitions.csv`):
 
 ```bash
-cd website/web-app
-npm install
-npm run dev
-# Web App opens at http://localhost:5173
+esptool.py --chip esp32s3 -p /dev/ttyACM0 -b 460800 --before default_reset --after hard_reset write_flash --flash_mode dio --flash_size 16MB --flash_freq 40m 0x0 build/bootloader/bootloader.bin 0x8000 build/partition_table/partition-table.bin 0xf000 build/ota_data_initial.bin 0x20000 build/smart_clock_gateway.bin
+```
+
+First boot: connect to Wi-Fi `SmartClock-Setup`, open `http://192.168.4.1/`, pick your Wi-Fi network. Or use the serial console: `config set wifi <ssid> <pass>`.
+
+Useful serial commands: `help`, `status`, `config show`, `wifi status`, `mqtt status`, `relay status`, `rule list`, `schedule list`, `sd status`, `reboot`.
+
+### 6.2 Backend
+
+```bash
+cd website/backend && npm install && cp .env.example .env
+```
+
+Edit `.env` (`DATABASE_URL`, `MQTT_URI`, `MQTT_USER`, `MQTT_PASS`, `JWT_SECRET`), then:
+
+```bash
+cd website/backend && npx prisma db push && npm run dev
+```
+
+REST API on `http://localhost:3000`.
+
+### 6.3 Web app
+
+```bash
+cd website/web-app && npm install && npm run dev
+```
+
+Opens on `http://localhost:5173`.
+
+### 6.4 Docker (local)
+
+`docker-compose.yml` starts Postgres, backend (port 3000) and frontend (port 8080). Add `MQTT_URI`, `MQTT_USER`, `MQTT_PASS` to the backend environment — they are not set in the compose file.
+
+```bash
+docker compose up --build
 ```
 
 ---
 
-## 4. Verification & Testing Status
+## 7. Testing
 
-| Test Tier | Suite | Scope | Status |
-|---|---|---|:---:|
-| **Host Unit** | `pytest tests/host/` | CRC-16, Sync Queue, Rule Engine, MQTT, BLE Parser | 🟢 **17/17 PASSED** |
-| **Bare-Board Hardware** | `scripts/test_bareboard_suite.py` | CLI, Safe-Default, Rule CRUD, Scheduler, Storage, Hang Recovery | 🟢 **8/8 PASSED** |
-| **Target BLE Scanner** | `scripts/test_ble_battery.py` | NimBLE Scanner, Device Registration, Telemetry Injection, Heartbeat | 🟢 **6/6 PASSED** |
-| **Journey Critical Paths** | `testing/test-plan.yaml` | `JRN-01` (Boot), `JRN-04` (Wi-Fi/MQTT/SNTP), `TC-WEB-01` (Dashboard) | 🟢 **100% GREEN** |
+| Suite | Command | What it covers |
+|---|---|---|
+| C host tests | `make -C test/host` | 20 tests. Compiles the real `rule_engine.c` and `config_manager.c`; relay interlock, BLE parser, scheduler snooze and monotonic timing tests run against copies of the logic inside the test files. |
+| Python host checks | `pytest tests/host/ -q` | Struct-size assertions (`test_native_assertions.py`) |
+| Backend | `cd website/backend && npm test` | 65 Jest tests: auth, claim/unclaim, MQTT handlers, API compliance |
+| Frontend | `cd website/web-app && npm run lint && npm run build` | Lint + production build |
+| On hardware | `python scripts/test_bareboard_suite.py [port]` | Serial-driven checks on a connected board (default `/dev/ttyACM0`) |
+| On hardware | `python scripts/test_ble_battery.py`, `scripts/test_cfg_and_fallback.py` | BLE scanner, config fallback |
+| On hardware | `python scripts/test_local_auth.py --host <gateway-ip>` | Local REST API key enforcement |
 
----
-
-## 5. Documentation Links
-
-- **Functional Specification (FSD)**: [docs/Functionality/FSD.md](file:///home/chien/ai-workspace/qwen-test/docs/Functionality/FSD.md) *(or [fsd-smart-clock-gateway.md](file:///home/chien/ai-workspace/qwen-test/fsd-smart-clock-gateway.md))*
-- **Operator & User Manual**: [docs/UserDocumentation/User-Manual.md](file:///home/chien/ai-workspace/qwen-test/docs/UserDocumentation/User-Manual.md)
-- **System Architecture & Build Standards**: [docs/Method/project/architecture.md](file:///home/chien/ai-workspace/qwen-test/docs/Method/project/architecture.md)
-- **Testing Standard**: [docs/Method/project/testing-standard.md](file:///home/chien/ai-workspace/qwen-test/docs/Method/project/testing-standard.md)
-- **Cloud REST API Guide**: [docs/api/API-Guide.md](file:///home/chien/ai-workspace/qwen-test/docs/api/API-Guide.md)
-- **Virtual Peripherals Guide**: [MOCK_PERIPHERALS.md](file:///home/chien/ai-workspace/qwen-test/MOCK_PERIPHERALS.md)
-- **Engineering Progress Tracker**: [PROGRESS.md](file:///home/chien/ai-workspace/qwen-test/PROGRESS.md)
-- **Development Journal**: [DEV_LOG.md](file:///home/chien/ai-workspace/qwen-test/DEV_LOG.md)
+CI (`.github/workflows/ci.yml`) runs the C host tests, pytest + ruff, backend Jest, and frontend lint/build on every push and PR. Firmware is **not** built in CI.
 
 ---
 
-## 6. License & Methodology
+## 8. Documentation
 
-This project is licensed under the MIT License and developed following the **AI Closed-Loop Programming (AICLP)** methodology. See [AGENTS.md](file:///home/chien/ai-workspace/qwen-test/AGENTS.md) and [CLAUDE.md](file:///home/chien/ai-workspace/qwen-test/CLAUDE.md) for agent operating guidelines.
+- Functional specification: [fsd-smart-clock-gateway.md](fsd-smart-clock-gateway.md)
+- Architecture: [docs/architecture/](docs/architecture/), ADRs: [docs/adr/](docs/adr/)
+- Method / standards: [docs/Method/project/architecture.md](docs/Method/project/architecture.md), [docs/Method/project/testing-standard.md](docs/Method/project/testing-standard.md)
+- Cloud API: [docs/api/API-Guide.md](docs/api/API-Guide.md), [docs/api/SmartClockAPI.yaml](docs/api/SmartClockAPI.yaml)
+- Hardware wiring: [docs/HARDWARE_WIRING_GUIDE.md](docs/HARDWARE_WIRING_GUIDE.md)
+- IoT device integration: [docs/IOT_DEVICE_INTEGRATION_GUIDE.md](docs/IOT_DEVICE_INTEGRATION_GUIDE.md)
+- User manual: [docs/UserDocumentation/User-Manual.md](docs/UserDocumentation/User-Manual.md)
+
+Some files in `docs/` predate the current code; when they disagree, the code is authoritative.
+
+---
+
+## 9. Methodology
+
+Developed with the AI Closed-Loop Programming (AICLP) workflow in manual-test mode — see [CLAUDE.md](CLAUDE.md) and [AGENTS.md](AGENTS.md).
