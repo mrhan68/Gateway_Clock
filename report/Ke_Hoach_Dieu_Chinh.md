@@ -114,6 +114,7 @@ Khác kế hoạch:
 - Trang dashboard/`POST /save` từ LAN giờ cần API key; client SoftAP (WPA2) được tin.
 
 Kiểm trên board (AI tự chạy qua serial/LAN): bước 1 ✔ (0x7F); bước 2 ✔ (`reset_reason=supervisor task=event_bus` trong `crash.log`, bootloop đếm và tự xoá sau 120 s); bước 5 ✔; nạp A/B + nhập file cũ ✔; NTP lên lịch 24 h ✔. **Cần bạn:** bước 0 (tháo pin), 4a (gắn nút GPIO 7), 4b (giữ BOOT 5 s → phải claim lại), 6 (nhìn OLED), 7 (24 h).
+**Sửa thêm (fw 2.2.1, 13/12/2026):** DS3231 lưu UTC (trước đây ghi theo múi giờ đang dùng nhưng đọc theo ICT-7); bật server NTP dự phòng (`CONFIG_LWIP_SNTP_MAX_SERVERS=2`). Board đã tự chuyển dữ liệu ICT cũ sang UTC, giờ khôi phục khớp NTP. Host test **49/49**.
 **Phát hiện:** 12:24:11 UTC, ngay sau lệnh `reboot`, board bị reset `wdt` (RTC/super WDT) trong lúc khởi động lại; đúng lúc đó usbipd tách cổng USB nên không có log. Supervisor ghi đúng vào `crash.log`. Cần theo dõi ở bước 7.
 
 ---

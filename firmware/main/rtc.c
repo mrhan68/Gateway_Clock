@@ -50,62 +50,32 @@ static void schedule_ntp_resync(void)
 }
 
 // BCD conversion helpers
-static inline uint8_t bcd2bin(uint8_t val) {
-    return val - 6 * (val >> 4);
-}
-
-static inline uint8_t bin2bcd(uint8_t val) {
-    return val + 6 * (val / 10);
-}
-
-static bool ds3231_get_time(struct tm *timeinfo)
+/** Raw read of registers 0x00..0x06. Conversion lives in rtc_tz.c (host-tested). */
+static bool ds3231_read_regs(uint8_t regs[7])
 {
-    if (!s_ds3231_present || !timeinfo) return false;
-
+    if (!s_ds3231_present) return false;
     uint8_t reg = 0x00;
-    uint8_t data[7] = {0};
-
     i2c_cmd_handle_t cmd = i2c_cmd_link_create();
     i2c_master_start(cmd);
     i2c_master_write_byte(cmd, (DS3231_I2C_ADDR << 1) | I2C_MASTER_WRITE, true);
     i2c_master_write_byte(cmd, reg, true);
     i2c_master_start(cmd);
     i2c_master_write_byte(cmd, (DS3231_I2C_ADDR << 1) | I2C_MASTER_READ, true);
-    i2c_master_read(cmd, data, 6, I2C_MASTER_ACK);
-    i2c_master_read_byte(cmd, &data[6], I2C_MASTER_NACK);
+    i2c_master_read(cmd, regs, 6, I2C_MASTER_ACK);
+    i2c_master_read_byte(cmd, &regs[6], I2C_MASTER_NACK);
     i2c_master_stop(cmd);
     esp_err_t ret = i2c_master_cmd_begin(I2C_MASTER_PORT, cmd, pdMS_TO_TICKS(50));
     i2c_cmd_link_delete(cmd);
-
-    if (ret != ESP_OK) return false;
-
-    timeinfo->tm_sec  = bcd2bin(data[0] & 0x7F);
-    timeinfo->tm_min  = bcd2bin(data[1] & 0x7F);
-    timeinfo->tm_hour = bcd2bin(data[2] & 0x3F); // 24-hour mode
-    timeinfo->tm_wday = (data[3] & 0x07) - 1;    // 1-7 -> 0-6
-    if (timeinfo->tm_wday < 0 || timeinfo->tm_wday > 6) timeinfo->tm_wday = 0;
-    timeinfo->tm_mday = bcd2bin(data[4] & 0x3F);
-    timeinfo->tm_mon  = bcd2bin(data[5] & 0x1F) - 1; // 1-12 -> 0-11
-    timeinfo->tm_year = bcd2bin(data[6]) + 2000 - 1900; // 00-99 -> years since 1900
-    timeinfo->tm_isdst = 0;
-
-    return true;
+    return ret == ESP_OK;
 }
 
-static bool ds3231_write_time(const struct tm *timeinfo)
+/** RTC-01: the DS3231 always holds UTC (flag in the month register), whatever the TZ. */
+static bool ds3231_write_epoch(time_t epoch_utc)
 {
-    if (!s_ds3231_present || !timeinfo) return false;
-
+    if (!s_ds3231_present) return false;
     uint8_t data[8];
-    data[0] = 0x00; // Register pointer
-    data[1] = bin2bcd(timeinfo->tm_sec % 60);
-    data[2] = bin2bcd(timeinfo->tm_min % 60);
-    data[3] = bin2bcd(timeinfo->tm_hour % 24);
-    data[4] = (timeinfo->tm_wday >= 0 && timeinfo->tm_wday <= 6) ? (timeinfo->tm_wday + 1) : 1;
-    data[5] = bin2bcd(timeinfo->tm_mday ? timeinfo->tm_mday : 1);
-    data[6] = bin2bcd((timeinfo->tm_mon + 1) % 13);
-    data[7] = bin2bcd((timeinfo->tm_year + 1900) % 100);
-
+    data[0] = 0x00;   // register pointer
+    rtc_ds3231_encode(epoch_utc, &data[1]);
     i2c_cmd_handle_t cmd = i2c_cmd_link_create();
     i2c_master_start(cmd);
     i2c_master_write_byte(cmd, (DS3231_I2C_ADDR << 1) | I2C_MASTER_WRITE, true);
@@ -113,8 +83,7 @@ static bool ds3231_write_time(const struct tm *timeinfo)
     i2c_master_stop(cmd);
     esp_err_t ret = i2c_master_cmd_begin(I2C_MASTER_PORT, cmd, pdMS_TO_TICKS(50));
     i2c_cmd_link_delete(cmd);
-
-    return (ret == ESP_OK);
+    return ret == ESP_OK;
 }
 
 bool app_rtc_set_time(const struct tm *timeinfo)
@@ -128,9 +97,8 @@ bool app_rtc_set_time(const struct tm *timeinfo)
         settimeofday(&tv, NULL);
     }
 
-    if (s_ds3231_present) {
-        ds3231_write_time(&ti);
-        ESP_LOGI(TAG, "[RTC] Written to DS3231 hardware clock: %04d-%02d-%02d %02d:%02d:%02d",
+    if (s_ds3231_present && epoch != (time_t)-1 && ds3231_write_epoch(epoch)) {
+        ESP_LOGI(TAG, "[RTC] Written to DS3231 (UTC): local %04d-%02d-%02d %02d:%02d:%02d",
                  ti.tm_year + 1900, ti.tm_mon + 1, ti.tm_mday, ti.tm_hour, ti.tm_min, ti.tm_sec);
     }
     s_time_trusted = true;   // RTC-03: manual set
@@ -148,8 +116,8 @@ static void time_sync_notification_cb(struct timeval *tv)
     ESP_LOGI(TAG, "[RTC] NTP Time synchronized successfully: %s", strftime_buf);
 
     if (s_ds3231_present) {
-        ds3231_write_time(&timeinfo);
-        ESP_LOGI(TAG, "[RTC] Saved NTP synchronized time into DS3231 battery-backed registers.");
+        ds3231_write_epoch(now);
+        ESP_LOGI(TAG, "[RTC] Saved NTP synchronized time into DS3231 (UTC).");
     }
 
     s_time_trusted = true;   // RTC-03/RTC-05
@@ -197,21 +165,27 @@ void app_rtc_init(void)
             s_ds3231_present = true;
             ESP_LOGI(TAG, "[RTC] DS3231 RTC hardware found at I2C address 0x%02X", DS3231_I2C_ADDR);
 
-            // Đọc thời gian thực tế đang lưu trong chip DS3231
-            struct tm hw_time;
-            if (ds3231_get_time(&hw_time)) {
-                if (hw_time.tm_year >= (2024 - 1900)) {
-                    time_t now = mktime(&hw_time);
-                    struct timeval tv = { .tv_sec = now, .tv_usec = 0 };
+            // RTC-01/RTC-02: registers hold UTC; legacy (flag clear) = ICT-7 wall time, migrated once
+            uint8_t regs[7];
+            time_t hw_epoch = 0;
+            bool was_utc = false;
+            if (ds3231_read_regs(regs)) {
+                if (rtc_ds3231_decode(regs, &hw_epoch, &was_utc)) {
+                    struct timeval tv = { .tv_sec = hw_epoch, .tv_usec = 0 };
                     settimeofday(&tv, NULL);
                     s_time_trusted = true;   // RTC-01
-                    ESP_LOGI(TAG, "[RTC] Successfully restored time from DS3231: %04d-%02d-%02d %02d:%02d:%02d",
-                             hw_time.tm_year + 1900, hw_time.tm_mon + 1, hw_time.tm_mday,
-                             hw_time.tm_hour, hw_time.tm_min, hw_time.tm_sec);
+                    struct tm lt;
+                    localtime_r(&hw_epoch, &lt);
+                    ESP_LOGI(TAG, "[RTC] Restored time from DS3231 (%s): %04d-%02d-%02d %02d:%02d:%02d",
+                             was_utc ? "UTC" : "legacy ICT-7", lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday,
+                             lt.tm_hour, lt.tm_min, lt.tm_sec);
+                    if (!was_utc && ds3231_write_epoch(hw_epoch)) {
+                        ESP_LOGW(TAG, "[RTC] DS3231 migrated to UTC storage");
+                    }
                 } else {
                     // RTC-02: never invent a date. Time stays untrusted until NTP or a manual set.
-                    ESP_LOGW(TAG, "[RTC] DS3231 lost time (%04d-%02d-%02d): clock UNTRUSTED until NTP / manual set",
-                             hw_time.tm_year + 1900, hw_time.tm_mon + 1, hw_time.tm_mday);
+                    ESP_LOGW(TAG, "[RTC] DS3231 lost time (year 20%02x): clock UNTRUSTED until NTP / manual set",
+                             regs[6]);
                 }
             }
         } else {

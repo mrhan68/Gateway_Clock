@@ -624,8 +624,9 @@ Giờ dân dụng **không** được dùng cho bất kỳ bộ đếm an toàn 
 
 #### 4.2.2 Chức năng
 
-**RTC-01 — Khôi phục giờ từ DS3231 lúc boot.** Có DS3231 và giờ đọc được có năm ≥ 2024 → `settimeofday()` và giờ được coi là **tin cậy**.
-- `[implemented]`
+**RTC-01 — Khôi phục giờ từ DS3231 lúc boot.** Có DS3231 và giờ đọc được có năm ≥ 2024 → `settimeofday()` và giờ được coi là **tin cậy**. DS3231 luôn lưu **UTC**, đánh dấu bằng bit 7 (century) của thanh ghi tháng; múi giờ chỉ dùng để hiển thị. Chip chưa có dấu (firmware ≤ 2.2.0 ghi giờ ICT-7) được đọc theo ICT-7 một lần rồi ghi lại dạng UTC.
+- Lý do: firmware ≤ 2.2.0 ghi giờ địa phương theo múi giờ đang dùng nhưng lúc boot luôn đọc theo ICT-7 → múi giờ khác ICT-7 bị lệch đúng bằng độ chênh khi khởi động lúc mất mạng, mà vẫn bị coi là tin cậy.
+- `[implemented]` — `rtc_ds3231_encode/decode` trong `rtc_tz.c`, host test Suite 8 (fw 2.2.1); board: `Restored time from DS3231 (UTC)` khớp NTP
 
 **RTC-02 — Không bao giờ bịa giờ.** DS3231 trả năm < 2024 (hết pin, mới lắp), hoặc không có DS3231 → giờ **không tin cậy** cho tới khi NTP đồng bộ hoặc người dùng đặt giờ (`POST /api/time`, CLI). Firmware không được gán một mốc giờ cố định nào.
 - Lý do: hiện `rtc.c:176–189` gán cứng 26/09/2026 19:00 khi DS3231 mất giờ; `rtc_is_valid()` khi đó trả true → báo thức và lịch bật relay chạy sai giờ.
@@ -640,7 +641,7 @@ Giờ dân dụng **không** được dùng cho bất kỳ bộ đếm an toàn 
 
 **RTC-05 — NTP lúc có mạng và mỗi 24 h (Q5).** Khi STA có IP: đồng bộ NTP (`pool.ntp.org`, `time.google.com`); thành công → `settimeofday`, ghi DS3231 (nếu có), bật cờ tin cậy. Sau đó đồng bộ lại mỗi 24 h ± 10 phút.
 - Lý do: timer an toàn dùng monotonic clock nên chỉnh giờ không ảnh hưởng chúng; không đồng bộ lại thì máy chạy nhiều tháng sẽ trôi giờ, nhất là khi không có DS3231.
-- `[implemented]` — sau mỗi lần NTP thành công SNTP dừng, `esp_timer` một lần sau 24 h ± 10 phút (Đợt 2, fw 2.2.0)
+- `[implemented]` — sau mỗi lần NTP thành công SNTP dừng, `esp_timer` một lần sau 24 h ± 10 phút (Đợt 2, fw 2.2.0). Server dự phòng `time.google.com` có hiệu lực từ fw 2.2.1 (`CONFIG_LWIP_SNTP_MAX_SERVERS=2`; trước đó chỉ dùng được 1 server)
 
 **RTC-06 — Múi giờ chỉ nhận giá trị trong bảng.** `app_rtc_set_timezone()` nhận chuỗi IANA trong bảng 4.2.3 (hoặc chuỗi POSIX tương ứng); chuỗi khác bị **từ chối** (giữ múi giờ cũ, log lỗi, ACK lỗi nếu đến từ cloud).
 - Lý do: hiện chuỗi lạ (vd `Asia/Tokyo`) được đưa thẳng vào `TZ`; newlib không hiểu IANA nên chạy như UTC, lệch 7–9 giờ mà không báo.
