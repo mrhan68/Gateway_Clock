@@ -12,37 +12,33 @@ extern "C" {
 #define SPIFFS_BASE_PATH         "/spiffs"
 #define SPIFFS_PARTITION_LABEL   "storage"
 
-#define STORAGE_SCHEDULE_PATH    "/spiffs/schedule.json"
-#define STORAGE_DEVICE_LIST_PATH "/spiffs/device_list.json"
-#define STORAGE_RULES_PATH       "/spiffs/rules.json"
 #define STORAGE_CONFIG_PATH      "/spiffs/config.json"
 
+/** Logical configuration file names (each stored as /spiffs/<name>.a and .b — FSD ST-02). */
+#define STORAGE_NAME_RULES     "rules"
+#define STORAGE_NAME_SCHEDULE  "schedule"
+#define STORAGE_NAME_DEVICES   "devices"
+
 /**
- * @brief Khởi tạo phân vùng SPIFFS tại /spiffs, tạo semaphore và cloud_sync_task (FSD §4.3.3)
+ * @brief Khởi tạo phân vùng SPIFFS tại /spiffs (FSD §4.3 ST-01)
  */
 void storage_init(void);
 
 /**
- * @brief Lưu chuỗi JSON lịch biểu vào /spiffs/schedule.json
+ * @brief FSD ST-05: the only way to persist a configuration file. A/B + CRC, skips identical content.
+ * @return true when the content is durably stored (written or already identical).
  */
-bool storage_save_schedule_json(const char *json_str);
+bool storage_save(const char *name, const char *json);
 
 /**
- * @brief Đọc nội dung /spiffs/schedule.json
- * @return Con trỏ chuỗi heap (caller PHẢI free), hoặc "[]" nếu file rỗng/không tồn tại
+ * @brief FSD ST-03: newest valid copy (caller frees), or NULL when none is valid.
+ * When no A/B copy exists, imports the first readable legacy path once (ST-09) and renames
+ * all legacy paths to "*.imported".
  */
-char *storage_load_schedule_json(void);
+char *storage_load(const char *name, const char *const legacy_paths[], int legacy_count);
 
-/**
- * @brief Lưu chuỗi JSON danh sách thiết bị vào /spiffs/device_list.json
- */
-bool storage_save_device_list_json(const char *json_str);
-
-/**
- * @brief Đọc nội dung /spiffs/device_list.json
- * @return Con trỏ chuỗi heap (caller PHẢI free)
- */
-char *storage_load_device_list_json(void);
+/** Removes both copies of a configuration file (factory reset). */
+void storage_remove(const char *name);
 
 /**
  * @brief Kiểm tra xem phân vùng SPIFFS đã được mount thành công chưa

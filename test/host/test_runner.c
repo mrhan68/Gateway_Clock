@@ -65,6 +65,18 @@ int main(int argc, char **argv) {
     printf("\n--- [Suite 6: PA2 Deterministic Luhn IMEI & Pairing Claim PIN] ---\n");
     run_config_imei_tests();
 
+    printf("\n--- [Suite 7: Storage A/B + CRC (ST-02..04)] ---\n");
+    run_storage_ab_tests();
+
+    printf("\n--- [Suite 8: Timezone table (RTC-06)] ---\n");
+    run_rtc_tz_tests();
+
+    printf("\n--- [Suite 9: SD sync queue (SD-02..04)] ---\n");
+    run_sync_queue_tests();
+
+    printf("\n--- [Suite 10: SoftAP password & factory reset (WP-02, WP-07)] ---\n");
+    run_config_reset_tests();
+
     printf("\n=====================================================\n");
     if (g_tests_failed == 0) {
         printf(" ALL TESTS PASSED (%d/%d tests successful)\n", g_tests_run, g_tests_run);

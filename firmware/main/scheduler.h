@@ -13,8 +13,6 @@ extern "C" {
 #endif
 
 #define MAX_SCHEDULE_ENTRIES 16
-#define SD_SCHEDULE_PATH     "/sdcard/schedule.json"
-#define SPIFFS_SCHEDULE_PATH "/spiffs/schedule.json"
 
 typedef struct {
     int id;

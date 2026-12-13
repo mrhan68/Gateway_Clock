@@ -7,7 +7,9 @@
 #include "esp_spiffs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include <unistd.h>
 #include "event_bus.h"
+#include "storage_ab.h"
 
 static const char *TAG = "STORAGE";
 
@@ -19,82 +21,89 @@ bool storage_is_mounted(void)
     return s_mounted;
 }
 
-static bool write_file_string(const char *path, const char *str)
+/**
+ * FSD ST-02/ST-04/ST-05: single write path for configuration files (A/B + CRC).
+ */
+bool storage_save(const char *name, const char *json)
 {
-    if (!s_mounted || !path || !str) return false;
-
+    if (!s_mounted || !name || !json) return false;
     if (s_storage_mutex) xSemaphoreTake(s_storage_mutex, portMAX_DELAY);
-
-    FILE *f = fopen(path, "w");
-    if (!f) {
-        ESP_LOGE(TAG, "Failed to open file '%s' for writing", path);
-        if (s_storage_mutex) xSemaphoreGive(s_storage_mutex);
-        return false;
-    }
-
-    size_t len = strlen(str);
-    size_t written = fwrite(str, 1, len, f);
-    fclose(f);
-
+    storage_ab_result_t r = storage_ab_save(SPIFFS_BASE_PATH, name, json, strlen(json));
     if (s_storage_mutex) xSemaphoreGive(s_storage_mutex);
-    return (written == len);
+
+    if (r == STORAGE_AB_WRITTEN) {
+        ESP_LOGI(TAG, "[STORAGE] %s: saved (%u bytes)", name, (unsigned)strlen(json));
+    } else if (r == STORAGE_AB_UNCHANGED) {
+        ESP_LOGD(TAG, "[STORAGE] %s: unchanged, write skipped", name);
+    } else {
+        ESP_LOGE(TAG, "[STORAGE] %s: save FAILED (%d), previous copy kept", name, (int)r);
+    }
+    return r == STORAGE_AB_WRITTEN || r == STORAGE_AB_UNCHANGED;
 }
 
-static char* read_file_string(const char *path, const char *default_val)
+/** Reads a whole small file into a malloc'd buffer (legacy import only). */
+static char *read_legacy_file(const char *path)
 {
-    if (!s_mounted || !path) {
-        return default_val ? strdup(default_val) : NULL;
-    }
-
-    if (s_storage_mutex) xSemaphoreTake(s_storage_mutex, portMAX_DELAY);
-
-    struct stat st;
-    if (stat(path, &st) != 0 || st.st_size == 0) {
-        if (s_storage_mutex) xSemaphoreGive(s_storage_mutex);
-        return default_val ? strdup(default_val) : NULL;
-    }
-
     FILE *f = fopen(path, "r");
-    if (!f) {
-        if (s_storage_mutex) xSemaphoreGive(s_storage_mutex);
-        return default_val ? strdup(default_val) : NULL;
-    }
-
-    char *buf = (char *)malloc(st.st_size + 1);
-    if (!buf) {
-        fclose(f);
-        if (s_storage_mutex) xSemaphoreGive(s_storage_mutex);
-        return default_val ? strdup(default_val) : NULL;
-    }
-
-    size_t read_bytes = fread(buf, 1, st.st_size, f);
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0 || sz > STORAGE_AB_MAX_PAYLOAD) { fclose(f); return NULL; }
+    char *buf = (char *)malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return NULL; }
+    size_t rd = fread(buf, 1, (size_t)sz, f);
     fclose(f);
-    buf[read_bytes] = '\0';
-
-    if (s_storage_mutex) xSemaphoreGive(s_storage_mutex);
+    buf[rd] = '\0';
     return buf;
 }
 
-bool storage_save_schedule_json(const char *json_str)
+/**
+ * FSD ST-03 + ST-09 migration: returns the newest valid A/B copy of `name`.
+ * If none exists, imports the first readable legacy file (old /sdcard/X.json or /spiffs/X.json)
+ * once, saves it as A/B, and renames every legacy file to "<path>.imported".
+ */
+char *storage_load(const char *name, const char *const legacy_paths[], int legacy_count)
 {
-    ESP_LOGI(TAG, "Saving schedule to %s...", STORAGE_SCHEDULE_PATH);
-    return write_file_string(STORAGE_SCHEDULE_PATH, json_str);
+    if (!s_mounted || !name) return NULL;
+
+    if (s_storage_mutex) xSemaphoreTake(s_storage_mutex, portMAX_DELAY);
+    uint32_t seq = 0;
+    char *data = storage_ab_load(SPIFFS_BASE_PATH, name, NULL, &seq);
+    if (s_storage_mutex) xSemaphoreGive(s_storage_mutex);
+    if (data) {
+        ESP_LOGI(TAG, "[STORAGE] %s: loaded copy seq=%lu", name, (unsigned long)seq);
+        return data;
+    }
+
+    for (int i = 0; i < legacy_count && !data; i++) {
+        if (legacy_paths[i]) data = read_legacy_file(legacy_paths[i]);
+        if (data) ESP_LOGW(TAG, "[STORAGE] %s: importing legacy file %s (ST-09)", name, legacy_paths[i]);
+    }
+    if (data) {
+        storage_save(name, data);
+        for (int i = 0; i < legacy_count; i++) {
+            if (!legacy_paths[i]) continue;
+            char to[96];
+            snprintf(to, sizeof(to), "%s.imported", legacy_paths[i]);
+            unlink(to);
+            if (rename(legacy_paths[i], to) == 0) {
+                ESP_LOGW(TAG, "[STORAGE] %s -> %s", legacy_paths[i], to);
+            }
+        }
+        return data;
+    }
+
+    ESP_LOGW(TAG, "[STORAGE] %s: no valid copy", name);
+    return NULL;
 }
 
-char *storage_load_schedule_json(void)
+void storage_remove(const char *name)
 {
-    return read_file_string(STORAGE_SCHEDULE_PATH, "[]");
-}
-
-bool storage_save_device_list_json(const char *json_str)
-{
-    ESP_LOGI(TAG, "Saving device list to %s...", STORAGE_DEVICE_LIST_PATH);
-    return write_file_string(STORAGE_DEVICE_LIST_PATH, json_str);
-}
-
-char *storage_load_device_list_json(void)
-{
-    return read_file_string(STORAGE_DEVICE_LIST_PATH, "[]");
+    if (!name) return;
+    if (s_storage_mutex) xSemaphoreTake(s_storage_mutex, portMAX_DELAY);
+    storage_ab_remove(SPIFFS_BASE_PATH, name);
+    if (s_storage_mutex) xSemaphoreGive(s_storage_mutex);
 }
 
 void storage_init(void)

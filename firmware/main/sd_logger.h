@@ -21,42 +21,7 @@ extern "C" {
 #define SD_TELEMETRY_DIR         "/sdcard/data/telemetry"
 #define SD_LOGS_DIR              "/sdcard/logs"
 
-#define SYNC_QUEUE_MAGIC         0x53594E43  // "SYNC" in ASCII
-
-// Kiểu bản ghi Store-and-Forward
-#define SYNC_REC_TYPE_TELEMETRY  0x01
-#define SYNC_REC_TYPE_EVENT_LOG  0x02
-#define SYNC_REC_TYPE_CMD_ACK    0x03
-
-/**
- * @brief Cấu trúc Header nhị phân Store-and-Forward Sync Queue (FSD §4.11.3, đúng 24 bytes)
- * Khớp 100% với tests/host/test_sync_queue.py
- */
-typedef struct __attribute__((packed)) {
-    uint32_t magic;          // 0x53594E43 ("SYNC")
-    uint32_t write_offset;   // Con trỏ vị trí byte ghi tiếp theo
-    uint32_t read_offset;    // Con trỏ vị trí byte đã ack
-    uint32_t total_records;  // Tổng số bản ghi
-    uint32_t unacked_count;  // Số bản ghi chờ gửi
-    uint32_t crc32;          // Checksum CRC32 của 20 bytes đầu
-} sync_queue_header_t;
-
-/**
- * @brief Cấu trúc Bản ghi nhị phân Store-and-Forward Sync Queue (FSD §4.11.3, đúng 172 bytes)
- * Khớp 100% với tests/host/test_sync_queue.py (<IBBH32s128sI)
- */
-typedef struct __attribute__((packed)) {
-    uint32_t timestamp;      // 4 bytes: Unix epoch timestamp
-    uint8_t  record_type;    // 1 byte: 0x01=telemetry, 0x02=event_log, 0x03=command_ack
-    uint8_t  flags;          // 1 byte: bit 0: QoS1, bit 1: encrypted
-    uint16_t payload_len;    // 2 bytes: chiều dài chuỗi trong buffer payload (1..128)
-    char     device_id[32];  // 32 bytes: Định danh thiết bị (null-terminated)
-    char     payload[128];   // 128 bytes: Chuỗi JSON telemetry, event log, hoặc command ACK UUID
-    uint32_t crc32;          // 4 bytes: Checksum CRC32 của 168 bytes đầu
-} sync_queue_record_t;
-
-_Static_assert(sizeof(sync_queue_header_t) == 24, "sync_queue_header_t must be 24 bytes");
-_Static_assert(sizeof(sync_queue_record_t) == 172, "sync_queue_record_t must be 172 bytes");
+#include "sync_queue.h"   // record/header layout + queue logic (FSD §4.11.3, SD-02..04)
 
 /**
  * @brief Khởi tạo giao tiếp MicroSD SPI2_HOST, mount FATFS và tạo sd_log_task (FSD §4.11)

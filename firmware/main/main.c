@@ -42,11 +42,17 @@
 #include "storage.h"
 #include "sd_logger.h"
 #include "board_led.h"
+#include "driver/gpio.h"
 
 static const char *TAG = "MAIN";
 
 void app_main(void)
 {
+    // Buzzer is low-level triggered (GPIO 5): drive it HIGH (silent) before anything else.
+    // The 12 kΩ pull-up to 3.3 V keeps it silent while ROM/bootloader run (plan 2.5m).
+    gpio_set_level(DISPLAY_BUZZER_GPIO, !DISPLAY_BUZZER_ACTIVE_LEVEL);
+    gpio_set_direction(DISPLAY_BUZZER_GPIO, GPIO_MODE_OUTPUT);
+
     // Tắt ngay lập tức LED RGB trên bo mạch khi vừa cấp nguồn
     board_led_init();
 
@@ -55,7 +61,7 @@ void app_main(void)
 
     ESP_LOGI(TAG, "==================================================");
     ESP_LOGI(TAG, "[BOOT] Starting Smart Clock Edge Gateway");
-    ESP_LOGI(TAG, "Hardware: ESP32-S3 Bare-board (/dev/ttyACM0 / COM7)");
+    ESP_LOGI(TAG, "Hardware: ESP32-S3 (USB Serial/JTAG console)");
     ESP_LOGI(TAG, "Firmware: Complete FSD Ecosystem (Relays + Display + Storage + SD)");
     ESP_LOGI(TAG, "==================================================");
 
@@ -81,7 +87,7 @@ void app_main(void)
     relay_controller_init();
 
     // 5. Task Supervisor & Watchdog (FSD §4.14 Step 5)
-    ESP_LOGI(TAG, "[BOOT 5/16] Initializing Task Supervisor (Active Mask 0x7F, TWDT 15s)...");
+    ESP_LOGI(TAG, "[BOOT 5/16] Initializing Task Supervisor (Active Mask 0x7F, stall 15s, TWDT 10s)...");
     supervisor_init();
     supervisor_set_active_tasks(TASK_ACTIVE_MASK_PRODUCTION);
 
@@ -100,10 +106,13 @@ void app_main(void)
     // 9. MicroSD Logger & Store-and-Forward Sync Queue (FSD §4.14 Step 9)
     ESP_LOGI(TAG, "[BOOT 9/17] Initializing MicroSD Logger & Sync Queue...");
     sd_logger_init();
+    supervisor_log_boot_record();   // FSD SD-05: abnormal reset → logs/crash.log
 
     // 10. Configuration Manager: Nạp /spiffs/config.json (FSD §4.14 Step 10)
     ESP_LOGI(TAG, "[BOOT 10/17] Initializing Config Manager (loading config.json)...");
     config_manager_init();
+    // RTC-06: apply the stored timezone (falls back to ICT-7 set by app_rtc_init when invalid)
+    app_rtc_set_timezone(config_manager_get()->timezone);
 
     // 11. Wi-Fi Provisioning & Connection (FSD §4.14 Step 11)
     ESP_LOGI(TAG, "[BOOT 11/17] Initializing Wi-Fi & Web Provisioning Server...");

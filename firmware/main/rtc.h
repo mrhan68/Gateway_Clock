@@ -29,7 +29,8 @@ bool app_rtc_sync_from_ntp_and_save(void);
 /**
  * @brief Thiet lap timezone cho he thong
  */
-void app_rtc_set_timezone(const char *tz_string);
+/** FSD RTC-06: accepts only zones of the §4.2.3 table; returns false (and keeps the old zone) otherwise. */
+bool app_rtc_set_timezone(const char *tz_string);
 
 /**
  * @brief Lay chuoi thoi gian da duoc format (YYYY-MM-DD HH:MM:SS)
@@ -43,7 +44,7 @@ bool app_rtc_set_time(const struct tm *timeinfo);
 
 /**
  * @brief Kiểm tra tính hợp lệ của thời gian hệ thống (FSD §4.2 / FR-RTC-01)
- * @return true nếu năm >= 2020 (đã đồng bộ DS3231 hoặc NTP), false nếu chưa đồng bộ
+ * @return FSD RTC-03: true only after DS3231 restore (valid year), NTP sync, or a manual set
  */
 bool rtc_is_valid(void);
 

@@ -283,7 +283,48 @@ static void test_cooling_override_arms_300s_heater_lockout(void) {
     TEST_ASSERT_TRUE(strcmp(g_mock_last_rule_action.action_command, "ON") == 0);
 }
 
+// ── FSD RE-01: no stored rules → empty list; the firmware never creates rules ──
+extern void mock_storage_set_rules(const char *json);
+extern int g_mock_storage_save_count;
+extern bool g_mock_safe_mode;
+
+static void test_re01_no_storage_means_empty_and_no_write(void) {
+    mock_storage_set_rules(NULL);
+    g_mock_storage_save_count = 0;
+    rule_engine_init();
+    TEST_ASSERT_EQUAL_INT(0, rule_engine_get_rule_count());
+    TEST_ASSERT_EQUAL_INT(0, g_mock_storage_save_count);   // nothing invented, nothing written
+}
+
+static void test_re01_unreadable_storage_means_empty(void) {
+    mock_storage_set_rules("{not json");
+    rule_engine_init();
+    TEST_ASSERT_EQUAL_INT(0, rule_engine_get_rule_count());
+}
+
+static void test_re01_loads_stored_rules(void) {
+    mock_storage_set_rules("[{\"id\":7,\"sensor_device_id\":\"s1\",\"condition_type\":\"gt\",\"threshold\":30,"
+                           "\"target_device_id\":\"relay_1\",\"action_command\":\"ON\",\"enabled\":true}]");
+    rule_engine_init();
+    TEST_ASSERT_EQUAL_INT(1, rule_engine_get_rule_count());
+    mock_storage_set_rules(NULL);
+}
+
+static void test_sup05_safe_mode_skips_stored_rules(void) {
+    mock_storage_set_rules("[{\"id\":7,\"sensor_device_id\":\"s1\",\"condition_type\":\"gt\",\"threshold\":30,"
+                           "\"target_device_id\":\"relay_1\",\"action_command\":\"ON\",\"enabled\":true}]");
+    g_mock_safe_mode = true;
+    rule_engine_init();
+    g_mock_safe_mode = false;
+    TEST_ASSERT_EQUAL_INT(0, rule_engine_get_rule_count());
+    mock_storage_set_rules(NULL);
+}
+
 void run_rule_engine_tests(void) {
+    RUN_TEST(test_re01_no_storage_means_empty_and_no_write);
+    RUN_TEST(test_re01_unreadable_storage_means_empty);
+    RUN_TEST(test_re01_loads_stored_rules);
+    RUN_TEST(test_sup05_safe_mode_skips_stored_rules);
     RUN_TEST(test_hysteresis_deadband_and_cooldown_60s);
     RUN_TEST(test_multi_metric_ble_packet_triggers_humidity_rule);
     RUN_TEST(test_manual_override_priority);

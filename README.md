@@ -37,8 +37,8 @@ ESP32-S3 smart clock and edge gateway: reads BLE temperature/humidity sensors, r
 | I2C0 (SDA 8, SCL 9, 400 kHz) | OLED SSD1327 `0x3C`, RTC DS3231 `0x68` (both optional — firmware falls back to virtual display / SNTP clock) |
 | MicroSD (SPI) | CS 10, MOSI 11, CLK 12, MISO 13 |
 | Relays (active-high, boot LOW) | GPIO 15 = Fan, 16 = Heater, 17 = Dehumidifier, 18 = Aux/Light |
-| Buzzer | GPIO 5, active-low |
-| Buttons | GPIO 0 (BOOT): during alarm short press = snooze 9 min, hold 2 s = dismiss; otherwise hold 5 s = reset: clears **rules, schedules, Wi-Fi credentials and SoftAP password**, rotates the claim PIN, and opens the SoftAP (no reboot). GPIO 4 (active-high): next OLED page |
+| Buzzer | GPIO 5, active-low, external 12 kΩ pull-up to 3.3 V (silent during reset) |
+| Buttons | GPIO 0 (BOOT): during alarm short press = snooze 9 min, hold 2 s = dismiss; otherwise hold 5 s = **factory reset** (see 3.4). GPIO 4 (active-high): next OLED page. GPIO 7 (active-low, internal pull-up, button to GND): hold 3 s = open the SoftAP for 10 min without changing any config |
 | On-board RGB LED | Turned off at boot (`board_led.c`, GPIO 48 on DevKitC-1) |
 
 Wiring details: [docs/HARDWARE_WIRING_GUIDE.md](docs/HARDWARE_WIRING_GUIDE.md).
@@ -74,9 +74,11 @@ Source: `firmware/main/` (ESP-IDF project `smart_clock_gateway`).
 | `display.c/.h` | OLED pages 1/4 clock + temp/hum, 2/4 upcoming schedules, 3/4 relay status, 4/4 cloud pairing (IMEI + PIN); SoftAP setup screen; buzzer, buttons, alarm snooze |
 | `rtc.c/.h` | DS3231 + SNTP (`pool.ntp.org`, `time.google.com`), default TZ `ICT-7` |
 | `storage.c/.h` | SPIFFS mount (`/spiffs`) |
-| `sd_logger.c/.h` | MicroSD CSV log + binary store-and-forward queue (`sync_queue.bin`) with backfill on MQTT reconnect |
+| `sd_logger.c/.h` | MicroSD CSV log + binary store-and-forward queue (`sync_queue.bin`, logic in `sync_queue.c`: ≤ 50 000 records, oldest dropped, file shrinks when empty). Backfill sends 20 records per `telemetry/batch` and advances only on PUBACK |
+| `storage.c`, `storage_ab.c` | Rules/schedules on SPIFFS as two CRC-checked copies (`<name>.a`/`.b`); the newest valid copy wins |
+| `rtc_tz.c` | Timezone table (IANA → POSIX); unknown zones are rejected |
 | `config_manager.c/.h` | NVS config, IMEI (derived from MAC, Luhn-valid), claim PIN, local API key |
-| `wifi_provisioning.c/.h` | STA + SoftAP `SmartClock-Setup` (192.168.4.1) captive portal |
+| `wifi_provisioning.c/.h` | STA + SoftAP `SmartClock-Setup` (192.168.4.1, always WPA2) captive portal; SoftAP turns off after 5 min of stable STA and back on after STA is lost > 2 min, when no Wi-Fi is saved, or via GPIO 7 |
 | `web_server.c/.h` | On-device web UI + REST API + OTA upload |
 | `mqtt_adapter.c/.h`, `uplink.c/.h` | MQTT client (TLS, LWT) and periodic telemetry (default every 10 s) |
 | `serial_cli.c/.h` | Serial console (`help` lists commands) |
@@ -109,7 +111,9 @@ Source: `firmware/main/` (ESP-IDF project `smart_clock_gateway`).
 
 ### 3.4 Local REST API (port 80)
 
-Write endpoints require header `X-API-Key: <key>` (key is generated on first boot; read it with the serial command `config show`, change with `config set apikey <key>`). Wi-Fi endpoints also accept requests coming through the SoftAP without a key.
+Write endpoints require header `X-API-Key: <key>` (key is generated on first boot; read it with the serial command `config show`, change with `config set apikey <key>`). Wi-Fi endpoints also accept requests coming through the SoftAP without a key. `/api/status` includes `claim_pin` only for SoftAP clients or with a valid key.
+
+SoftAP password: a per-device 10-character password generated on first boot and shown **only on the OLED** setup page, unless you set your own (≥ 8 characters). The SoftAP is never open.
 
 | Method | Path | Auth |
 |---|---|---|
@@ -119,7 +123,7 @@ Write endpoints require header `X-API-Key: <key>` (key is generated on first boo
 | GET/POST | `/api/wifi/saved`, `/api/wifi/save`, `/api/wifi/delete`, `/api/wifi/connect`, `/save` | API key or SoftAP client |
 | POST | `/api/system/reboot`, `/api/system/factory_reset`, `/api/system/ota` | API key |
 
-`/api/system/factory_reset` (and CLI `system factory-reset`) clears **only** Wi-Fi credentials and the SoftAP password — unlike the 5 s BOOT hold, which also clears rules and schedules and rotates the claim PIN. The two paths share a name but not a behaviour (tracked in the FSD as WP-07).
+**Factory reset** — one behaviour for all three triggers: BOOT held 5 s, CLI `system factory-reset confirm`, `POST /api/system/factory_reset` with body `{"confirm":true}`. It wipes rules, schedules, saved Wi-Fi networks, the user SoftAP password, `sync_queue.bin` and old SD config files; it generates a new claim PIN and API key; it keeps the gateway id, IMEI, the device SoftAP password, timezone, MQTT URI and CSV logs. The OLED shows `FACTORY RESET`, the board reboots, and on the next MQTT connection it publishes `system/factory_reset` so the cloud unclaims it. You must claim the gateway again afterwards.
 
 ### 3.5 MQTT topics
 
@@ -128,7 +132,7 @@ Prefix: `gateway/<gateway_id>/` (default `gateway_id` = `gw_smartclock_01`; set 
 | Direction | Topic suffix | Content |
 |---|---|---|
 | Gateway → cloud | `status` | `online` / `offline` (retained, LWT) |
-| Gateway → cloud | `announce` | gateway_id, IMEI, MAC, claim PIN, firmware version (retained) |
+| Gateway → cloud | `announce` | gateway_id, IMEI, MAC, claim PIN, firmware version, `reset_reason` (retained) |
 | Gateway → cloud | `telemetry`, `telemetry/batch` | live / backfilled sensor and system data |
 | Gateway → cloud | `events`, `alarm` | relay state changes, alarm events |
 | Gateway → cloud | `device/<id>/command_ack` | command result |
@@ -215,7 +219,7 @@ esptool.py --chip esp32s3 -p /dev/ttyACM0 -b 460800 --before default_reset --aft
 
 First boot: connect to Wi-Fi `SmartClock-Setup`, open `http://192.168.4.1/`, pick your Wi-Fi network. Or use the serial console: `config set wifi <ssid> <pass>`.
 
-Useful serial commands: `help`, `status`, `config show`, `wifi status`, `mqtt status`, `relay status`, `rule list`, `schedule list`, `sd status`, `reboot`.
+Useful serial commands: `help`, `status`, `config show`, `wifi status`, `mqtt status`, `relay status`, `rule list`, `schedule list`, `sd status`, `wifi ap [min]` (open SoftAP), `reboot`. Every boot prints `[BOOT] reset_reason=… bootloop=N`; abnormal resets are appended to `/sdcard/logs/crash.log`. Three abnormal resets in a row → safe mode (rules and schedules not loaded, OLED shows `SAFE MODE`).
 
 ### 6.2 Backend
 

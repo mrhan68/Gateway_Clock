@@ -18,6 +18,8 @@
 #include "cJSON.h"
 #include "mqtt_adapter.h"
 #include "sd_logger.h"
+#include "storage.h"
+#include "supervisor.h"
 
 static const char *TAG = "RULE_ENGINE";
 
@@ -83,67 +85,6 @@ static uint32_t get_current_epoch(void)
     return (uint32_t)(esp_timer_get_time() / 1000000ULL);
 }
 
-static void load_default_rules(void)
-{
-    s_rule_count = 0;
-
-    // Rule 1: High temperature turns on cooling fan (FSD §4.7.5: threshold 30.0, hysteresis 1.5, cooldown 60)
-    s_rules[s_rule_count++] = (automation_rule_t){
-        .id = 1,
-        .device_id = "sensor_temp_01",
-        .condition_type = RULE_CONDITION_SENSOR_GT,
-        .threshold = 30.0f,
-        .hysteresis = 1.5f,
-        .cooldown_s = 60,
-        .target_device_id = "relay_1",
-        .action_command = "ON",
-        .is_active = true,
-        .current_state = false,
-        .last_triggered_ts = 0,
-        .lockout_until_ts = 0,
-        .last_triggered_mono_us = 0,
-        .lockout_until_mono_us = 0,
-    };
-
-    // Rule 2: Low temperature turns on heater (FSD §4.7.5: threshold 22.0, hysteresis 1.5, cooldown 60)
-    s_rules[s_rule_count++] = (automation_rule_t){
-        .id = 2,
-        .device_id = "sensor_temp_01",
-        .condition_type = RULE_CONDITION_SENSOR_LT,
-        .threshold = 22.0f,
-        .hysteresis = 1.5f,
-        .cooldown_s = 60,
-        .target_device_id = "relay_2",
-        .action_command = "ON",
-        .is_active = true,
-        .current_state = false,
-        .last_triggered_ts = 0,
-        .lockout_until_ts = 0,
-        .last_triggered_mono_us = 0,
-        .lockout_until_mono_us = 0,
-    };
-
-    // Rule 3: High humidity turns on dehumidifier (threshold 75.0, hysteresis 2.0, cooldown 60)
-    s_rules[s_rule_count++] = (automation_rule_t){
-        .id = 3,
-        .device_id = "sensor_hum_01",
-        .condition_type = RULE_CONDITION_SENSOR_GT,
-        .threshold = 75.0f,
-        .hysteresis = 2.0f,
-        .cooldown_s = 60,
-        .target_device_id = "relay_3",
-        .action_command = "ON",
-        .is_active = true,
-        .current_state = false,
-        .last_triggered_ts = 0,
-        .lockout_until_ts = 0,
-        .last_triggered_mono_us = 0,
-        .lockout_until_mono_us = 0,
-    };
-
-    ESP_LOGI(TAG, "Loaded %d default automation rules", s_rule_count);
-}
-
 static void normalize_rule_target(const char *target, char *out, size_t out_sz)
 {
     if (!out || out_sz == 0) return;
@@ -177,54 +118,6 @@ static void normalize_rule_target(const char *target, char *out, size_t out_sz)
     out[out_sz - 1] = '\0';
 }
 
-static bool file_matches_content(const char *path, const char *content, size_t len)
-{
-    struct stat st;
-    if (stat(path, &st) != 0 || (size_t)st.st_size != len) {
-        return false;
-    }
-    FILE *f = fopen(path, "r");
-    if (!f) return false;
-    char *buf = (char *)malloc(len + 1);
-    if (!buf) {
-        fclose(f);
-        return false;
-    }
-    size_t rd = fread(buf, 1, len, f);
-    fclose(f);
-    bool same = (rd == len && memcmp(buf, content, len) == 0);
-    free(buf);
-    return same;
-}
-
-static bool write_file_atomic(const char *path, const char *content, size_t len)
-{
-    if (file_matches_content(path, content, len)) {
-        return true;
-    }
-
-    char tmp_path[96];
-    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
-    FILE *f = fopen(tmp_path, "w");
-    if (f != NULL) {
-        size_t wr = fwrite(content, 1, len, f);
-        fclose(f);
-        if (wr == len) {
-            unlink(path);
-            if (rename(tmp_path, path) == 0) {
-                return true;
-            }
-        }
-        unlink(tmp_path);
-    }
-
-    f = fopen(path, "w");
-    if (!f) return false;
-    size_t wr = fwrite(content, 1, len, f);
-    fclose(f);
-    return (wr == len);
-}
-
 static cJSON *build_rules_json_array_locked(void)
 {
     cJSON *arr = cJSON_CreateArray();
@@ -248,36 +141,18 @@ static cJSON *build_rules_json_array_locked(void)
     return arr;
 }
 
+// FSD ST-05/ST-09: rules live only in SPIFFS A/B copies, written through storage_save().
 static void save_rules_to_storage(void)
 {
     cJSON *arr = build_rules_json_array_locked();
     if (!arr) return;
-
     char *str = cJSON_PrintUnformatted(arr);
     cJSON_Delete(arr);
-
     if (str != NULL) {
-        size_t len = strlen(str);
-        bool sd_mounted = sd_logger_is_mounted();
-        bool saved = false;
-
-        if (sd_mounted) {
-            if (write_file_atomic(SD_RULES_STORAGE_PATH, str, len)) {
-                saved = true;
-            } else {
-                ESP_LOGW(TAG, "Failed to save rules to %s", SD_RULES_STORAGE_PATH);
-            }
-        }
-
-        if (write_file_atomic(SPIFFS_RULES_STORAGE_PATH, str, len)) {
-            saved = true;
+        if (storage_save(STORAGE_NAME_RULES, str)) {
+            ESP_LOGI(TAG, "Saved %d rules (SPIFFS A/B)", s_rule_count);
         } else {
-            ESP_LOGW(TAG, "Failed to save rules to %s", SPIFFS_RULES_STORAGE_PATH);
-        }
-
-        if (saved) {
-            ESP_LOGI(TAG, "Saved %d rules to %s", s_rule_count,
-                     sd_mounted ? SD_RULES_STORAGE_PATH : SPIFFS_RULES_STORAGE_PATH);
+            ESP_LOGW(TAG, "Failed to save %d rules", s_rule_count);
         }
         cJSON_free(str);
     }
@@ -341,48 +216,18 @@ static bool parse_rule_item(const cJSON *item, automation_rule_t *r)
     return true;
 }
 
-static bool load_rules_from_file(const char *path)
+static bool parse_rules_buffer(const char *buf)
 {
-    FILE *f = fopen(path, "r");
-    if (f == NULL) {
-        return false;
-    }
-
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-
-    if (sz <= 0 || sz > 16384) {
-        fclose(f);
-        return false;
-    }
-
-    char *buf = (char *)malloc((size_t)sz + 1);
-    if (buf == NULL) {
-        fclose(f);
-        return false;
-    }
-
-    size_t read_bytes = fread(buf, 1, (size_t)sz, f);
-    fclose(f);
-    buf[read_bytes] = '\0';
-
     cJSON *root = cJSON_Parse(buf);
-    free(buf);
-    if (root == NULL) {
-        return false;
-    }
+    if (root == NULL) return false;
 
     const cJSON *arr = NULL;
     if (cJSON_IsArray(root)) {
         arr = root;
     } else if (cJSON_IsObject(root)) {
         const cJSON *rules = cJSON_GetObjectItem(root, "rules");
-        if (rules && cJSON_IsArray(rules)) {
-            arr = rules;
-        }
+        if (rules && cJSON_IsArray(rules)) arr = rules;
     }
-
     if (arr == NULL) {
         cJSON_Delete(root);
         return false;
@@ -397,32 +242,41 @@ static bool load_rules_from_file(const char *path)
             s_rules[s_rule_count++] = r;
         }
     }
-
     cJSON_Delete(root);
-    ESP_LOGI(TAG, "Loaded %d rules from storage %s", s_rule_count, path);
     return true;
 }
 
-static bool load_rules_from_storage(void)
+/**
+ * FSD RE-01 + ST-03: load rules from SPIFFS A/B; no valid copy → empty list.
+ * The firmware never creates rules on its own. Old /sdcard and /spiffs JSON files are
+ * imported once (ST-09). In safe mode (SUP-05) nothing is loaded.
+ */
+static void load_rules_from_storage(void)
 {
-    if (sd_logger_is_mounted() && load_rules_from_file(SD_RULES_STORAGE_PATH)) {
-        return true;
+    s_rule_count = 0;
+    if (supervisor_is_safe_mode()) {
+        ESP_LOGW(TAG, "SAFE MODE: rules not loaded");
+        return;
     }
-    if (load_rules_from_file(SPIFFS_RULES_STORAGE_PATH)) {
-        return true;
+    static const char *const legacy[] = { "/sdcard/rules.json", "/spiffs/rules.json" };
+    char *buf = storage_load(STORAGE_NAME_RULES, legacy, 2);
+    if (buf == NULL) {
+        ESP_LOGI(TAG, "No stored rules: starting with an empty rule list (RE-01)");
+        return;
     }
-    ESP_LOGI(TAG, "Rules storage file not found. Using defaults.");
-    return false;
+    if (!parse_rules_buffer(buf)) {
+        ESP_LOGW(TAG, "Stored rules unreadable: starting with an empty rule list (RE-01)");
+        s_rule_count = 0;
+    }
+    free(buf);
+    ESP_LOGI(TAG, "Loaded %d rules from storage", s_rule_count);
 }
 
 void rule_engine_reload_rules(void)
 {
     ESP_LOGI(TAG, "Reloading rules from storage...");
     lock_rules();
-    if (!load_rules_from_storage()) {
-        load_default_rules();
-        save_rules_to_storage();
-    }
+    load_rules_from_storage();
     unlock_rules();
 }
 
@@ -961,10 +815,7 @@ void rule_engine_init(void)
     }
 
     lock_rules();
-    if (!load_rules_from_storage()) {
-        load_default_rules();
-        save_rules_to_storage();
-    }
+    load_rules_from_storage();
     unlock_rules();
 
     // Register handlers according to FSD §4.7.3 & §4.7.5

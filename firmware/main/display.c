@@ -323,8 +323,26 @@ static int get_upcoming_schedules(const struct tm *ti, schedule_entry_t *out_ent
 
 static schedule_entry_t s_render_upcoming[3];
 
+static volatile bool s_banner_frozen = false;
+
+void display_show_banner(const char *line1, const char *line2)
+{
+    if (s_display_mutex != NULL) xSemaphoreTake(s_display_mutex, portMAX_DELAY);
+    s_banner_frozen = true;   // nothing renders over the banner until reboot
+    if (s_oled_detected) {
+        ssd1327_clear();
+        ssd1327_draw_string(4, 40, line1 ? line1 : "", 0xF, 2);
+        ssd1327_draw_string(4, 76, line2 ? line2 : "", 0xA, 1);
+        ssd1327_flush();
+    }
+    printf("\n[DISPLAY] %s %s\n", line1 ? line1 : "", line2 ? line2 : "");
+    fflush(stdout);
+    if (s_display_mutex != NULL) xSemaphoreGive(s_display_mutex);
+}
+
 void display_render(void)
 {
+    if (s_banner_frozen) return;
     if (s_display_mutex != NULL) xSemaphoreTake(s_display_mutex, portMAX_DELAY);
 
     char time_str[32] = {0};
@@ -364,7 +382,13 @@ void display_render(void)
                 case DISPLAY_SCREEN_CLOCK_TEMP: {
                     // Header Bar (Thứ, ngày/tháng, trạng thái Wi-Fi, MQTT)
                     char header_buf[32];
-                    snprintf(header_buf, sizeof(header_buf), "%s %02d/%02d", wday, ti.tm_mday, ti.tm_mon + 1);
+                    if (supervisor_is_safe_mode()) {
+                        snprintf(header_buf, sizeof(header_buf), "SAFE MODE");          // SUP-05
+                    } else if (rtc_is_valid()) {
+                        snprintf(header_buf, sizeof(header_buf), "%s %02d/%02d", wday, ti.tm_mday, ti.tm_mon + 1);
+                    } else {
+                        snprintf(header_buf, sizeof(header_buf), "-- --/--");           // RTC-04
+                    }
                     ssd1327_draw_string(4, 4, header_buf, 0xC, 1);
 
                     char net_buf[16];
@@ -374,7 +398,11 @@ void display_render(void)
 
                     // Đồng hồ lớn chính giữa màn hình (Scale 2)
                     char clock_buf[16];
-                    snprintf(clock_buf, sizeof(clock_buf), "%02d:%02d:%02d", ti.tm_hour, ti.tm_min, ti.tm_sec);
+                    if (rtc_is_valid()) {
+                        snprintf(clock_buf, sizeof(clock_buf), "%02d:%02d:%02d", ti.tm_hour, ti.tm_min, ti.tm_sec);
+                    } else {
+                        snprintf(clock_buf, sizeof(clock_buf), "--:--:--");             // RTC-04: no invented time
+                    }
                     ssd1327_draw_string(16, 26, clock_buf, 0xF, 2);
 
                     ssd1327_draw_hline(0, 48, 128, 0x6);
@@ -481,15 +509,29 @@ void display_render(void)
                     char line_buf[24];
                     ssd1327_draw_string(28, 4, "WI-FI SETUP", 0xF, 1);
                     ssd1327_draw_hline(0, 15, 128, 0x6);
-                    ssd1327_draw_string(2, 22, "AP: SmartClock-Setup", 0xE, 1);
-                    ssd1327_draw_string(2, 36, "IP: 192.168.4.1", 0xF, 1);
-                    ssd1327_draw_hline(0, 50, 128, 0x4);
+                    ssd1327_draw_string(2, 20, "AP: SmartClock-Setup", 0xE, 1);
+                    // WP-02: the password is only ever shown here (physical presence)
+                    const gateway_config_t *pcfg = config_manager_get();
+                    if (pcfg && pcfg->softap_password[0] != '\0') {
+                        ssd1327_draw_string(2, 32, "PW: (user-set)", 0xF, 1);
+                    } else {
+                        snprintf(line_buf, sizeof(line_buf), "PW: %s", config_manager_get_softap_effective_password());
+                        ssd1327_draw_string(2, 32, line_buf, 0xF, 1);
+                    }
+                    ssd1327_draw_string(2, 44, "IP: 192.168.4.1", 0xF, 1);
+                    ssd1327_draw_hline(0, 56, 128, 0x4);
                     snprintf(line_buf, sizeof(line_buf), "IMEI: %s", config_manager_get_imei());
-                    ssd1327_draw_string(2, 58, line_buf, 0xE, 1);
+                    ssd1327_draw_string(2, 62, line_buf, 0xE, 1);
                     snprintf(line_buf, sizeof(line_buf), "PIN: %s", config_manager_get_claim_pin());
-                    ssd1327_draw_string(2, 74, line_buf, 0xF, 1);
+                    ssd1327_draw_string(2, 76, line_buf, 0xF, 1);
                     ssd1327_draw_hline(0, 90, 128, 0x4);
-                    ssd1327_draw_string(2, 98, "Portal: 192.168.4.1", 0xA, 1);
+                    uint32_t left_s = wifi_provisioning_softap_remaining_s();
+                    if (left_s > 0) {
+                        snprintf(line_buf, sizeof(line_buf), "Open: %lu min left", (unsigned long)((left_s + 59) / 60));
+                    } else {
+                        snprintf(line_buf, sizeof(line_buf), "%s", wifi_provisioning_is_softap() ? "SoftAP: ON" : "SoftAP: OFF");
+                    }
+                    ssd1327_draw_string(2, 98, line_buf, 0xA, 1);
                     ssd1327_draw_string(2, 112, "[WIFI SETUP]", 0x8, 1);
                     break;
                 }
@@ -593,6 +635,7 @@ void display_render(void)
             printf("│ [WIFI SETUP: THIẾT LẬP WI-FI SOFTAP]         │\n");
             printf("│ Tiêu đề    : WI-FI SETUP                     │\n");
             printf("│ SoftAP SSID: SmartClock-Setup                │\n");
+            printf("│ SoftAP pass: (shown on OLED only)            │\n");
             printf("│ IP truy cập: 192.168.4.1                     │\n");
             printf("│ IMEI       : %-31s │\n", config_manager_get_imei());
             printf("│ PIN        : %-31s │\n", config_manager_get_claim_pin());
@@ -676,18 +719,7 @@ static void display_task(void *pvParameters)
                             vTaskDelay(pdMS_TO_TICKS(400));
                             buzzer_stop();
 
-                            rule_engine_clear_rules();
-                            scheduler_clear_entries();
-                            wifi_provisioning_force_reset();
-                            config_manager_rotate_claim_pin();
-
-                            if (s_display_mutex != NULL) xSemaphoreTake(s_display_mutex, portMAX_DELAY);
-                            s_current_screen = DISPLAY_SCREEN_PROVISIONING;
-                            if (s_display_mutex != NULL) xSemaphoreGive(s_display_mutex);
-                            display_render();
-                            rendered_this_tick = true;
-                            event_bus_post(EVT_WIFI_PROVISIONING_STARTED, NULL, 0, false);
-                            ESP_LOGI(TAG, "[FACTORY_RESET] Completed. All personal data erased & Claim PIN rotated. SoftAP OPEN ready.");
+                            supervisor_factory_reset("button");   // WP-07: OLED + wipe + reboot, never returns
                         } else {
                             // Nhấn nhả nhanh: Luân chuyển 4 trang màn hình OLED (1/4 -> 2/4 -> 3/4 -> 4/4 -> 1/4)
                             display_screen_index_t next = advance_normal_screen();
@@ -811,6 +843,15 @@ static void on_wifi_connected_display(const gateway_event_t *evt)
     }
 }
 
+static void on_provisioning_started_display(const gateway_event_t *evt)
+{
+    (void)evt;
+    if (wifi_provisioning_softap_remaining_s() > 0 || !wifi_provisioning_is_connected()) {
+        s_current_screen = DISPLAY_SCREEN_PROVISIONING;
+        display_render();
+    }
+}
+
 static void on_wifi_credentials_received_display(const gateway_event_t *evt)
 {
     (void)evt;
@@ -893,10 +934,11 @@ void display_init(void)
     event_bus_register_handler(EVT_RELAY_STATE_CHANGED, on_relay_state_changed);
     event_bus_register_handler(EVT_WIFI_CONNECTED, on_wifi_connected_display);
     event_bus_register_handler(EVT_WIFI_CREDENTIALS_RECEIVED, on_wifi_credentials_received_display);
+    event_bus_register_handler(EVT_WIFI_PROVISIONING_STARTED, on_provisioning_started_display);
 
     // FSD v1.7 §4.9 DI-07 & FR-DISP-02: Nếu chưa kết nối Wi-Fi Station và chưa có mật khẩu/cấu hình, mặc định hiển thị trang Provisioning
     const gateway_config_t *cfg = config_manager_get();
-    bool has_creds = (cfg && (cfg->softap_password[0] != '\0' || cfg->wifi_ssid[0] != '\0' || cfg->saved_wifi_count > 0));
+    bool has_creds = (cfg && (cfg->wifi_ssid[0] != '\0' || cfg->saved_wifi_count > 0));
     if (!wifi_provisioning_is_connected() && !has_creds) {
         s_current_screen = DISPLAY_SCREEN_PROVISIONING;
     } else {

@@ -10,6 +10,7 @@
 #include "ble_adapter.h"
 #include "esp_random.h"
 #include "esp_mac.h"
+#include "storage.h"
 #if __has_include("secrets.h")
 #include "secrets.h"
 #else
@@ -25,6 +26,9 @@ static char s_mac_str[18] = {0};
 static char s_claim_pin[7] = {0};
 
 static const char CLAIM_PIN_ALPHABET[33] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+// WP-02: no 0/O/o, 1/l/I — readable off the OLED
+static const char SOFTAP_ALPHABET[] = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
+static bool s_factory_reset_pending = false;
 
 void config_manager_compute_imei(const uint8_t mac[6], char *out_imei, size_t out_len)
 {
@@ -88,6 +92,45 @@ static bool is_valid_claim_pin(const char *pin)
         }
     }
     return true;
+}
+
+void config_manager_generate_softap_default(char *out)
+{
+    const uint32_t n = (uint32_t)(sizeof(SOFTAP_ALPHABET) - 1);
+    const uint32_t limit = 256u - (256u % n);   // reject to avoid modulo bias
+    int i = 0;
+    while (i < SOFTAP_DEFAULT_LEN) {
+        uint32_t r = esp_random();
+        for (int b = 0; b < 4 && i < SOFTAP_DEFAULT_LEN; b++, r >>= 8) {
+            uint32_t v = r & 0xFFu;
+            if (v < limit) out[i++] = SOFTAP_ALPHABET[v % n];
+        }
+    }
+    out[SOFTAP_DEFAULT_LEN] = '\0';
+}
+
+bool config_manager_is_valid_softap_default(const char *pw)
+{
+    if (!pw || strlen(pw) != SOFTAP_DEFAULT_LEN) return false;
+    for (int i = 0; i < SOFTAP_DEFAULT_LEN; i++) {
+        if (strchr(SOFTAP_ALPHABET, pw[i]) == NULL) return false;
+    }
+    return true;
+}
+
+const char *config_manager_get_softap_effective_password(void)
+{
+    if (strlen(s_active_config.softap_password) >= SOFTAP_MIN_PASS_LEN) {
+        return s_active_config.softap_password;
+    }
+    return s_active_config.softap_default;
+}
+
+static void generate_api_key(char *out, size_t len)
+{
+    uint32_t r1 = esp_random();
+    uint32_t r2 = esp_random();
+    snprintf(out, len, "%08lx%08lx", (unsigned long)r1, (unsigned long)r2);
 }
 
 static void generate_claim_pin(char out_pin[7])
@@ -330,13 +373,24 @@ esp_err_t config_manager_init(void)
         strncpy(s_active_config.saved_wifi[0].password, s_active_config.wifi_password, sizeof(s_active_config.saved_wifi[0].password) - 1);
     }
 
-    // Đọc SoftAP Password (mặc định "" (OPEN) theo Adaptive SoftAP Security WP-04 / FR-WIFI-01)
+    // WP-02: user SoftAP password (optional, ≥ 8 chars) ...
     len = sizeof(s_active_config.softap_password);
     if (nvs_get_str(handle, "softap_pass", s_active_config.softap_password, &len) != ESP_OK ||
-        strcmp(s_active_config.softap_password, "") == 0 ||
-        (s_active_config.wifi_ssid[0] == '\0' && s_active_config.saved_wifi_count == 0)) {
+        strlen(s_active_config.softap_password) < SOFTAP_MIN_PASS_LEN) {
         s_active_config.softap_password[0] = '\0';
     }
+    // ... and the per-device default, generated once on first boot and never changed
+    len = sizeof(s_active_config.softap_default);
+    if (nvs_get_str(handle, "softap_dflt", s_active_config.softap_default, &len) != ESP_OK ||
+        !config_manager_is_valid_softap_default(s_active_config.softap_default)) {
+        config_manager_generate_softap_default(s_active_config.softap_default);
+        nvs_set_str(handle, "softap_dflt", s_active_config.softap_default);
+        nvs_commit(handle);
+        ESP_LOGI(TAG, "Generated per-device SoftAP password (shown on OLED setup page)");
+    }
+
+    uint8_t fr = 0;
+    s_factory_reset_pending = (nvs_get_u8(handle, "fr_pending", &fr) == ESP_OK && fr == 1);
 
     // Đọc MQTT Broker
     len = sizeof(s_active_config.mqtt_broker_uri);
@@ -354,9 +408,7 @@ esp_err_t config_manager_init(void)
     // Đọc API Key (FR-SEC-02)
     len = sizeof(s_active_config.api_key);
     if (nvs_get_str(handle, "api_key", s_active_config.api_key, &len) != ESP_OK || s_active_config.api_key[0] == '\0') {
-        uint32_t r1 = esp_random();
-        uint32_t r2 = esp_random();
-        snprintf(s_active_config.api_key, sizeof(s_active_config.api_key), "%08lx%08lx", (unsigned long)r1, (unsigned long)r2);
+        generate_api_key(s_active_config.api_key, sizeof(s_active_config.api_key));
         nvs_set_str(handle, "api_key", s_active_config.api_key);
         nvs_commit(handle);
         ESP_LOGW(TAG, "Local API key generated: %s (change via: config set apikey <key>)", s_active_config.api_key);
@@ -376,17 +428,22 @@ esp_err_t config_manager_init(void)
 
     nvs_close(handle);
 
-    // Nạp tệp cấu hình /sdcard/config.json nếu tồn tại (Phương án A - Option A: nạp 1 lần rồi đổi tên thành .bak)
+    // CFG-04: /sdcard/config.json is imported once into NVS and then DELETED (no plaintext
+    // secrets left on the card). A failed import keeps the file. Old .bak copies are removed too.
     struct stat sd_st;
+    if (stat("/sdcard/config.json.bak", &sd_st) == 0 && unlink("/sdcard/config.json.bak") == 0) {
+        ESP_LOGI(TAG, "[CFG] Removed legacy /sdcard/config.json.bak (CFG-04)");
+    }
     if (stat("/sdcard/config.json", &sd_st) == 0) {
-        ESP_LOGI(TAG, "Found /sdcard/config.json on MicroSD card, importing into NVS (Option A)...");
+        ESP_LOGI(TAG, "Found /sdcard/config.json on MicroSD card, importing into NVS...");
         if (config_manager_load_from_file("/sdcard/config.json") == ESP_OK) {
-            unlink("/sdcard/config.json.bak");
-            if (rename("/sdcard/config.json", "/sdcard/config.json.bak") == 0) {
-                ESP_LOGI(TAG, "[CFG] Successfully imported /sdcard/config.json to NVS and renamed to config.json.bak");
+            if (unlink("/sdcard/config.json") == 0) {
+                ESP_LOGI(TAG, "[CFG] Imported /sdcard/config.json into NVS and deleted it (CFG-04)");
             } else {
-                ESP_LOGW(TAG, "[CFG] Imported /sdcard/config.json but failed to rename to .bak");
+                ESP_LOGW(TAG, "[CFG] Imported /sdcard/config.json but could not delete it");
             }
+        } else {
+            ESP_LOGE(TAG, "[CFG] Import of /sdcard/config.json failed, file kept");
         }
     } else {
         // Nạp tệp cấu hình /spiffs/config.json nếu tồn tại (FSD §4.12.2 & FR-CFG-01)
@@ -510,6 +567,10 @@ esp_err_t config_manager_set_wifi(const char *ssid, const char *password)
 
 esp_err_t config_manager_set_softap_password(const char *password)
 {
+    if (password && password[0] != '\0' &&
+        (strlen(password) < SOFTAP_MIN_PASS_LEN || strlen(password) >= sizeof(s_active_config.softap_password))) {
+        return ESP_ERR_INVALID_ARG;   // WP-02: WPA2 needs 8..63, never open
+    }
     if (!password || password[0] == '\0') {
         s_active_config.softap_password[0] = '\0';
     } else {
@@ -521,13 +582,42 @@ esp_err_t config_manager_set_softap_password(const char *password)
 
 esp_err_t config_manager_factory_reset(void)
 {
-    ESP_LOGW(TAG, "[FACTORY_RESET] Erasing NVS credentials...");
+    ESP_LOGW(TAG, "[FACTORY_RESET] Wiping user data (WP-07)...");
+
+    // Local data: rules, schedules, device list (A/B copies), offline queue, old SD config files
+    storage_remove(STORAGE_NAME_RULES);
+    storage_remove(STORAGE_NAME_SCHEDULE);
+    storage_remove(STORAGE_NAME_DEVICES);
+    static const char *const files[] = {
+        "/sdcard/data/sync_queue.bin", "/sdcard/config.json", "/sdcard/config.json.bak",
+        "/sdcard/rules.json", "/sdcard/schedule.json", "/spiffs/rules.json", "/spiffs/schedule.json",
+        "/sdcard/rules.json.imported", "/sdcard/schedule.json.imported",
+        "/spiffs/rules.json.imported", "/spiffs/schedule.json.imported",
+    };
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        unlink(files[i]);
+    }
+
+    // Wi-Fi list and user SoftAP password (softap_dflt is kept)
     s_active_config.wifi_ssid[0] = '\0';
     s_active_config.wifi_password[0] = '\0';
     s_active_config.softap_password[0] = '\0';
     s_active_config.saved_wifi_count = 0;
     memset(s_active_config.saved_wifi, 0, sizeof(s_active_config.saved_wifi));
-    config_manager_save();
+
+    // New secrets: whoever had the old PIN / API key loses access
+    generate_api_key(s_active_config.api_key, sizeof(s_active_config.api_key));
+    generate_claim_pin(s_claim_pin);
+
+    esp_err_t ret = config_manager_save();
+
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "fr_pending", 1);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    s_factory_reset_pending = true;
 
     nvs_handle_t wifi_h;
     if (nvs_open("wifi_cfg", NVS_READWRITE, &wifi_h) == ESP_OK) {
@@ -535,8 +625,24 @@ esp_err_t config_manager_factory_reset(void)
         nvs_commit(wifi_h);
         nvs_close(wifi_h);
     }
-    ESP_LOGI(TAG, "[FACTORY_RESET] Wi-Fi credentials wiped. SoftAP restored to OPEN mode.");
-    return ESP_OK;
+    ESP_LOGW(TAG, "[FACTORY_RESET] Done: data wiped, claim PIN and API key regenerated.");
+    return ret;
+}
+
+bool config_manager_factory_reset_pending(void)
+{
+    return s_factory_reset_pending;
+}
+
+void config_manager_clear_factory_reset_pending(void)
+{
+    s_factory_reset_pending = false;
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_erase_key(h, "fr_pending");
+        nvs_commit(h);
+        nvs_close(h);
+    }
 }
 
 esp_err_t config_manager_set_mqtt(const char *uri, uint16_t interval_s)
@@ -647,7 +753,7 @@ void config_manager_print(void)
     printf("Timezone         : %s\n", s_active_config.timezone);
     printf("Wi-Fi SSID       : %s\n", s_active_config.wifi_ssid[0] ? s_active_config.wifi_ssid : "(not configured)");
     printf("Wi-Fi Password   : %s\n", s_active_config.wifi_password[0] ? "********" : "(none)");
-    printf("SoftAP Password  : %s\n", s_active_config.softap_password[0] ? "********" : "(None - Open)");
+    printf("SoftAP Password  : %s\n", s_active_config.softap_password[0] ? "******** (user)" : "******** (device default, see OLED)");
     printf("MQTT Broker URI  : %s\n", s_active_config.mqtt_broker_uri);
     printf("MQTT Interval    : %u s\n", s_active_config.mqtt_telemetry_interval_s);
     printf("API Key          : %s\n", s_active_config.api_key[0] ? s_active_config.api_key : "(none)");

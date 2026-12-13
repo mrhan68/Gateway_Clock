@@ -30,7 +30,11 @@ typedef struct {
     uint8_t saved_wifi_count;
     wifi_profile_t saved_wifi[MAX_SAVED_WIFI];
     char api_key[33];
+    char softap_default[11];   // WP-02: per-device default SoftAP password, NVS "softap_dflt", never changes
 } gateway_config_t;
+
+#define SOFTAP_DEFAULT_LEN 10
+#define SOFTAP_MIN_PASS_LEN 8
 
 /**
  * @brief Khởi tạo NVS Flash và nạp cấu hình hệ thống
@@ -68,14 +72,33 @@ esp_err_t config_manager_add_or_update_wifi(const char *ssid, const char *passwo
 esp_err_t config_manager_delete_wifi(const char *ssid);
 
 /**
- * @brief Cập nhật mật khẩu WPA2-PSK cho SoftAP (FSD §4.4.6, mặc định "")
+ * @brief WP-02: user SoftAP password (8..63 chars). "" → back to softap_dflt. Shorter → ESP_ERR_INVALID_ARG.
  */
 esp_err_t config_manager_set_softap_password(const char *password);
 
 /**
- * @brief Factory Reset: Xóa sạch Wi-Fi credentials trong NVS, đặt lại SoftAP pass về "" (FSD §4.4 WP-07)
+ * @brief WP-07 factory reset (data part). Wipes: rules, schedules, device list (storage),
+ *        Wi-Fi list, user softap_pass, sync_queue.bin, old SD config files. Regenerates claim PIN
+ *        and API key. Keeps gw_id, IMEI/MAC, softap_dflt, timezone, MQTT URI, CSV logs.
+ *        Sets the NVS flag "fr_pending" so the cloud is told on the next MQTT connection.
+ *        Does NOT reboot — callers use supervisor_factory_reset() (OLED + reboot).
  */
 esp_err_t config_manager_factory_reset(void);
+
+/** WP-07: true while system/factory_reset has not been published yet. */
+bool config_manager_factory_reset_pending(void);
+
+/** WP-07: clears the pending flag once system/factory_reset is queued to the broker. */
+void config_manager_clear_factory_reset_pending(void);
+
+/** WP-02: password the SoftAP uses — softap_pass if the user set one, else softap_dflt. Never empty. */
+const char *config_manager_get_softap_effective_password(void);
+
+/** WP-02: fills out[SOFTAP_DEFAULT_LEN+1] from the hardware RNG, unambiguous alphabet. */
+void config_manager_generate_softap_default(char *out);
+
+/** WP-02: true when every char of pw is from the unambiguous alphabet and length == SOFTAP_DEFAULT_LEN. */
+bool config_manager_is_valid_softap_default(const char *pw);
 
 /**
  * @brief Cập nhật thông tin MQTT Broker

@@ -15,12 +15,26 @@
 #include "web_server.h"
 #include "ble_adapter.h"
 #include "esp_timer.h"
+#include "driver/gpio.h"
 
 static const char *TAG = "WIFI_PROV";
 
 #define SOFTAP_SSID      "SmartClock-Setup"
 #define SOFTAP_MAX_CONN  4
 #define DNS_PORT         53
+
+// WP-08 / WP-11
+#define SOFTAP_BTN_GPIO          7        // active-LOW, internal pull-up
+#define SOFTAP_BTN_HOLD_MS       3000
+#define SOFTAP_OPEN_MINUTES      10
+#define SOFTAP_OFF_AFTER_STA_MS  (5 * 60 * 1000)   // STA stable 5 min → AP off
+#define SOFTAP_ON_AFTER_LOSS_MS  (2 * 60 * 1000)   // STA lost > 2 min → AP on
+#define SOFTAP_POLICY_TICK_MS    100
+
+static volatile bool s_ap_on = false;          // AP interface actually running
+static int64_t s_forced_until_ms = 0;           // WP-11 window end (0 = none)
+static int64_t s_sta_connected_since_ms = 0;    // 0 = not connected
+static int64_t s_sta_lost_since_ms = 0;         // 0 = never connected this boot
 
 static esp_netif_t *s_netif_sta = NULL;
 static esp_netif_t *s_netif_ap = NULL;
@@ -445,8 +459,8 @@ static void start_softap_internal(bool force_reconfig)
     if (s_in_softap_mode && !force_reconfig) return;
     s_in_softap_mode = true;
 
-    const gateway_config_t *sys_cfg = config_manager_get();
-    bool has_custom_pass = (sys_cfg && sys_cfg->softap_password[0] != '\0');
+    // WP-02: always WPA2 — user password if set, otherwise the per-device default. Never open.
+    const char *ap_pass = config_manager_get_softap_effective_password();
 
     wifi_config_t ap_config = {
         .ap = {
@@ -456,21 +470,18 @@ static void start_softap_internal(bool force_reconfig)
             .beacon_interval = 100, // 100 TU = 102.4ms (Required for phone compatibility)
             .dtim_period = 2,       // DTIM period 2
             .max_connection = SOFTAP_MAX_CONN,
-            .authmode = has_custom_pass ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN,
-            .pairwise_cipher = has_custom_pass ? WIFI_CIPHER_TYPE_CCMP : WIFI_CIPHER_TYPE_NONE,
+            .authmode = WIFI_AUTH_WPA2_PSK,
+            .pairwise_cipher = WIFI_CIPHER_TYPE_CCMP,
             .pmf_cfg = {
                 .required = false,
                 .capable = false
             }
         },
     };
-    if (has_custom_pass) {
-        strncpy((char *)ap_config.ap.password, sys_cfg->softap_password, sizeof(ap_config.ap.password) - 1);
-    } else {
-        ap_config.ap.password[0] = '\0';
-    }
+    strncpy((char *)ap_config.ap.password, ap_pass, sizeof(ap_config.ap.password) - 1);
 
     esp_wifi_set_mode(WIFI_MODE_APSTA);
+    s_ap_on = true;
     esp_wifi_set_config(WIFI_IF_AP, &ap_config);
     esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
     esp_wifi_set_protocol(WIFI_IF_AP, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
@@ -496,10 +507,100 @@ static void start_softap_internal(bool force_reconfig)
     web_server_start();
 
     event_bus_post(EVT_WIFI_PROVISIONING_STARTED, NULL, 0, false);
-    if (has_custom_pass) {
-        ESP_LOGI(TAG, "[PROVISIONING] SoftAP active (WPA2). Connect to '%s' (IP: 192.168.4.1)", SOFTAP_SSID);
-    } else {
-        ESP_LOGI(TAG, "[PROVISIONING] SoftAP active (OPEN). Connect to '%s' (No Password, IP: 192.168.4.1)", SOFTAP_SSID);
+    ESP_LOGI(TAG, "[PROVISIONING] SoftAP ON (WPA2). Connect to '%s' (IP: 192.168.4.1)", SOFTAP_SSID);
+}
+
+static void stop_softap_internal(void)
+{
+    if (!s_ap_on) return;
+    stop_dns_only();
+    esp_wifi_set_mode(WIFI_MODE_STA);   // STA link and the web server on the LAN IP stay up
+    s_ap_on = false;
+    s_in_softap_mode = false;
+    ESP_LOGI(TAG, "[PROVISIONING] SoftAP OFF (WP-08)");
+}
+
+/** WP-08 decision, evaluated every tick. */
+static bool softap_wanted(int64_t now_ms)
+{
+    if (!wifi_provisioning_is_configured()) return true;
+    if (s_forced_until_ms != 0 && now_ms < s_forced_until_ms) return true;
+    if (s_is_connected) {
+        // stay on only until the STA link has been stable for 5 minutes
+        return s_ap_on && (now_ms - s_sta_connected_since_ms < SOFTAP_OFF_AFTER_STA_MS);
+    }
+    if (s_ap_on) return true;                    // never drop the AP while STA is down
+    if (s_sta_lost_since_ms == 0) return true;   // never connected since boot
+    return (now_ms - s_sta_lost_since_ms) > SOFTAP_ON_AFTER_LOSS_MS;
+}
+
+void wifi_provisioning_open_softap(uint32_t minutes)
+{
+    s_forced_until_ms = esp_timer_get_time() / 1000LL + (int64_t)minutes * 60000LL;
+    ESP_LOGW(TAG, "[PROVISIONING] SoftAP opened for %lu min (WP-11)", (unsigned long)minutes);
+    start_softap_internal(true);
+}
+
+uint32_t wifi_provisioning_softap_remaining_s(void)
+{
+    int64_t now_ms = esp_timer_get_time() / 1000LL;
+    if (s_forced_until_ms == 0 || now_ms >= s_forced_until_ms) return 0;
+    return (uint32_t)((s_forced_until_ms - now_ms) / 1000LL);
+}
+
+/** WP-08 policy + WP-11 button (GPIO 7, hold ≥ 3 s). */
+static void softap_policy_task(void *pv)
+{
+    (void)pv;
+    gpio_config_t io = {
+        .pin_bit_mask = 1ULL << SOFTAP_BTN_GPIO,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&io);
+
+    int held_ms = 0;
+    bool fired = false;
+    int policy_ms = 0;
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(SOFTAP_POLICY_TICK_MS));
+
+        if (gpio_get_level(SOFTAP_BTN_GPIO) == 0) {
+            held_ms += SOFTAP_POLICY_TICK_MS;
+            if (!fired && held_ms >= SOFTAP_BTN_HOLD_MS) {
+                fired = true;
+                ESP_LOGW(TAG, "[BTN_SOFTAP] GPIO %d held >= 3 s", SOFTAP_BTN_GPIO);
+                wifi_provisioning_open_softap(SOFTAP_OPEN_MINUTES);
+            }
+        } else {
+            held_ms = 0;   // released: < 3 s presses are ignored
+            fired = false;
+        }
+
+        policy_ms += SOFTAP_POLICY_TICK_MS;
+        if (policy_ms < 1000) continue;
+        policy_ms = 0;
+
+        int64_t now_ms = esp_timer_get_time() / 1000LL;
+        if (s_forced_until_ms != 0 && now_ms >= s_forced_until_ms) {
+            s_forced_until_ms = 0;
+            ESP_LOGI(TAG, "[PROVISIONING] SoftAP window expired");
+            if (s_is_connected && s_ap_on) {
+                stop_softap_internal();
+                event_bus_post(EVT_DISPLAY_UPDATE_REQUEST, NULL, 0, false);
+                continue;
+            }
+        }
+        bool want = softap_wanted(now_ms);
+        if (want && !s_ap_on) {
+            ESP_LOGW(TAG, "[PROVISIONING] STA down > 2 min or not configured -> SoftAP ON (WP-08)");
+            start_softap_internal(true);
+        } else if (!want && s_ap_on) {
+            stop_softap_internal();
+            event_bus_post(EVT_DISPLAY_UPDATE_REQUEST, NULL, 0, false);
+        }
     }
 }
 
@@ -518,12 +619,12 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         }
         ESP_LOGW(TAG, "[WIFI] Disconnected from AP (Reason code: %d).", disconn ? disconn->reason : -1);
         event_bus_post(EVT_WIFI_LOST, NULL, 0, false);
+        if (s_sta_connected_since_ms != 0) {
+            s_sta_lost_since_ms = esp_timer_get_time() / 1000LL;   // WP-08: AP returns after 2 min
+            s_sta_connected_since_ms = 0;
+        }
 
         s_sta_retry_count++;
-        if (s_sta_retry_count == 3) {
-            ESP_LOGW(TAG, "STA connection failed (%d retries). Starting SoftAP captive portal fallback...", s_sta_retry_count);
-            start_softap_internal(true);
-        }
 
         if (wifi_provisioning_is_configured()) {
             // Chống Reconnect Storm: Áp dụng Exponential Backoff (1s, 2s, 4s, 8s, tối đa 30s)
@@ -549,6 +650,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
         esp_ip4addr_ntoa(&event->ip_info.ip, s_current_ip, sizeof(s_current_ip));
         s_is_connected = true;
+        s_sta_connected_since_ms = esp_timer_get_time() / 1000LL;
         if (s_reconnect_timer) {
             esp_timer_stop(s_reconnect_timer);
         }
@@ -559,8 +661,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
 
         event_bus_post(EVT_WIFI_CONNECTED, NULL, 0, false);
 
-        // WP-08 & FR-WIFI-01: SoftAP duy trì liên tục (Concurrent AP+STA)
-        // Chỉ dừng DNS redirect để giải phóng port 53 khi đã có IP Station
+        // Stop the captive DNS once STA has an IP; the AP itself goes off after 5 min (WP-08)
         if (s_dns_sock >= 0) {
             xTaskCreate(stop_dns_task, "stop_dns_task", 3072, NULL, 3, NULL);
         }
@@ -592,8 +693,9 @@ void wifi_provisioning_init(void)
     // Web Server khởi động sẵn sàng phục vụ cả SoftAP và Station
     web_server_start();
 
-    // FSD v1.7 §4.4 WP-08 & FR-WIFI-01: SoftAP luôn bật (Concurrent AP+STA)
+    // WP-08: AP starts on at boot and is switched by softap_policy_task
     start_softap_internal(false);
+    xTaskCreate(softap_policy_task, "softap_policy", 3072, NULL, 2, NULL);
 
     const gateway_config_t *sys_cfg = config_manager_get();
     if (sys_cfg != NULL && strlen(sys_cfg->wifi_ssid) > 0) {
@@ -610,22 +712,6 @@ bool wifi_provisioning_is_configured(void)
     return (cfg != NULL && strlen(cfg->wifi_ssid) > 0);
 }
 
-void wifi_provisioning_force_reset(void)
-{
-    ESP_LOGW(TAG, "[FACTORY_RESET] Force reset Wi-Fi & restoring SoftAP credentials...");
-    config_manager_factory_reset();
-
-    if (s_reconnect_timer) {
-        esp_timer_stop(s_reconnect_timer);
-    }
-    esp_wifi_disconnect();
-    s_is_connected = false;
-    strcpy(s_current_ip, "0.0.0.0");
-
-    s_in_softap_mode = false;
-    start_softap_internal(false);
-}
-
 esp_err_t wifi_provisioning_connect(const char *ssid, const char *password)
 {
     wifi_config_t wifi_config;
@@ -640,8 +726,7 @@ esp_err_t wifi_provisioning_connect(const char *ssid, const char *password)
         esp_timer_stop(s_reconnect_timer);
     }
     s_sta_retry_count = 0;
-    start_softap_internal(false);
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
+    ESP_ERROR_CHECK(esp_wifi_set_mode(s_ap_on ? WIFI_MODE_APSTA : WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
     esp_wifi_connect();
 
@@ -655,7 +740,7 @@ bool wifi_provisioning_is_connected(void)
 
 bool wifi_provisioning_is_softap(void)
 {
-    return true; // FSD v1.7 WP-08: SoftAP duy trì liên tục
+    return s_ap_on;   // WP-08
 }
 
 const char* wifi_provisioning_get_ip(void)

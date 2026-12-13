@@ -6,6 +6,9 @@
 #include "esp_sntp.h"
 #include "driver/i2c.h"
 #include "event_bus.h"
+#include "esp_timer.h"
+#include "esp_random.h"
+#include "rtc_tz.h"
 
 static const char *TAG = "APP_RTC";
 
@@ -17,6 +20,34 @@ static const char *TAG = "APP_RTC";
 
 static bool s_ds3231_present = false;
 static bool s_ntp_initialized = false;
+
+// FSD RTC-03: explicit trust flag. Set only by RTC-01 (DS3231 with a sane year),
+// a successful NTP sync (RTC-05), or a manual set (CLI / POST /api/time).
+static volatile bool s_time_trusted = false;
+
+// FSD RTC-05: periodic re-sync every 24 h ± 10 min
+#define NTP_RESYNC_PERIOD_US   (24LL * 3600LL * 1000000LL)
+#define NTP_RESYNC_JITTER_US   (10LL * 60LL * 1000000LL)
+static esp_timer_handle_t s_ntp_resync_timer = NULL;
+
+static void ntp_resync_cb(void *arg)
+{
+    (void)arg;
+    ESP_LOGI(TAG, "[RTC] 24 h NTP re-sync (RTC-05)");
+    app_rtc_sync_from_ntp_and_save();
+}
+
+static void schedule_ntp_resync(void)
+{
+    if (s_ntp_resync_timer == NULL) {
+        const esp_timer_create_args_t args = { .callback = ntp_resync_cb, .name = "ntp_resync" };
+        if (esp_timer_create(&args, &s_ntp_resync_timer) != ESP_OK) return;
+    }
+    int64_t jitter = (int64_t)(esp_random() % (uint32_t)(2 * NTP_RESYNC_JITTER_US / 1000000LL)) * 1000000LL
+                     - NTP_RESYNC_JITTER_US;
+    esp_timer_stop(s_ntp_resync_timer);
+    esp_timer_start_once(s_ntp_resync_timer, (uint64_t)(NTP_RESYNC_PERIOD_US + jitter));
+}
 
 // BCD conversion helpers
 static inline uint8_t bcd2bin(uint8_t val) {
@@ -102,6 +133,7 @@ bool app_rtc_set_time(const struct tm *timeinfo)
         ESP_LOGI(TAG, "[RTC] Written to DS3231 hardware clock: %04d-%02d-%02d %02d:%02d:%02d",
                  ti.tm_year + 1900, ti.tm_mon + 1, ti.tm_mday, ti.tm_hour, ti.tm_min, ti.tm_sec);
     }
+    s_time_trusted = true;   // RTC-03: manual set
     return true;
 }
 
@@ -120,11 +152,13 @@ static void time_sync_notification_cb(struct timeval *tv)
         ESP_LOGI(TAG, "[RTC] Saved NTP synchronized time into DS3231 battery-backed registers.");
     }
 
-    // FSD v1.7 §4.2 & FR-RTC-01: Ngắt hoàn toàn SNTP client sau lần đồng bộ đầu tiên
-    // Triệt tiêu lưu lượng UDP NTP dư thừa, giải phóng socket, để DS3231 chạy độc lập
+    s_time_trusted = true;   // RTC-03/RTC-05
+
+    // Stop SNTP between syncs (no background UDP), re-sync in 24 h ± 10 min (RTC-05)
     esp_sntp_stop();
     s_ntp_initialized = false;
-    ESP_LOGI(TAG, "[RTC] One-shot SNTP stopped. Hardware RTC now running independently");
+    schedule_ntp_resync();
+    ESP_LOGI(TAG, "[RTC] SNTP stopped; next sync in ~24 h");
 }
 
 static void on_wifi_connected(const gateway_event_t *evt)
@@ -170,24 +204,14 @@ void app_rtc_init(void)
                     time_t now = mktime(&hw_time);
                     struct timeval tv = { .tv_sec = now, .tv_usec = 0 };
                     settimeofday(&tv, NULL);
+                    s_time_trusted = true;   // RTC-01
                     ESP_LOGI(TAG, "[RTC] Successfully restored time from DS3231: %04d-%02d-%02d %02d:%02d:%02d",
                              hw_time.tm_year + 1900, hw_time.tm_mon + 1, hw_time.tm_mday,
                              hw_time.tm_hour, hw_time.tm_min, hw_time.tm_sec);
                 } else {
-                    ESP_LOGW(TAG, "[RTC] DS3231 time uninitialized (%04d-%02d-%02d). Seeding with current date/time.",
+                    // RTC-02: never invent a date. Time stays untrusted until NTP or a manual set.
+                    ESP_LOGW(TAG, "[RTC] DS3231 lost time (%04d-%02d-%02d): clock UNTRUSTED until NTP / manual set",
                              hw_time.tm_year + 1900, hw_time.tm_mon + 1, hw_time.tm_mday);
-                    // Cài đặt thời gian mốc khởi tạo ban đầu: 2026-09-26 19:00:00 (ICT-7)
-                    struct tm init_time = {
-                        .tm_year = 2026 - 1900,
-                        .tm_mon  = 9 - 1, // Tháng 9
-                        .tm_mday = 26,    // Ngày 26
-                        .tm_hour = 19,
-                        .tm_min  = 0,
-                        .tm_sec  = 0,
-                        .tm_wday = 6,     // Thứ 7
-                        .tm_isdst = 0
-                    };
-                    app_rtc_set_time(&init_time);
                 }
             }
         } else {
@@ -224,17 +248,19 @@ bool app_rtc_sync_from_ntp_and_save(void)
     return true;
 }
 
-void app_rtc_set_timezone(const char *tz_string)
+bool app_rtc_set_timezone(const char *tz_string)
 {
-    if (tz_string == NULL || strlen(tz_string) == 0) return;
-
-    if (strstr(tz_string, "Ho_Chi_Minh") || strstr(tz_string, "Bangkok") || strstr(tz_string, "Hanoi") || strstr(tz_string, "ICT")) {
-        setenv("TZ", "ICT-7", 1);
-    } else {
-        setenv("TZ", tz_string, 1);
+    const char *posix = rtc_tz_to_posix(tz_string);
+    if (posix == NULL) {
+        // RTC-06: unknown zone → keep the current one
+        ESP_LOGE(TAG, "Timezone '%s' rejected (not in FSD §4.2.3 table); keeping '%s'",
+                 tz_string ? tz_string : "(null)", getenv("TZ") ? getenv("TZ") : "?");
+        return false;
     }
+    setenv("TZ", posix, 1);
     tzset();
-    ESP_LOGI(TAG, "System Timezone set to '%s'", getenv("TZ"));
+    ESP_LOGI(TAG, "System Timezone set to '%s'", posix);
+    return true;
 }
 
 void app_rtc_get_formatted_time(char *buf, size_t max_len)
@@ -247,8 +273,5 @@ void app_rtc_get_formatted_time(char *buf, size_t max_len)
 
 bool rtc_is_valid(void)
 {
-    time_t now = app_rtc_get_time();
-    struct tm t;
-    localtime_r(&now, &t);
-    return (t.tm_year >= (2024 - 1900));
+    return s_time_trusted;   // RTC-03: explicit flag, not inferred from the year
 }

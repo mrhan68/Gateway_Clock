@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include "esp_err.h"
 
 void wifi_provisioning_apply_softap_config(void);
@@ -22,9 +23,12 @@ void wifi_provisioning_init(void);
 bool wifi_provisioning_is_configured(void);
 
 /**
- * @brief Bắt buộc xóa cấu hình Wi-Fi và quay về SoftAP Captive Portal
+ * @brief WP-11: turn the SoftAP on for `minutes` without touching any config.
  */
-void wifi_provisioning_force_reset(void);
+void wifi_provisioning_open_softap(uint32_t minutes);
+
+/** WP-11: seconds left in the current open window (0 = no window). */
+uint32_t wifi_provisioning_softap_remaining_s(void);
 
 /**
  * @brief Kết nối tới mạng Wi-Fi với SSID và Password cụ thể

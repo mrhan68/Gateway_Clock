@@ -15,6 +15,7 @@
 #include "rule_engine.h"
 #include "mqtt_adapter.h"
 #include "sd_logger.h"
+#include "storage.h"
 
 static const char *TAG = "SCHEDULER";
 
@@ -242,117 +243,25 @@ static cJSON *build_schedules_json_array_locked(void)
     return arr;
 }
 
-static bool file_matches_content(const char *path, const char *content, size_t len)
-{
-    struct stat st;
-    if (stat(path, &st) != 0 || (size_t)st.st_size != len) {
-        return false;
-    }
-    FILE *f = fopen(path, "r");
-    if (!f) return false;
-    char *buf = (char *)malloc(len + 1);
-    if (!buf) {
-        fclose(f);
-        return false;
-    }
-    size_t rd = fread(buf, 1, len, f);
-    fclose(f);
-    bool same = (rd == len && memcmp(buf, content, len) == 0);
-    free(buf);
-    return same;
-}
-
-static bool write_file_atomic(const char *path, const char *content, size_t len)
-{
-    if (file_matches_content(path, content, len)) {
-        return true;
-    }
-
-    char tmp_path[96];
-    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
-    FILE *f = fopen(tmp_path, "w");
-    if (f != NULL) {
-        size_t wr = fwrite(content, 1, len, f);
-        fclose(f);
-        if (wr == len) {
-            unlink(path);
-            if (rename(tmp_path, path) == 0) {
-                return true;
-            }
-        }
-        unlink(tmp_path);
-    }
-
-    f = fopen(path, "w");
-    if (!f) return false;
-    size_t wr = fwrite(content, 1, len, f);
-    fclose(f);
-    return (wr == len);
-}
-
+// FSD ST-05/ST-09: schedules live only in SPIFFS A/B copies, written through storage_save().
 static void save_schedules_to_storage_locked(void)
 {
     cJSON *arr = build_schedules_json_array_locked();
     if (!arr) return;
-
     char *str = cJSON_PrintUnformatted(arr);
     cJSON_Delete(arr);
     if (str == NULL) return;
-
-    size_t len = strlen(str);
-    bool sd_mounted = sd_logger_is_mounted();
-    bool saved = false;
-
-    if (sd_mounted) {
-        if (write_file_atomic(SD_SCHEDULE_PATH, str, len)) {
-            saved = true;
-        } else {
-            ESP_LOGW(TAG, "Failed to save schedules to %s", SD_SCHEDULE_PATH);
-        }
-    }
-
-    if (write_file_atomic(SPIFFS_SCHEDULE_PATH, str, len)) {
-        saved = true;
+    if (storage_save(STORAGE_NAME_SCHEDULE, str)) {
+        ESP_LOGI(TAG, "Saved %d schedules (SPIFFS A/B)", s_entry_count);
     } else {
-        ESP_LOGW(TAG, "Failed to save schedules to %s", SPIFFS_SCHEDULE_PATH);
+        ESP_LOGW(TAG, "Failed to save %d schedules", s_entry_count);
     }
-
-    if (saved) {
-        ESP_LOGI(TAG, "Saved %d schedules to %s", s_entry_count,
-                 sd_mounted ? SD_SCHEDULE_PATH : SPIFFS_SCHEDULE_PATH);
-    }
-
     cJSON_free(str);
 }
 
-static bool load_schedules_from_file_locked(const char *path)
+static bool parse_schedules_buffer_locked(const char *buf)
 {
-    FILE *f = fopen(path, "r");
-    if (f == NULL) {
-        return false;
-    }
-
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-
-    if (sz <= 0 || sz > 16384) {
-        fclose(f);
-        return false;
-    }
-
-    char *buf = (char *)malloc((size_t)sz + 1);
-    if (buf == NULL) {
-        fclose(f);
-        return false;
-    }
-
-    size_t read_bytes = fread(buf, 1, (size_t)sz, f);
-    fclose(f);
-    buf[read_bytes] = '\0';
-
     cJSON *root = cJSON_Parse(buf);
-    free(buf);
     if (root == NULL) {
         return false;
     }
@@ -383,55 +292,33 @@ static bool load_schedules_from_file_locked(const char *path)
     }
 
     cJSON_Delete(root);
-    ESP_LOGI(TAG, "Loaded %d schedules from %s", s_entry_count, path);
     return true;
 }
 
-static bool load_schedules_from_storage_locked(void)
-{
-    if (sd_logger_is_mounted() && load_schedules_from_file_locked(SD_SCHEDULE_PATH)) {
-        return true;
-    }
-    if (load_schedules_from_file_locked(SPIFFS_SCHEDULE_PATH)) {
-        return true;
-    }
-    ESP_LOGI(TAG, "No valid schedule storage file found. Using defaults.");
-    return false;
-}
-
-static void load_default_schedules_locked(void)
+/**
+ * FSD ST-03: load schedules from SPIFFS A/B; no valid copy → empty list (the firmware
+ * never invents an alarm or automation). Old JSON files are imported once (ST-09).
+ * In safe mode (SUP-05) nothing is loaded.
+ */
+static void load_schedules_from_storage_locked(void)
 {
     s_entry_count = 0;
-
-    // Entry 1: Daily Alarm
-    s_entries[s_entry_count++] = (schedule_entry_t){
-        .id = 1,
-        .type = "alarm",
-        .hour = 7,
-        .minute = 0,
-        .repeat_days = {true, true, true, true, true, true, true},
-        .one_time_date = "",
-        .enabled = true,
-        .title = "Good Morning Alarm",
-        .buzzer = true,
-    };
-
-    // Entry 2: Office Automation (Turn off AC at 18:00)
-    s_entries[s_entry_count++] = (schedule_entry_t){
-        .id = 2,
-        .type = "automation",
-        .hour = 18,
-        .minute = 0,
-        .repeat_days = {false, true, true, true, true, true, false},
-        .one_time_date = "",
-        .enabled = true,
-        .target_device_id = "relay_4",
-        .action_command = "OFF",
-        .title = "Office Auto AC Off",
-        .buzzer = false,
-    };
-
-    ESP_LOGI(TAG, "Loaded %d default schedule entries", s_entry_count);
+    if (supervisor_is_safe_mode()) {
+        ESP_LOGW(TAG, "SAFE MODE: schedules not loaded");
+        return;
+    }
+    static const char *const legacy[] = { "/sdcard/schedule.json", "/spiffs/schedule.json" };
+    char *buf = storage_load(STORAGE_NAME_SCHEDULE, legacy, 2);
+    if (buf == NULL) {
+        ESP_LOGI(TAG, "No stored schedules: starting empty");
+        return;
+    }
+    if (!parse_schedules_buffer_locked(buf)) {
+        ESP_LOGW(TAG, "Stored schedules unreadable: starting empty");
+        s_entry_count = 0;
+    }
+    free(buf);
+    ESP_LOGI(TAG, "Loaded %d schedules from storage", s_entry_count);
 }
 
 void scheduler_reload(void)
@@ -439,10 +326,7 @@ void scheduler_reload(void)
     ESP_LOGI(TAG, "Reloading schedules from storage...");
     lock_sched();
     s_last_triggered_minute = -1; // Allow immediate re-check if schedule changes
-    if (!load_schedules_from_storage_locked()) {
-        load_default_schedules_locked();
-        save_schedules_to_storage_locked();
-    }
+    load_schedules_from_storage_locked();
     unlock_sched();
 }
 
@@ -762,10 +646,7 @@ void scheduler_init(void)
     }
 
     lock_sched();
-    if (!load_schedules_from_storage_locked()) {
-        load_default_schedules_locked();
-        save_schedules_to_storage_locked();
-    }
+    load_schedules_from_storage_locked();
     unlock_sched();
 
     event_bus_register_handler(EVT_SCHEDULE_ALARM_TRIGGERED, on_alarm_triggered);

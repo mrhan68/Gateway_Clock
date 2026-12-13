@@ -20,13 +20,14 @@
 #include "event_bus.h"
 #include "supervisor.h"
 #include "mqtt_adapter.h"
+#include "rtc.h"
 
 static const char *TAG = "SD_LOGGER";
 
 #define SD_QUEUE_DEPTH          16
 #define SD_TASK_PRIO            4
 #define SD_TASK_CORE            1
-#define SD_BACKFILL_BATCH_SIZE  20
+#define SD_BACKFILL_BATCH_SIZE  20      // SD-08: 20 records per telemetry/batch message
 
 typedef struct {
     uint8_t  record_type;
@@ -92,81 +93,43 @@ int sd_logger_get_ram_fallback_count(void)
     return s_ram_fallback.count;
 }
 
-static uint32_t calculate_crc32(const uint8_t *data, size_t length)
-{
-    uint32_t crc = 0xFFFFFFFF;
-    for (size_t i = 0; i < length; i++) {
-        crc ^= data[i];
-        for (int j = 0; j < 8; j++) {
-            if (crc & 1) {
-                crc = (crc >> 1) ^ 0xEDB88320;
-            } else {
-                crc >>= 1;
-            }
-        }
-    }
-    return ~crc;
-}
-
 bool sd_logger_is_mounted(void)
 {
     return s_sd_mounted;
 }
 
-static bool ensure_sync_queue_header(FILE *f, sync_queue_header_t *out_hdr)
+/* ---- Store-and-forward queue (FSD §4.11.3–4.11.5; logic in sync_queue.c) ---- */
+
+#define SD_BACKFILL_GAP_MS      100     // SD-08: ≥ 100 ms between batches
+#define SD_PUBACK_TIMEOUT_MS    30000   // SD-04: no PUBACK → resend the same batch
+
+static volatile bool s_backfill_requested = false;   // SD-01: handlers only set this
+static volatile int  s_acked_msg_id = -1;            // written by the MQTT task (PUBACK)
+static int      s_inflight_msg_id = -1;
+static uint32_t s_inflight_consumed = 0;
+static uint32_t s_inflight_dropped = 0;
+static int64_t  s_inflight_sent_ms = 0;
+static int64_t  s_last_batch_ms = 0;
+static uint32_t s_pending_dropped = 0;               // SD-02: reported with the next batch
+
+/** Opens the queue file and loads/repairs its header. Caller holds s_sd_mutex. */
+static FILE *open_sync_queue(sync_queue_header_t *hdr, bool create)
 {
-    memset(out_hdr, 0, sizeof(sync_queue_header_t));
-    if (fseek(f, 0, SEEK_END) != 0) {
-        return false;
+    FILE *f = fopen(SD_SYNC_QUEUE_PATH, "r+b");
+    if (!f && create) {
+        mkdir("/sdcard/data", 0755);
+        f = fopen(SD_SYNC_QUEUE_PATH, "w+b");
     }
-    long size = ftell(f);
-    if (size < 0) {
-        return false;
+    if (!f) return NULL;
+    if (!sync_queue_load_header(f, hdr)) {
+        ESP_LOGW(TAG, "sync_queue.bin header unreadable, preserving file");
+        fclose(f);
+        return NULL;
     }
-
-    if (size < (long)sizeof(sync_queue_header_t)) {
-        // Khởi tạo file mới với 24-byte header chuẩn (FSD §4.11.3)
-        out_hdr->magic = SYNC_QUEUE_MAGIC;
-        out_hdr->write_offset = sizeof(sync_queue_header_t); // Bắt đầu ghi tại byte 24
-        out_hdr->read_offset = sizeof(sync_queue_header_t);  // Bắt đầu đọc tại byte 24
-        out_hdr->total_records = 0;
-        out_hdr->unacked_count = 0;
-        out_hdr->crc32 = calculate_crc32((const uint8_t *)out_hdr, 20);
-
-        fseek(f, 0, SEEK_SET);
-        if (fwrite(out_hdr, 1, sizeof(sync_queue_header_t), f) != sizeof(sync_queue_header_t)) {
-            return false;
-        }
-        fflush(f);
-    } else {
-        fseek(f, 0, SEEK_SET);
-        size_t rd = fread(out_hdr, 1, sizeof(sync_queue_header_t), f);
-        if (rd != sizeof(sync_queue_header_t)) {
-            // Lỗi đọc SPI tạm thời (0x107): KHÔNG được ghi đè xóa header cũ
-            ESP_LOGW(TAG, "Transient read error on sync_queue.bin header (rd=%zu), preserving file", rd);
-            return false;
-        }
-        uint32_t expected_crc = calculate_crc32((const uint8_t *)out_hdr, 20);
-        if (out_hdr->magic != SYNC_QUEUE_MAGIC || out_hdr->crc32 != expected_crc) {
-            ESP_LOGW(TAG, "Sync queue header corrupt or invalid magic! Reinitializing...");
-            out_hdr->magic = SYNC_QUEUE_MAGIC;
-            out_hdr->write_offset = sizeof(sync_queue_header_t);
-            out_hdr->read_offset = sizeof(sync_queue_header_t);
-            out_hdr->total_records = 0;
-            out_hdr->unacked_count = 0;
-            out_hdr->crc32 = calculate_crc32((const uint8_t *)out_hdr, 20);
-            fseek(f, 0, SEEK_SET);
-            if (fwrite(out_hdr, 1, sizeof(sync_queue_header_t), f) != sizeof(sync_queue_header_t)) {
-                return false;
-            }
-            fflush(f);
-        }
-    }
-
-    s_cached_total_records = out_hdr->total_records;
-    s_cached_unacked_count = out_hdr->unacked_count;
+    s_cached_total_records = hdr->total_records;
+    s_cached_unacked_count = hdr->unacked_count;
     s_sync_stats_valid = true;
-    return true;
+    return f;
 }
 
 static void append_sync_queue_record(const sd_log_item_t *item)
@@ -175,56 +138,38 @@ static void append_sync_queue_record(const sd_log_item_t *item)
 
     if (s_sd_mutex) xSemaphoreTake(s_sd_mutex, portMAX_DELAY);
 
-    mkdir("/sdcard/data", 0755);
-    FILE *f = fopen(SD_SYNC_QUEUE_PATH, "r+b");
-    if (!f) {
-        f = fopen(SD_SYNC_QUEUE_PATH, "w+b");
-    }
-    if (!f) {
-        ESP_LOGE(TAG, "Cannot open %s for writing (errno=%d: %s)", SD_SYNC_QUEUE_PATH, errno, strerror(errno));
-        if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
-        return;
-    }
-
     sync_queue_header_t hdr;
-    if (!ensure_sync_queue_header(f, &hdr)) {
-        fclose(f);
+    FILE *f = open_sync_queue(&hdr, true);
+    if (!f) {
+        ESP_LOGE(TAG, "Cannot open %s (errno=%d: %s)", SD_SYNC_QUEUE_PATH, errno, strerror(errno));
         if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
         return;
     }
 
-    // Đóng gói 172-byte binary record chuẩn FSD §4.11.3 / test_sync_queue.py
+    // 172-byte record, FSD §4.11.3
     sync_queue_record_t rec;
-    memset(&rec, 0, sizeof(sync_queue_record_t));
+    memset(&rec, 0, sizeof(rec));
     rec.timestamp = item->timestamp;
     rec.record_type = item->record_type;
-    rec.flags = item->flags;
+    rec.flags = item->flags | SYNC_FLAG_QOS1;
     strncpy(rec.device_id, item->device_id, sizeof(rec.device_id) - 1);
-    rec.device_id[sizeof(rec.device_id) - 1] = '\0';
-    snprintf(rec.payload, sizeof(rec.payload),
-             "{\"device_id\":\"%s\",\"temperature\":%.2f,\"humidity\":%.2f,"
-             "\"ts\":%lu}",
-             item->device_id, item->value, item->humidity, (unsigned long)item->timestamp);
-    rec.payload_len = (uint16_t)strlen(rec.payload);
-    rec.crc32 = calculate_crc32((const uint8_t *)&rec, 168);
+    if (item->flags & SYNC_FLAG_UPTIME_TS) {
+        // SD-07: clock not trusted → uptime seconds, explicitly marked, no "ts" for the backend to misread
+        snprintf(rec.payload, sizeof(rec.payload),
+                 "{\"device_id\":\"%s\",\"temperature\":%.2f,\"humidity\":%.2f,\"uptime_s\":%lu,\"uptime\":true}",
+                 item->device_id, item->value, item->humidity, (unsigned long)item->timestamp);
+    } else {
+        snprintf(rec.payload, sizeof(rec.payload),
+                 "{\"device_id\":\"%s\",\"temperature\":%.2f,\"humidity\":%.2f,\"ts\":%lu}",
+                 item->device_id, item->value, item->humidity, (unsigned long)item->timestamp);
+    }
 
-    // Ghi record vào vị trí write_offset
-    fseek(f, hdr.write_offset, SEEK_SET);
-    fwrite(&rec, 1, sizeof(sync_queue_record_t), f);
-
-    // Cập nhật header
-    hdr.write_offset += sizeof(sync_queue_record_t);
-    hdr.total_records++;
-    hdr.unacked_count++;
-    hdr.crc32 = calculate_crc32((const uint8_t *)&hdr, 20);
-
-    fseek(f, 0, SEEK_SET);
-    fwrite(&hdr, 1, sizeof(sync_queue_header_t), f);
-    fflush(f);
-
+    if (!sync_queue_append(f, &hdr, &rec)) {
+        ESP_LOGW(TAG, "sync_queue append failed");
+    }
     s_cached_total_records = hdr.total_records;
     s_cached_unacked_count = hdr.unacked_count;
-    s_sync_stats_valid = true;
+    s_pending_dropped += sync_queue_take_dropped();
 
     fclose(f);
     if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
@@ -267,13 +212,17 @@ static void append_telemetry_csv(const sd_log_item_t *item)
 
     check_disk_space_and_purge_if_needed();
 
-    time_t t = (time_t)item->timestamp;
-    struct tm ti;
-    localtime_r(&t, &ti);
-
     char filepath[64];
-    snprintf(filepath, sizeof(filepath), "%s/%04d-%02d-%02d.csv",
-             SD_TELEMETRY_DIR, ti.tm_year + 1900, ti.tm_mon + 1, ti.tm_mday);
+    if (item->flags & SYNC_FLAG_UPTIME_TS) {
+        // SD-07: no trustworthy date → separate file, first column is uptime seconds
+        snprintf(filepath, sizeof(filepath), "%s/nodate.csv", SD_TELEMETRY_DIR);
+    } else {
+        time_t t = (time_t)item->timestamp;
+        struct tm ti;
+        localtime_r(&t, &ti);
+        snprintf(filepath, sizeof(filepath), "%s/%04d-%02d-%02d.csv",
+                 SD_TELEMETRY_DIR, ti.tm_year + 1900, ti.tm_mon + 1, ti.tm_mday);
+    }
 
     if (s_sd_mutex) xSemaphoreTake(s_sd_mutex, portMAX_DELAY);
 
@@ -282,6 +231,8 @@ static void append_telemetry_csv(const sd_log_item_t *item)
         fprintf(f, "%lu,%s,%.2f,%.2f,%s\n",
                 (unsigned long)item->timestamp, item->device_id,
                 item->value, item->humidity, item->valid ? "OK" : "ERR");
+        fflush(f);
+        fsync(fileno(f));   // SD-06
         fclose(f);
     }
 
@@ -309,6 +260,17 @@ void sd_logger_append_crash_log(const char *crash_text)
     if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
 }
 
+/** SD-07: epoch when the clock is trusted, otherwise uptime seconds + SYNC_FLAG_UPTIME_TS. */
+static void stamp_item(sd_log_item_t *item, uint32_t timestamp)
+{
+    if (rtc_is_valid()) {
+        item->timestamp = timestamp ? timestamp : (uint32_t)time(NULL);
+    } else {
+        item->timestamp = (uint32_t)(esp_timer_get_time() / 1000000ULL);
+        item->flags |= SYNC_FLAG_UPTIME_TS;
+    }
+}
+
 esp_err_t sd_logger_enqueue_env_telemetry(const char *device_id, float temp, float hum, bool has_hum, uint32_t timestamp)
 {
     if (!s_sd_log_queue) return ESP_ERR_INVALID_STATE;
@@ -317,7 +279,7 @@ esp_err_t sd_logger_enqueue_env_telemetry(const char *device_id, float temp, flo
     memset(&item, 0, sizeof(item));
     item.record_type = SYNC_REC_TYPE_TELEMETRY;
     item.flags = 0;
-    item.timestamp = timestamp ? timestamp : (uint32_t)(esp_timer_get_time() / 1000000ULL);
+    stamp_item(&item, timestamp);
     strncpy(item.device_id, device_id ? device_id : "unknown", sizeof(item.device_id) - 1);
     item.device_id[sizeof(item.device_id) - 1] = '\0';
     item.value = temp;
@@ -345,7 +307,7 @@ esp_err_t sd_logger_enqueue_event(uint8_t record_type, const char *device_id, fl
     memset(&item, 0, sizeof(item));
     item.record_type = record_type;
     item.flags = 0;
-    item.timestamp = timestamp ? timestamp : (uint32_t)(esp_timer_get_time() / 1000000ULL);
+    stamp_item(&item, timestamp);
     strncpy(item.device_id, device_id ? device_id : "sys_event", sizeof(item.device_id) - 1);
     item.device_id[sizeof(item.device_id) - 1] = '\0';
     item.value = value;
@@ -360,84 +322,112 @@ esp_err_t sd_logger_enqueue_event(uint8_t record_type, const char *device_id, fl
     return ESP_OK;
 }
 
+/** SD-01: may be called from any context; the work happens in sd_log_task. */
 void sd_logger_trigger_backfill(void)
 {
-    if (!s_sd_mounted || !mqtt_adapter_is_connected()) {
-        return;
+    s_backfill_requested = true;
+}
+
+/** Runs in the MQTT task on MQTT_EVENT_PUBLISHED: only records the id (SD-04). */
+static void on_mqtt_puback(int msg_id)
+{
+    s_acked_msg_id = msg_id;
+}
+
+/** SD-04/SD-08: one step of the backfill state machine. Runs only in sd_log_task. */
+static void backfill_step(void)
+{
+    if (!s_sd_mounted) return;
+    int64_t now_ms = esp_timer_get_time() / 1000LL;
+    bool online = mqtt_adapter_is_connected();
+
+    if (s_inflight_msg_id >= 0) {
+        if (s_acked_msg_id == s_inflight_msg_id) {
+            if (s_sd_mutex) xSemaphoreTake(s_sd_mutex, portMAX_DELAY);
+            sync_queue_header_t hdr;
+            FILE *f = open_sync_queue(&hdr, false);
+            if (f) {
+                sync_queue_commit(f, &hdr, s_inflight_consumed);
+                s_cached_total_records = hdr.total_records;
+                s_cached_unacked_count = hdr.unacked_count;
+                fclose(f);
+            }
+            if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
+            s_pending_dropped -= (s_inflight_dropped <= s_pending_dropped) ? s_inflight_dropped : s_pending_dropped;
+            ESP_LOGI(TAG, "[BACKFILL] PUBACK msg_id=%d, committed %lu records (remaining %lu)",
+                     s_inflight_msg_id, (unsigned long)s_inflight_consumed,
+                     (unsigned long)s_cached_unacked_count);
+            s_inflight_msg_id = -1;
+        } else if (!online || now_ms - s_inflight_sent_ms >= SD_PUBACK_TIMEOUT_MS) {
+            ESP_LOGW(TAG, "[BACKFILL] msg_id=%d not acked (%s), batch will be resent",
+                     s_inflight_msg_id, online ? "timeout" : "disconnected");
+            s_inflight_msg_id = -1;
+        } else {
+            return;   // waiting for PUBACK
+        }
     }
-    if (s_sync_stats_valid && s_cached_unacked_count == 0) {
-        return;
-    }
+
+    if (!online) return;
+    if (!s_backfill_requested && s_sync_stats_valid && s_cached_unacked_count == 0) return;
+    if (now_ms - s_last_batch_ms < SD_BACKFILL_GAP_MS) return;
+
+    sync_queue_record_t *recs = malloc(sizeof(sync_queue_record_t) * SD_BACKFILL_BATCH_SIZE);
+    if (!recs) return;
 
     if (s_sd_mutex) xSemaphoreTake(s_sd_mutex, portMAX_DELAY);
-
-    FILE *f = fopen(SD_SYNC_QUEUE_PATH, "r+b");
-    if (!f) {
-        s_cached_total_records = 0;
-        s_cached_unacked_count = 0;
-        s_sync_stats_valid = true;
-        if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
-        return;
-    }
-
     sync_queue_header_t hdr;
-    if (!ensure_sync_queue_header(f, &hdr)) {
+    uint32_t consumed = 0;
+    size_t n = 0;
+    FILE *f = open_sync_queue(&hdr, false);
+    if (f) {
+        n = sync_queue_peek(f, &hdr, recs, SD_BACKFILL_BATCH_SIZE, &consumed);
+        if (n == 0 && consumed > 0) {
+            sync_queue_commit(f, &hdr, consumed);   // only corrupt records: drop them
+            s_cached_unacked_count = hdr.unacked_count;
+        }
         fclose(f);
-        if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
-        return;
-    }
-
-    if (hdr.unacked_count > 0 && hdr.read_offset < hdr.write_offset) {
-        ESP_LOGI(TAG, "[BACKFILL] Starting sync backlog (%lu unacked records)...",
-                 (unsigned long)hdr.unacked_count);
-
-        uint32_t processed = 0;
-        while (processed < SD_BACKFILL_BATCH_SIZE && hdr.read_offset < hdr.write_offset) {
-            fseek(f, hdr.read_offset, SEEK_SET);
-            sync_queue_record_t rec;
-            if (fread(&rec, 1, sizeof(sync_queue_record_t), f) != sizeof(sync_queue_record_t)) {
-                break;
-            }
-
-            uint32_t expected_crc = calculate_crc32((const uint8_t *)&rec, 168);
-            if (rec.crc32 == expected_crc) {
-                // Publish bản tin telemetry bù lên MQTT broker
-                if (!mqtt_adapter_publish("telemetry/batch", rec.payload)) {
-                    ESP_LOGW(TAG, "[BACKFILL] Publish failed at offset %lu, stopping batch without advancing offset",
-                             (unsigned long)hdr.read_offset);
-                    break;
-                }
-            } else {
-                ESP_LOGW(TAG, "[BACKFILL] Record at offset %lu corrupt, skipping", (unsigned long)hdr.read_offset);
-            }
-
-            hdr.read_offset += sizeof(sync_queue_record_t);
-            if (hdr.unacked_count > 0) hdr.unacked_count--;
-            processed++;
-        }
-
-        if (hdr.read_offset >= hdr.write_offset) {
-            hdr.unacked_count = 0;
-        }
-
-        // Cập nhật lại header sau batch
-        hdr.crc32 = calculate_crc32((const uint8_t *)&hdr, 20);
-        fseek(f, 0, SEEK_SET);
-        fwrite(&hdr, 1, sizeof(sync_queue_header_t), f);
-        fflush(f);
-
-        s_cached_total_records = hdr.total_records;
-        s_cached_unacked_count = hdr.unacked_count;
-        s_sync_stats_valid = true;
-
-        ESP_LOGI(TAG, "[BACKFILL] Backfilled %lu records (Remaining unacked: %lu)",
-                 (unsigned long)processed, (unsigned long)hdr.unacked_count);
     } else {
         s_cached_unacked_count = 0;
+        s_sync_stats_valid = true;
+    }
+    if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
+
+    s_backfill_requested = false;
+    if (n == 0) {
+        free(recs);
+        return;
     }
 
-    fclose(f);
-    if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
+    // {"records":[...],"dropped":N} — each record payload ≤ 127 chars
+    size_t cap = n * 130 + 48;
+    char *buf = malloc(cap);
+    if (!buf) {
+        free(recs);
+        return;
+    }
+    size_t len = (size_t)snprintf(buf, cap, "{\"records\":[");
+    for (size_t i = 0; i < n; i++) {
+        len += (size_t)snprintf(buf + len, cap - len, "%s%s", i ? "," : "", recs[i].payload);
+    }
+    uint32_t dropped = s_pending_dropped;
+    snprintf(buf + len, cap - len, "],\"dropped\":%lu}", (unsigned long)dropped);
+    free(recs);
+
+    s_acked_msg_id = -1;   // before publishing, so an early PUBACK is not lost
+    int msg_id = mqtt_adapter_publish_ex("telemetry/batch", buf, 1, false);
+    free(buf);
+    s_last_batch_ms = now_ms;
+    if (msg_id <= 0) {
+        // QoS1 ids are > 0; anything else means not queued
+        ESP_LOGW(TAG, "[BACKFILL] publish not queued (%d), retry later", msg_id);
+        return;
+    }
+    s_inflight_msg_id = msg_id;
+    s_inflight_consumed = consumed;
+    s_inflight_dropped = dropped;
+    s_inflight_sent_ms = now_ms;
+    ESP_LOGI(TAG, "[BACKFILL] sent %u records (consumed %lu, dropped %lu) msg_id=%d",
+             (unsigned)n, (unsigned long)consumed, (unsigned long)dropped, msg_id);
 }
 
 bool sd_logger_get_sync_queue_stats(uint32_t *total_records, uint32_t *unacked_count)
@@ -449,40 +439,31 @@ bool sd_logger_get_sync_queue_stats(uint32_t *total_records, uint32_t *unacked_c
         return false;
     }
 
-    if (s_sync_stats_valid) {
-        if (total_records != NULL) *total_records = s_cached_total_records;
-        if (unacked_count != NULL) *unacked_count = s_cached_unacked_count;
-        return true;
-    }
-
-    if (s_sd_mutex) xSemaphoreTake(s_sd_mutex, portMAX_DELAY);
-
-    FILE *f = fopen(SD_SYNC_QUEUE_PATH, "rb");
-    if (!f) {
-        s_cached_total_records = 0;
-        s_cached_unacked_count = 0;
-        s_sync_stats_valid = true;
+    if (!s_sync_stats_valid) {
+        if (s_sd_mutex) xSemaphoreTake(s_sd_mutex, portMAX_DELAY);
+        FILE *f = fopen(SD_SYNC_QUEUE_PATH, "rb");
+        if (!f) {
+            s_cached_total_records = 0;
+            s_cached_unacked_count = 0;
+            s_sync_stats_valid = true;
+        } else {
+            sync_queue_header_t hdr;
+            bool ok = fread(&hdr, 1, sizeof(hdr), f) == sizeof(hdr) &&
+                      hdr.magic == SYNC_QUEUE_MAGIC &&
+                      hdr.crc32 == sync_queue_crc32(&hdr, 20);
+            fclose(f);
+            if (ok) {
+                s_cached_total_records = hdr.total_records;
+                s_cached_unacked_count = hdr.unacked_count;
+                s_sync_stats_valid = true;
+            }
+        }
         if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
-        return true;
+        if (!s_sync_stats_valid) return false;
     }
 
-    sync_queue_header_t hdr;
-    size_t rd = fread(&hdr, 1, sizeof(sync_queue_header_t), f);
-    fclose(f);
-    if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
-
-    if (rd != sizeof(sync_queue_header_t) ||
-        hdr.magic != SYNC_QUEUE_MAGIC ||
-        hdr.crc32 != calculate_crc32((const uint8_t *)&hdr, 20)) {
-        return false;
-    }
-
-    s_cached_total_records = hdr.total_records;
-    s_cached_unacked_count = hdr.unacked_count;
-    s_sync_stats_valid = true;
-
-    if (total_records != NULL) *total_records = hdr.total_records;
-    if (unacked_count != NULL) *unacked_count = hdr.unacked_count;
+    if (total_records != NULL) *total_records = s_cached_total_records;
+    if (unacked_count != NULL) *unacked_count = s_cached_unacked_count;
     return true;
 }
 
@@ -491,19 +472,20 @@ static void sd_log_task(void *pvParameters)
     ESP_LOGI(TAG, "SD Card Logger Task running on Core %d (Prio %d)", xPortGetCoreID(), SD_TASK_PRIO);
 
     sd_log_item_t item;
-    int items_since_flush = 0;
 
     while (1) {
         // Báo cáo nhịp tim định kỳ tới Supervisor (FSD §4.13.2)
         supervisor_report_heartbeat(TASK_HEARTBEAT_SD_LOGGER);
 
-        if (xQueueReceive(s_sd_log_queue, &item, pdMS_TO_TICKS(1000)) == pdTRUE) {
+        // shorter wait while a backlog is draining (SD-08 pacing is enforced in backfill_step)
+        TickType_t wait = (s_sync_stats_valid && s_cached_unacked_count > 0 && mqtt_adapter_is_connected())
+                          ? pdMS_TO_TICKS(SD_BACKFILL_GAP_MS) : pdMS_TO_TICKS(1000);
+        if (xQueueReceive(s_sd_log_queue, &item, wait) == pdTRUE) {
             if (s_sd_mounted) {
                 append_telemetry_csv(&item);
                 if (!mqtt_adapter_is_connected()) {
                     append_sync_queue_record(&item);
                 }
-                items_since_flush++;
             } else {
                 // FSD §11.5.1: RAM Buffer Fallback (50 items) khi rút nóng hoặc thẻ chưa mount
                 enqueue_ram_fallback(&item);
@@ -518,10 +500,8 @@ static void sd_log_task(void *pvParameters)
             sd_logger_remount();
         }
 
-        // Định kỳ kiểm tra backfill nếu đang kết nối MQTT
-        if (mqtt_adapter_is_connected()) {
-            sd_logger_trigger_backfill();
-        }
+        // SD-01/SD-04: backfill runs here, never in an event handler
+        backfill_step();
     }
 }
 
@@ -536,7 +516,7 @@ static void on_ble_device_data(const gateway_event_t *evt)
 static void on_mqtt_connected(const gateway_event_t *evt)
 {
     (void)evt;
-    sd_logger_trigger_backfill();
+    s_backfill_requested = true;   // SD-01: no file I/O in the dispatcher
 }
 
 void sd_logger_unmount(void)
@@ -684,6 +664,7 @@ void sd_logger_init(void)
     // Đăng ký nhận sự kiện từ Event Bus
     event_bus_register_handler(EVT_BLE_DEVICE_DATA, on_ble_device_data);
     event_bus_register_handler(EVT_MQTT_CONNECTED, on_mqtt_connected);
+    mqtt_adapter_set_puback_cb(on_mqtt_puback);
 
     // 2. Tạo Task SD Logger trên Core 1, Priority 4, Stack 5120 (FSD §4.11.1)
     xTaskCreatePinnedToCore(

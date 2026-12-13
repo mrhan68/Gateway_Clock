@@ -39,6 +39,24 @@ typedef struct {
  */
 void supervisor_init(void);
 
+/** FSD SUP-04: reset reason of this boot ("poweron", "panic", "brownout", "supervisor", ...). */
+const char *supervisor_reset_reason_str(void);
+
+/** FSD SUP-04/SD-05: true when this boot follows a crash, watchdog, brownout or supervisor restart. */
+bool supervisor_last_reset_abnormal(void);
+
+/** FSD SUP-05: true after >= 3 consecutive abnormal resets; rules and schedules are not loaded. */
+bool supervisor_is_safe_mode(void);
+
+/** FSD SD-05: append the abnormal reset reason to logs/crash.log (call after sd_logger_init). */
+void supervisor_log_boot_record(void);
+
+/**
+ * @brief WP-07: the one factory-reset path (BOOT 5 s, CLI, HTTP). Shows "FACTORY RESET" on the
+ *        OLED, calls config_manager_factory_reset(), then reboots. Does not return.
+ */
+void supervisor_factory_reset(const char *source);
+
 /**
  * @brief Báo cáo nhịp tim từ một task
  * @param task_mask Bit đại diện cho task (VD: TASK_HEARTBEAT_EVENT_BUS)

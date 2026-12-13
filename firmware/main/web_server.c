@@ -39,6 +39,14 @@ static bool constant_time_eq(const char *a, const char *b) {
     return (diff == 0);
 }
 
+/** True when the request carries the correct X-API-Key; sends nothing (FSD CFG-03). */
+static bool has_valid_api_key(httpd_req_t *req) {
+    char key_hdr[40];
+    if (httpd_req_get_hdr_value_str(req, "X-API-Key", key_hdr, sizeof(key_hdr)) != ESP_OK) return false;
+    const gateway_config_t *cfg = config_manager_get();
+    return cfg && cfg->api_key[0] != '\0' && constant_time_eq(key_hdr, cfg->api_key);
+}
+
 static bool check_api_auth(httpd_req_t *req) {
     char key_hdr[40];
     if (httpd_req_get_hdr_value_str(req, "X-API-Key", key_hdr, sizeof(key_hdr)) == ESP_OK) {
@@ -427,7 +435,7 @@ static const char DASHBOARD_HTML[] =
 "  document.getElementById('sched-cmd-box').style.display = isAuto ? 'block' : 'none';"
 "}"
 "function fetchStatus() {"
-"  fetch('/api/status').then(r => r.json()).then(d => {"
+"  fetch('/api/status',{headers:{'X-API-Key':localStorage.k||''}}).then(r => r.json()).then(d => {"
 "    if (d.imei) document.getElementById('gw-imei').innerText = d.imei;"
 "    if (d.claim_pin) document.getElementById('gw-pin').innerText = d.claim_pin;"
 "    if (d.mac_address) document.getElementById('gw-mac').innerText = d.mac_address;"
@@ -724,9 +732,9 @@ static const char DASHBOARD_HTML[] =
 "  }).catch(() => alert('Gateway đang khởi động lại...'));"
 "}"
 "function factoryResetGateway() {"
-"  if (!confirm('CẢNH BÁO: Xóa sạch toàn bộ cấu hình Wi-Fi và đưa SoftAP về chế độ OPEN?')) return;"
-"  api('/api/system/factory_reset', { method: 'POST' }).then(() => {"
-"    alert('Đã xóa cấu hình! Thiết bị đang khởi động lại ở chế độ OPEN...');"
+"  if (!confirm('CẢNH BÁO: Xóa toàn bộ rule, lịch, Wi-Fi, hàng đợi SD; đổi PIN và API key; gỡ liên kết cloud. Tiếp tục?')) return;"
+"  api('/api/system/factory_reset', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({confirm:true}) }).then(() => {"
+"    alert('Đã reset xưởng! Thiết bị đang khởi động lại...');"
 "  }).catch(() => alert('Thiết bị đang khởi động lại...'));"
 "}"
 "var s_wifiScanAutoTried = false;"
@@ -781,7 +789,7 @@ static esp_err_t get_dashboard_handler(httpd_req_t *req)
 {
     set_common_headers(req, "text/html; charset=utf-8");
     const gateway_config_t *cfg = config_manager_get();
-    if (!cfg || cfg->softap_password[0] == '\0') {
+    if (!cfg || (!wifi_provisioning_is_configured() && is_softap_client(req))) {
         return httpd_resp_send(req, SET_PASSWORD_HTML, HTTPD_RESP_USE_STRLEN);
     }
     return httpd_resp_send(req, DASHBOARD_HTML, HTTPD_RESP_USE_STRLEN);
@@ -810,7 +818,10 @@ static esp_err_t get_status_handler(httpd_req_t *req)
                             (cfg && cfg->gateway_id[0] != '\0') ? cfg->gateway_id : "gw_smartclock_01");
     cJSON_AddStringToObject(root, "imei", config_manager_get_imei());
     cJSON_AddStringToObject(root, "mac_address", config_manager_get_mac_str());
-    cJSON_AddStringToObject(root, "claim_pin", config_manager_get_claim_pin());
+    // FSD CFG-03: the claim PIN needs physical presence (SoftAP) or the API key
+    if (is_softap_client(req) || has_valid_api_key(req)) {
+        cJSON_AddStringToObject(root, "claim_pin", config_manager_get_claim_pin());
+    }
     cJSON_AddNumberToObject(root, "uptime_s", (double)uptime_s);
     cJSON_AddNumberToObject(root, "free_heap", free_heap);
     cJSON_AddStringToObject(root, "ip", wifi_provisioning_get_ip());
@@ -1566,9 +1577,8 @@ static void url_decode(char *dst, const char *src, size_t max_dst)
 static esp_err_t post_save_handler(httpd_req_t *req)
 {
     // BẢO MẬT: Cho phép SoftAP (192.168.4.1) hoặc thiết bị chưa cấu hình/chưa có pass SoftAP; mạng LAN phải có API Key
-    const gateway_config_t *cfg = config_manager_get();
-    bool allow_open = is_softap_client(req) || !wifi_provisioning_is_configured() ||
-                      !cfg || cfg->softap_password[0] == '\0';
+    // WP-02: the SoftAP is WPA2 (password only on the OLED), so its clients are trusted; LAN needs the key
+    bool allow_open = is_softap_client(req);
     if (!allow_open && !check_api_auth(req)) {
         return ESP_OK;
     }
@@ -1920,13 +1930,34 @@ static esp_err_t post_system_reboot_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
+static void factory_reset_task(void *pv)
+{
+    (void)pv;
+    vTaskDelay(pdMS_TO_TICKS(500));   // let the HTTP response leave first
+    supervisor_factory_reset("http");
+}
+
 static esp_err_t post_system_factory_reset_handler(httpd_req_t *req)
 {
     if (!check_api_auth(req)) return ESP_OK;
+    // WP-07: body must be {"confirm":true}
+    char buf[64] = {0};
+    int ret = (req->content_len > 0 && req->content_len < sizeof(buf)) ? httpd_req_recv(req, buf, sizeof(buf) - 1) : 0;
+    bool confirmed = false;
+    if (ret > 0) {
+        buf[ret] = '\0';
+        cJSON *json = cJSON_Parse(buf);
+        cJSON *c = json ? cJSON_GetObjectItem(json, "confirm") : NULL;
+        confirmed = (c != NULL && cJSON_IsTrue(c));
+        cJSON_Delete(json);
+    }
+    if (!confirmed) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Body must be {\"confirm\":true}");
+        return ESP_FAIL;
+    }
     set_common_headers(req, "application/json");
     httpd_resp_send(req, "{\"status\":\"ok\"}", HTTPD_RESP_USE_STRLEN);
-    config_manager_factory_reset();
-    xTaskCreate(delayed_reboot_task, "reboot_task", 2048, NULL, 5, NULL);
+    xTaskCreate(factory_reset_task, "factory_reset", 4096, NULL, 5, NULL);
     return ESP_OK;
 }
 

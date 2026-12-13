@@ -33,7 +33,7 @@ static void on_ble_device_data(const gateway_event_t *evt)
             snprintf(payload, sizeof(payload),
                      "{\"device_id\":\"%s\",\"temperature\":%.2f,\"humidity\":%.2f,\"uptime_s\":%llu,\"valid\":%s}",
                      t->device_id, t->temperature, t->humidity, uptime_s, t->valid ? "true" : "false");
-            mqtt_adapter_publish("telemetry", payload);
+            mqtt_adapter_publish_ex("telemetry", payload, 0, false);   // MA-03: periodic readings QoS 0
             ESP_LOGI(TAG, "Sensor telemetry forwarded to MQTT: %s", payload);
         }
     }
@@ -73,7 +73,7 @@ static void uplink_task(void *pvParameters)
                              uptime_s, (unsigned long)free_heap, ip, rtc_time);
                 }
 
-                mqtt_adapter_publish("telemetry", payload);
+                mqtt_adapter_publish_ex("telemetry", payload, 0, false);   // MA-03: periodic readings QoS 0
                 ESP_LOGD(TAG, "Uplink telemetry published: %s", payload);
             }
         }

@@ -1,10 +1,15 @@
 #include "supervisor.h"
+#include <stdio.h>
 #include <string.h>
 #include <time.h>
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_attr.h"
+#include "esp_task_wdt.h"
+#include "sd_logger.h"
+#include "config_manager.h"
+#include "display.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -13,6 +18,19 @@ static const char *TAG = "SUPERVISOR";
 #define NUM_TRACKED_TASKS 7
 
 RTC_NOINIT_ATTR static rtc_crash_dump_t s_crash_dump;
+
+// FSD SUP-05: consecutive abnormal resets, kept across resets (not across power-on)
+#define BOOTLOOP_MAGIC        0xB007C0DEu
+#define BOOTLOOP_SAFE_COUNT   3
+#define BOOTLOOP_STABLE_S     120
+typedef struct { uint32_t magic; uint32_t count; } rtc_bootloop_t;
+RTC_NOINIT_ATTR static rtc_bootloop_t s_bootloop;
+
+static esp_reset_reason_t s_reset_reason = ESP_RST_UNKNOWN;
+static bool s_prev_supervisor_crash = false;
+static char s_prev_crash_task[16] = {0};
+static bool s_safe_mode = false;
+static bool s_bootloop_cleared = false;
 
 static uint32_t s_active_mask = TASK_ACTIVE_MASK_PRODUCTION;
 static uint64_t s_last_heartbeats[NUM_TRACKED_TASKS];
@@ -46,13 +64,15 @@ void supervisor_report_heartbeat(uint32_t task_mask)
 
 void supervisor_get_status(uint32_t *active_mask, uint32_t *alive_mask, uint32_t *free_heap)
 {
-    uint64_t now = esp_timer_get_time() / 1000ULL;
     uint32_t alive = 0;
 
     portENTER_CRITICAL(&s_supervisor_spinlock);
+    uint64_t now = esp_timer_get_time() / 1000ULL;
     if (active_mask) *active_mask = s_active_mask;
     for (int i = 0; i < NUM_TRACKED_TASKS; i++) {
-        if ((s_active_mask & (1 << i)) && (now - s_last_heartbeats[i] <= SUPERVISOR_TIMEOUT_MS)) {
+        uint64_t last = s_last_heartbeats[i];
+        uint64_t elapsed = (last > now) ? 0 : now - last;   // SUP-02
+        if ((s_active_mask & (1 << i)) && elapsed <= SUPERVISOR_TIMEOUT_MS) {
             alive |= (1 << i);
         }
     }
@@ -81,10 +101,24 @@ static void supervisor_task(void *pvParameters)
     ESP_LOGI(TAG, "Supervisor task running on Core %d (Prio %d)", xPortGetCoreID(), SUPERVISOR_TASK_PRIO);
     uint32_t loop_count = 0;
 
+    // FSD SUP-03: the supervisor itself is watched by the hardware task watchdog
+    // (timeout CONFIG_ESP_TASK_WDT_TIMEOUT_S). A stuck supervisor → TWDT panic → reset.
+    if (esp_task_wdt_add(NULL) != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to register supervisor with TWDT");
+    }
+
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(1000));
-        uint64_t now = esp_timer_get_time() / 1000ULL;
+        esp_task_wdt_reset();
         loop_count++;
+
+        // FSD SUP-05: after 120 s of stable running, clear the bootloop counter
+        if (!s_bootloop_cleared && esp_timer_get_time() >= (int64_t)BOOTLOOP_STABLE_S * 1000000LL) {
+            s_bootloop.magic = BOOTLOOP_MAGIC;
+            s_bootloop.count = 0;
+            s_bootloop_cleared = true;
+            ESP_LOGI(TAG, "[SUP] Stable for %d s: bootloop counter cleared", BOOTLOOP_STABLE_S);
+        }
 
         // Kiểm tra xem có task nào bị treo quá thời gian quy định không (15s)
         for (int i = 0; i < NUM_TRACKED_TASKS; i++) {
@@ -92,7 +126,11 @@ static void supervisor_task(void *pvParameters)
             if (s_active_mask & bit) {
                 uint64_t elapsed;
                 portENTER_CRITICAL(&s_supervisor_spinlock);
-                elapsed = now - s_last_heartbeats[i];
+                // SUP-02: read now under the same lock; a heartbeat stamped after `now`
+                // (another core) counts as fresh instead of wrapping to a huge value.
+                uint64_t now = esp_timer_get_time() / 1000ULL;
+                uint64_t last = s_last_heartbeats[i];
+                elapsed = (last > now) ? 0 : now - last;
                 portEXIT_CRITICAL(&s_supervisor_spinlock);
 
                 if (elapsed > SUPERVISOR_TIMEOUT_MS) {
@@ -132,10 +170,66 @@ static void supervisor_task(void *pvParameters)
     }
 }
 
+const char *supervisor_reset_reason_str(void)
+{
+    switch (s_reset_reason) {
+        case ESP_RST_POWERON:   return "poweron";
+        case ESP_RST_EXT:       return "external";
+        case ESP_RST_SW:        return s_prev_supervisor_crash ? "supervisor" : "software";
+        case ESP_RST_PANIC:     return "panic";
+        case ESP_RST_INT_WDT:   return "int_wdt";
+        case ESP_RST_TASK_WDT:  return "task_wdt";
+        case ESP_RST_WDT:       return "wdt";
+        case ESP_RST_DEEPSLEEP: return "deepsleep";
+        case ESP_RST_BROWNOUT:  return "brownout";
+        case ESP_RST_SDIO:      return "sdio";
+        case ESP_RST_USB:       return "usb";
+        case ESP_RST_JTAG:      return "jtag";
+        default:                return "unknown";
+    }
+}
+
+/** FSD SUP-04/SD-05: abnormal = not a power-on, external pin, USB/JTAG or deliberate software restart. */
+bool supervisor_last_reset_abnormal(void)
+{
+    switch (s_reset_reason) {
+        case ESP_RST_PANIC: case ESP_RST_INT_WDT: case ESP_RST_TASK_WDT:
+        case ESP_RST_WDT: case ESP_RST_BROWNOUT:
+            return true;
+        case ESP_RST_SW:
+            return s_prev_supervisor_crash;
+        default:
+            return false;
+    }
+}
+
+bool supervisor_is_safe_mode(void)
+{
+    return s_safe_mode;
+}
+
+void supervisor_log_boot_record(void)
+{
+    if (!supervisor_last_reset_abnormal()) return;
+    char line[96];
+    if (s_prev_supervisor_crash) {
+        snprintf(line, sizeof(line), "reset_reason=%s task=%s bootloop=%lu",
+                 supervisor_reset_reason_str(), s_prev_crash_task, (unsigned long)s_bootloop.count);
+    } else {
+        snprintf(line, sizeof(line), "reset_reason=%s bootloop=%lu",
+                 supervisor_reset_reason_str(), (unsigned long)s_bootloop.count);
+    }
+    sd_logger_append_crash_log(line);
+}
+
 void supervisor_init(void)
 {
+    s_reset_reason = esp_reset_reason();
+
     // Kiểm tra chẩn đoán crash từ lần reset trước trong RTC Slow Memory (FSD §4.13.2)
-    if (s_crash_dump.magic == 0xDEADBEEF) {
+    if (s_reset_reason != ESP_RST_POWERON && s_crash_dump.magic == 0xDEADBEEF) {
+        s_prev_supervisor_crash = true;
+        strncpy(s_prev_crash_task, s_crash_dump.task_name, sizeof(s_prev_crash_task) - 1);
         ESP_LOGW(TAG, "==================================================");
         ESP_LOGW(TAG, "[SUP] CRASH DUMP DETECTED FROM PREVIOUS RUN!");
         ESP_LOGW(TAG, "Failed Task Bit: %u (Task Name: '%s')",
@@ -144,7 +238,26 @@ void supervisor_init(void)
         ESP_LOGW(TAG, "Uptime before crash: %lu s", (unsigned long)s_crash_dump.uptime_s);
         ESP_LOGW(TAG, "Crash Timestamp: %lu (epoch)", (unsigned long)s_crash_dump.timestamp);
         ESP_LOGW(TAG, "==================================================");
-        s_crash_dump.magic = 0; // Reset cờ sau khi đã ghi nhận
+    }
+    s_crash_dump.magic = 0; // Reset cờ sau khi đã ghi nhận (cũng xoá rác RTC sau power-on)
+
+    // FSD SUP-05: consecutive abnormal resets → safe mode
+    if (s_reset_reason == ESP_RST_POWERON || s_bootloop.magic != BOOTLOOP_MAGIC) {
+        s_bootloop.magic = BOOTLOOP_MAGIC;
+        s_bootloop.count = 0;
+    }
+    if (supervisor_last_reset_abnormal()) {
+        s_bootloop.count++;
+    }
+    s_safe_mode = (s_bootloop.count >= BOOTLOOP_SAFE_COUNT);
+
+    // FSD SUP-04: always state why we booted
+    printf("[BOOT] reset_reason=%s bootloop=%lu%s\n", supervisor_reset_reason_str(),
+           (unsigned long)s_bootloop.count, s_safe_mode ? " SAFE_MODE" : "");
+    ESP_LOGI(TAG, "[BOOT] reset_reason=%s bootloop=%lu", supervisor_reset_reason_str(), (unsigned long)s_bootloop.count);
+    if (s_safe_mode) {
+        ESP_LOGE(TAG, "[SUP] SAFE MODE: %lu abnormal resets in a row — rules/schedules will not be loaded",
+                 (unsigned long)s_bootloop.count);
     }
 
     // Thiết lập active mask mặc định chuẩn Production (0x7F)
@@ -165,4 +278,13 @@ void supervisor_init(void)
     );
 
     ESP_LOGI(TAG, "Task supervisor initialized successfully (Active Mask: 0x%02X)", (unsigned int)s_active_mask);
+}
+
+void supervisor_factory_reset(const char *source)
+{
+    ESP_LOGW(TAG, "[FACTORY_RESET] requested by %s", source ? source : "?");
+    display_show_banner("FACTORY", "RESET - rebooting");
+    config_manager_factory_reset();
+    vTaskDelay(pdMS_TO_TICKS(1500));
+    esp_restart();
 }

@@ -1,7 +1,7 @@
 # Functional Specification Document (FSD)
 # Smart Clock as Edge IoT Gateway
 
-**Phiên bản:** 1.1 (đối soát với code commit `8828756`)  
+**Phiên bản:** 1.2 (trạng thái cập nhật theo firmware 2.2.0 — Đợt 2; nội dung yêu cầu giữ như 1.1 trừ SUP-03 timeout 10 s, WP-07 tên hàm gộp)  
 **Ngày tạo:** 2026-08-14  
 **Sửa đổi:** 2026-12-13 — đối soát toàn bộ với code, xem `report/Doi_Soat_FSD_Code.md`  
 **Dự án:** Xây dựng đồng hồ thông minh tích hợp Edge IoT Gateway và hệ thống điều khiển tự động hóa  
@@ -344,7 +344,7 @@ Smart Clock không phải là một IoT device đơn lẻ, mà là một **Gatew
 
 Luồng dữ liệu chính:
 
-  (v1.1: nhánh Wi-Fi MQTT device và EVT_MQTT_MESSAGE_RECEIVED là [deferred]; crash log ra SD là [deviation] SD-05.)
+  (v1.1: nhánh Wi-Fi MQTT device và EVT_MQTT_MESSAGE_RECEIVED là [deferred]; crash log ra SD: SD-05 [implemented] từ fw 2.2.0.)
   Luồng 1 — Telemetry không dây (BLE & Wi-Fi MQTT) → Rule Engine, OLED, SD & Cloud:
   BLE Sensor ──► ble_adapter ─[EVT_BLE_DEVICE_DATA]──────┬──► rule_engine (đánh giá IF-THEN)
   Wi-Fi Device ─► mqtt_adapter [EVT_MQTT_MESSAGE_RECV]───┼──► display (hiển thị thông số OLED)
@@ -629,22 +629,22 @@ Giờ dân dụng **không** được dùng cho bất kỳ bộ đếm an toàn 
 
 **RTC-02 — Không bao giờ bịa giờ.** DS3231 trả năm < 2024 (hết pin, mới lắp), hoặc không có DS3231 → giờ **không tin cậy** cho tới khi NTP đồng bộ hoặc người dùng đặt giờ (`POST /api/time`, CLI). Firmware không được gán một mốc giờ cố định nào.
 - Lý do: hiện `rtc.c:176–189` gán cứng 26/09/2026 19:00 khi DS3231 mất giờ; `rtc_is_valid()` khi đó trả true → báo thức và lịch bật relay chạy sai giờ.
-- `[deviation]` — đối soát 4.2.3, Đợt 2
+- `[implemented]` — bỏ mốc giả 26/09/2026; DS3231 mất giờ → log `UNTRUSTED`, OLED `--:--:--` (Đợt 2, fw 2.2.0)
 
 **RTC-03 — Cờ tin cậy tường minh.** `rtc_is_valid()` trả giá trị của một cờ chỉ được bật bởi RTC-01, NTP thành công, hoặc đặt giờ tay. Không suy ra từ "năm ≥ 2024".
 - Lý do: kiểm tra theo năm bị qua mặt bởi chính mốc giờ giả ở RTC-02.
-- `[deviation]` — Đợt 2
+- `[implemented]` — cờ `s_time_trusted` trong `rtc.c` (Đợt 2, fw 2.2.0)
 
 **RTC-04 — Chặn hành động theo giờ khi giờ chưa tin cậy.** Khi `rtc_is_valid() == false`: scheduler không kích hoạt báo thức/lịch; OLED hiện `--:--`. Rule theo cảm biến vẫn chạy (không phụ thuộc giờ).
-- `[implemented]` cho scheduler (`scheduler.c:690`); `[deviation]` cho OLED — Đợt 2
+- `[implemented]` — scheduler (`scheduler.c`) và OLED (`--:--:--`, ngày `-- --/--`) (Đợt 2, fw 2.2.0)
 
 **RTC-05 — NTP lúc có mạng và mỗi 24 h (Q5).** Khi STA có IP: đồng bộ NTP (`pool.ntp.org`, `time.google.com`); thành công → `settimeofday`, ghi DS3231 (nếu có), bật cờ tin cậy. Sau đó đồng bộ lại mỗi 24 h ± 10 phút.
 - Lý do: timer an toàn dùng monotonic clock nên chỉnh giờ không ảnh hưởng chúng; không đồng bộ lại thì máy chạy nhiều tháng sẽ trôi giờ, nhất là khi không có DS3231.
-- `[deviation]` — hiện chỉ 1 lần/boot; đối soát 4.2.4, Đợt 2
+- `[implemented]` — sau mỗi lần NTP thành công SNTP dừng, `esp_timer` một lần sau 24 h ± 10 phút (Đợt 2, fw 2.2.0)
 
 **RTC-06 — Múi giờ chỉ nhận giá trị trong bảng.** `app_rtc_set_timezone()` nhận chuỗi IANA trong bảng 4.2.3 (hoặc chuỗi POSIX tương ứng); chuỗi khác bị **từ chối** (giữ múi giờ cũ, log lỗi, ACK lỗi nếu đến từ cloud).
 - Lý do: hiện chuỗi lạ (vd `Asia/Tokyo`) được đưa thẳng vào `TZ`; newlib không hiểu IANA nên chạy như UTC, lệch 7–9 giờ mà không báo.
-- `[deviation]` — đối soát 4.2.5, Đợt 2
+- `[implemented]` — bảng `rtc_tz.c`, host test Suite 8 (Đợt 2, fw 2.2.0)
 
 **RTC-07 — Mọi quyết định theo giờ dân dụng đọc qua `app_rtc_get_time()` và kiểm tra `rtc_is_valid()`.** Gọi `time(NULL)` trực tiếp được phép cho nhãn thời gian log. Bộ đếm thời gian tương đối (snooze, cooldown) phải dùng monotonic.
 - `[deviation]` — snooze dùng `time(NULL)` (`display.c:278, 739`); cooldown rule rơi về epoch (`rule_engine.c:79`). Đợt 2
@@ -724,17 +724,17 @@ Lưu cấu hình cục bộ (lịch, rule, danh sách cảm biến) trên phân 
 2. Ghi header với `seq = seq_mới_nhất + 1` và CRC32 của nội dung, ghi nội dung, `fflush` + `fsync`, `fclose`.
 3. Đọc lại và kiểm CRC; sai → trả lỗi, bản còn lại không bị đụng tới.
 - Lý do: lúc nào cũng còn ít nhất một bản nguyên vẹn; không phụ thuộc vào `rename`.
-- `[deviation]` — hiện ghi `fopen("w")` đè trực tiếp (`storage.c:22`) hoặc `.tmp`+`unlink`+`rename` (`rule_engine.c`, `scheduler.c`); đối soát 4.3.1, 4.3.2, Đợt 2
+- `[implemented]` — `storage_ab.c`, ghi bản cũ hơn/hỏng, `fsync` + đọc lại kiểm tra; host test Suite 7 (Đợt 2, fw 2.2.0)
 
 **ST-03 — Đọc A/B.** Đọc cả hai bản; chọn bản có CRC đúng và `seq` lớn nhất. Không bản nào hợp lệ → dùng cấu hình rỗng, log `[STORAGE] X: no valid copy`, và không ghi đè gì cho tới khi có cấu hình mới.
-- `[deviation]` — Đợt 2
+- `[implemented]` — `storage_ab_load()` (Đợt 2, fw 2.2.0)
 
 **ST-04 — Không ghi khi nội dung không đổi.** Trước khi ghi, so CRC32 của nội dung mới với bản hiện hành; trùng → bỏ qua (retained message gửi lại mỗi lần reconnect không được làm mòn flash).
-- `[deviation]` — Đợt 2
+- `[implemented]` — `STORAGE_AB_UNCHANGED` (Đợt 2, fw 2.2.0)
 
 **ST-05 — Một API ghi dùng chung.** `rule_engine`, `scheduler`, `ble_adapter` chỉ lưu qua `storage_save(X, json)` / `storage_load(X)`. Không module nào tự `fopen` file cấu hình.
 - Lý do: hiện ba module tự ghi theo ba cách khác nhau; `storage_save_device_list_json` tồn tại nhưng không ai gọi.
-- `[deviation]` — Đợt 2
+- `[implemented]` cho `rule_engine`, `scheduler` (Đợt 2, fw 2.2.0); `ble_adapter` chưa lưu danh sách → Đợt 3 (3.0b)
 
 **ST-06 — Ghi flash không chạy trong dispatcher hay task MQTT.** Cấu hình từ cloud được chuyển vào hàng đợi của một task lưu trữ (Core 1, prio 3, hàng đợi 4 mục); task này parse, kiểm tra, ghi (ST-02), rồi post `EVT_CONFIG_UPDATED_FROM_CLOUD` kèm cờ `CONFIG_TYPE_SCHEDULE|RULES|DEVICES`.
 - `[deviation]` — hiện parse + ghi trong task MQTT; đối soát 4.3.3, Đợt 3
@@ -745,7 +745,7 @@ Lưu cấu hình cục bộ (lịch, rule, danh sách cảm biến) trên phân 
 **ST-09 — Cấu hình chỉ có một nơi lưu: SPIFFS.** Rule và lịch không được đọc/ghi trên thẻ SD.
 - Hiện trạng: `scheduler.c:307–395` và `rule_engine.c:265–408` ghi **cả** `/sdcard/{schedule,rules}.json` và `/spiffs/…`, và khi nạp thì **ưu tiên bản trên SD**. Hai bản có thể lệch nhau (thẻ rút ra cắm lại, thẻ từ máy khác); bản trên thẻ đè bản trong flash lúc boot; ai cầm thẻ có thể chèn rule bật sưởi.
 - Di trú: lần boot đầu với firmware mới, nếu SPIFFS chưa có bản A/B hợp lệ mà SD có file cũ → nhập một lần, rồi đổi tên file trên SD thành `.imported`.
-- `[deviation]` — mới phát hiện ở gate v1.1, Đợt 2
+- `[implemented]` — file cũ trên SD/SPIFFS được nhập một lần rồi đổi tên `*.imported` (Đợt 2, fw 2.2.0)
 
 **ST-08 — RAM fallback cho log sự kiện khi không có thẻ SD:** 50 bản ghi gần nhất (`SD_RAM_FALLBACK_CAPACITY`).
 - `[implemented]`
@@ -805,14 +805,14 @@ Setup Wi-Fi lần đầu qua SoftAP + Captive Portal. Không cần mobile app �
 | ID | Chức năng | Mô tả |
 |---|---|---|
 | WP-01 | Kiểm tra NVS có Wi-Fi config | Boot → đọc NVS namespace `sys_cfg` (`wifi_ssid`, `wifi_pass`, `softap_pass`, `w_count`, `w_ssid_*`, `w_pass_*`). `[implemented]` |
-| WP-02 | SoftAP luôn WPA2, mật khẩu riêng từng máy (Q2) | AP name `SmartClock-Setup`. Lần boot đầu tiên, firmware sinh **mật khẩu mặc định riêng** (10 ký tự từ `esp_fill_random`, bảng chữ không gây nhầm như 0/O, 1/l), lưu NVS key `softap_dflt`, không bao giờ đổi. Khi người dùng chưa đặt mật khẩu riêng, SoftAP dùng `softap_dflt` và OLED hiện nó. Người dùng có thể đặt mật khẩu khác (≥ 8 ký tự) qua web local. Không có chế độ `WIFI_AUTH_OPEN`. **Lý do:** mạng mở cho phép người ở gần vào cấu hình trước chủ nhà; mật khẩu chung ("changeme") thì ai cũng biết. Mật khẩu chỉ hiện trên OLED nên cần có mặt vật lý. `[deviation]` — hiện mở khi chưa cấu hình; đối soát 1.13, 4.4.1, Đợt 2 |
+| WP-02 | SoftAP luôn WPA2, mật khẩu riêng từng máy (Q2) | AP name `SmartClock-Setup`. Lần boot đầu tiên, firmware sinh **mật khẩu mặc định riêng** (10 ký tự từ `esp_fill_random`, bảng chữ không gây nhầm như 0/O, 1/l), lưu NVS key `softap_dflt`, không bao giờ đổi. Khi người dùng chưa đặt mật khẩu riêng, SoftAP dùng `softap_dflt` và OLED hiện nó. Người dùng có thể đặt mật khẩu khác (≥ 8 ký tự) qua web local. Không có chế độ `WIFI_AUTH_OPEN`. **Lý do:** mạng mở cho phép người ở gần vào cấu hình trước chủ nhà; mật khẩu chung ("changeme") thì ai cũng biết. Mật khẩu chỉ hiện trên OLED nên cần có mặt vật lý. `[implemented]` — `softap_dflt` sinh từ `esp_random()` (tương đương `esp_fill_random`); host test Suite 10 (Đợt 2, fw 2.2.0) |
 | WP-03 | Captive Portal tự mở trên trình duyệt | DNS redirect tất cả domain → 192.168.4.1; mở thẳng trang cài đặt. `[implemented]` |
 | WP-04 | Giao diện Bảng Điều Khiển & Quản Lý Đa Mạng Wi-Fi (Saved Wi-Fi Manager) | Giao diện điều khiển hiển thị: (1) Danh sách các mạng Wi-Fi đã lưu trong NVS (tối đa 5 mạng), kèm trạng thái kết nối; (2) Chức năng Thêm mạng Wi-Fi mới (quét tự động hoặc nhập tay SSID + Password); (3) Sửa mật khẩu mạng đã lưu; (4) Xóa mạng khỏi danh sách; (5) Nút bấm chuyển kết nối ngay; (6) Điều khiển 4 kênh rơ-le và xem telemetry trực tiếp `[implemented]` |
 | WP-05 | Lưu config vào NVS | Namespace `sys_cfg` (§4.4.6). Namespace `wifi_cfg` của ESP-IDF chỉ bị xoá khi reset. `[implemented]` |
 | WP-06 | Post events lên bus | `EVT_WIFI_CREDENTIALS_RECEIVED`, `EVT_WIFI_CONNECTED`, `EVT_WIFI_LOST` `[implemented]` |
-| WP-07 | **Reset xưởng (Q8)** | **Kích hoạt:** giữ BTN_BOOT (GPIO 0) ≥ 5 s khi không có chuông; CLI `system factory-reset confirm`; `POST /api/system/factory_reset` với body `{"confirm":true}` (API key). Ba đường gọi **cùng một hàm** `config_manager_factory_reset()`. **Xoá:** rule, lịch, danh sách cảm biến BLE, danh sách Wi-Fi, `softap_pass` người dùng đặt, `/sdcard/data/sync_queue.bin`, file cấu hình cũ trên SD. **Sinh mới:** claim PIN, API key. **Giữ:** `gw_id`, IMEI/MAC, `softap_dflt`, múi giờ, MQTT URI, log CSV trên SD. **Báo cloud:** publish `system/factory_reset` (QoS 1) — offline thì lưu cờ NVS và gửi khi kết nối lại; backend gỡ claim và xoá rule/lịch/thiết bị của gateway (§5 BE-17). Sau đó **reboot**. OLED hiện `FACTORY RESET` trong lúc thực hiện. **Lý do:** cần một cách duy nhất, đoán trước được để đưa máy về trạng thái xuất xưởng (bán/cho lại, cấu hình hỏng); cùng tên phải cùng hành vi. **Hiện trạng:** nút xoá rule/lịch/Wi-Fi + đổi PIN nhưng không xoá cảm biến, không đổi API key, không báo cloud, không reboot; CLI/API chỉ xoá Wi-Fi. `[deviation]` — đối soát 1.9, Đợt 2 |
-| WP-11 | **Mở SoftAP bằng GPIO 7 (Q8)** | GPIO 7: input, pull-up nội, **active-LOW** (nút nhấn nối GPIO 7 ↔ GND). Giữ ≥ 3 s → bật SoftAP `SmartClock-Setup` (WPA2, `softap_pass` hoặc `softap_dflt`) trong **10 phút**, OLED hiện trang setup (SSID, mật khẩu, IP, thời gian còn lại). Không xoá cấu hình nào; STA vẫn giữ mạng cũ cho tới khi người dùng chọn mạng mới. Hết 10 phút mà STA ổn định → tắt SoftAP (WP-08). Nhấn < 3 s: bỏ qua. **Lý do:** đổi router/mật khẩu Wi-Fi là việc thường gặp, không được đòi reset xưởng. `[deviation]` — Đợt 2; `[hw-check]` cần gắn nút |
-| WP-08 | SoftAP chỉ bật khi cần (Q3) | SoftAP **tắt** sau khi STA giữ kết nối liên tục 5 phút (Local Dashboard vẫn truy cập được qua IP trong mạng nhà). SoftAP **bật lại** khi: STA mất kết nối > 2 phút; hoặc chưa có Wi-Fi nào; hoặc người dùng giữ nút GPIO 7 ≥ 3 s (WP-11) — bật trong 10 phút. **Lý do:** SoftAP phát 24/7 là thêm một cửa vào hệ thống và chiếm thời gian vô tuyến của BLE. `[deviation]` — hiện luôn bật; đối soát 4.4.3, Đợt 2 |
+| WP-07 | **Reset xưởng (Q8)** | **Kích hoạt:** giữ BTN_BOOT (GPIO 0) ≥ 5 s khi không có chuông; CLI `system factory-reset confirm`; `POST /api/system/factory_reset` với body `{"confirm":true}` (API key). Ba đường gọi **cùng một hàm** `config_manager_factory_reset()`. **Xoá:** rule, lịch, danh sách cảm biến BLE, danh sách Wi-Fi, `softap_pass` người dùng đặt, `/sdcard/data/sync_queue.bin`, file cấu hình cũ trên SD. **Sinh mới:** claim PIN, API key. **Giữ:** `gw_id`, IMEI/MAC, `softap_dflt`, múi giờ, MQTT URI, log CSV trên SD. **Báo cloud:** publish `system/factory_reset` (QoS 1) — offline thì lưu cờ NVS và gửi khi kết nối lại; backend gỡ claim và xoá rule/lịch/thiết bị của gateway (§5 BE-17). Sau đó **reboot**. OLED hiện `FACTORY RESET` trong lúc thực hiện. **Lý do:** cần một cách duy nhất, đoán trước được để đưa máy về trạng thái xuất xưởng (bán/cho lại, cấu hình hỏng); cùng tên phải cùng hành vi. **Cài đặt:** ba đường gọi `supervisor_factory_reset(source)` = OLED `FACTORY RESET` → `config_manager_factory_reset()` (phần xoá dữ liệu, host test Suite 10) → reboot. Lần kết nối MQTT sau: publish `system/factory_reset`, xoá retained `config/schedule`, bỏ qua bản retained cũ trong phiên đó. `[implemented]` (Đợt 2, fw 2.2.0); `[hw-check]` giữ BOOT 5 s chưa kiểm trên board |
+| WP-11 | **Mở SoftAP bằng GPIO 7 (Q8)** | GPIO 7: input, pull-up nội, **active-LOW** (nút nhấn nối GPIO 7 ↔ GND). Giữ ≥ 3 s → bật SoftAP `SmartClock-Setup` (WPA2, `softap_pass` hoặc `softap_dflt`) trong **10 phút**, OLED hiện trang setup (SSID, mật khẩu, IP, thời gian còn lại). Không xoá cấu hình nào; STA vẫn giữ mạng cũ cho tới khi người dùng chọn mạng mới. Hết 10 phút mà STA ổn định → tắt SoftAP (WP-08). Nhấn < 3 s: bỏ qua. **Lý do:** đổi router/mật khẩu Wi-Fi là việc thường gặp, không được đòi reset xưởng. `[implemented]` — `softap_policy_task` (poll 100 ms); CLI `wifi ap [phút]` làm cùng việc (Đợt 2, fw 2.2.0); `[hw-check]` cần gắn nút |
+| WP-08 | SoftAP chỉ bật khi cần (Q3) | SoftAP **tắt** sau khi STA giữ kết nối liên tục 5 phút (Local Dashboard vẫn truy cập được qua IP trong mạng nhà). SoftAP **bật lại** khi: STA mất kết nối > 2 phút; hoặc chưa có Wi-Fi nào; hoặc người dùng giữ nút GPIO 7 ≥ 3 s (WP-11) — bật trong 10 phút. **Lý do:** SoftAP phát 24/7 là thêm một cửa vào hệ thống và chiếm thời gian vô tuyến của BLE. `[implemented]` — `softap_policy_task` (Đợt 2, fw 2.2.0) |
 | WP-09 | Điều Phối Vô Tuyến Coexistence Trong Provisioning | Khi SoftAP đang ở trạng thái cấu hình ban đầu (chưa kết nối Station), Gateway tạm dừng BLE scanner (`ble_adapter_pause_scan()`) để nhường 100% tài nguyên RF 2.4GHz cho SoftAP phát Beacon và bắt tay kết nối với điện thoại, triệt tiêu hiện tượng rụng sóng Wi-Fi `[implemented]` |
 | WP-10 | Tối Ưu Hóa Captive Portal & Chống Nghẽn Socket | (1) DNS Server chỉ spoof IPv4 Type A và ANY với IP 192.168.4.1, trả về `NOERROR` với `ANCOUNT=0` cho IPv6 Type AAAA; (2) Web Server trả header `Connection: close` trên mọi phản hồi để giải phóng socket TCP ngay lập tức; (3) Tự động chuyển hướng HTTP 302 Redirect về `http://192.168.4.1/` cho các probe của Apple, Android, Windows `[implemented]` |
 
@@ -828,7 +828,7 @@ void wifi_provisioning_init(void);
 //   Nếu không → hiển thị màn hình OLED Provisioning nhắc người dùng kết nối qua SoftAP
 
 void wifi_provisioning_force_reset(void);   // nội bộ: dùng bởi config_manager_factory_reset() và CLI `wifi reset`
-void wifi_provisioning_open_softap(uint32_t minutes);  // WP-11 (mới)
+void wifi_provisioning_open_softap(uint32_t minutes);  // WP-11
 
 bool wifi_provisioning_is_configured(void);
 // Trả về: true nếu đã có SSID/password trong NVS
@@ -1018,19 +1018,19 @@ Protocol Adapter phía MQTT — giao tiếp với Backend và các thiết bị 
 - Tài khoản MQTT hiện **dùng chung cho mọi gateway** → một gateway bị lộ secret thì đọc/ghi được topic của mọi gateway. Credential riêng từng gateway + ACL trên broker: `[deferred]` (tác động cao; đối soát 1.2, 8.2, 8.9, 12.6).
 
 **MA-02 — Publish không chặn.** Mọi publish từ handler event bus dùng `esp_mqtt_client_enqueue()`; không handler nào gọi `esp_mqtt_client_publish()` (chặn tới khi gửi xong socket).
-- `[deviation]` — đối soát 4.6.2 (M4), Đợt 2
+- `[implemented]` — mọi publish dùng `esp_mqtt_client_enqueue()` (Đợt 2, fw 2.2.0)
 
 **MA-03 — QoS theo loại bản tin.** Số đo định kỳ (`telemetry`, `health`): QoS 0. Sự kiện, ACK, announce, backfill, sync cấu hình: QoS 1.
 - Lý do: v1.0 tự mâu thuẫn (§4.6.3 QoS 1, §4.6.8 QoS 0, §9.3 cấm QoS 0); số đo cũ vô giá trị khi đã có số mới, còn sự kiện thì không được mất.
-- `[deviation]` — hiện mọi publish QoS 1; đối soát 4.6.4, 8.8, Đợt 2
+- `[implemented]` — `mqtt_adapter_publish_ex(…, qos, retain)`; telemetry QoS 0 (Đợt 2, fw 2.2.0)
 
 **MA-04 — Lệnh hết hạn bị từ chối.** Lệnh `device/{did}/command` có `ttl_seconds` và `issued_at` (epoch); nếu giờ gateway tin cậy và `now > issued_at + ttl_seconds` → không thực thi, ACK `success=false`, `error="EXPIRED"`. Giờ chưa tin cậy → thực thi (không đánh giá được TTL) và ghi log.
 - Lý do: lệnh tới muộn sau khi mạng chập chờn (vd "bật sưởi" gửi 10 phút trước) không còn phản ánh ý định người dùng.
-- `[deviation]` — hiện parse `ttl_seconds` nhưng bỏ qua; đối soát 4.6.6, Đợt 2
+- `[implemented]` — đọc `issued_at` (hoặc `timestamp`); quá hạn → ACK `error_code=3`, `"EXPIRED"` (Đợt 2, fw 2.2.0)
 
 **MA-05 — Announce không chứa bí mật.** `gateway/{id}/announce` (retained) chứa `gateway_id`, `imei`, `mac`, `fw_version`, `reset_reason` — **không** chứa claim PIN dạng rõ. Backend xác thực PIN bằng `claim_pin_hash = SHA-256(pin ‖ imei)` có trong announce.
 - Lý do: mọi client có tài khoản MQTT chung đọc được retained announce → đọc được PIN → claim gateway của người khác.
-- `[deviation]` — đối soát 4.6.7 (M5b), Đợt 2 (cần sửa backend claim cùng lúc)
+- `[deviation]` — đối soát 4.6.7 (M5b); không làm trong Đợt 2 vì phải sửa backend claim cùng lúc
 
 **MA-06 — Gửi lại cấu hình local chưa đồng bộ.** Sửa rule/lịch trên web local lúc mất mạng → đánh dấu `pending_sync` (lưu cùng file §4.3); khi MQTT kết nối lại → publish `rules/sync` / `schedule/sync` kèm `updated_at`. Backend nhận bản có `updated_at` mới hơn bản đang lưu thì ghi đè, cũ hơn thì bỏ và đẩy bản của mình xuống.
 - Lý do: hiện publish thất bại thì nội dung bị bỏ; lần sửa trên web cloud sau đó đè mất thay đổi local.
@@ -1186,7 +1186,7 @@ Giới hạn: `MAX_RULES = 16`.
 
 **RE-01 — Nạp rule; không có thì rỗng.** Lúc boot và khi có `EVT_CONFIG_UPDATED_FROM_CLOUD` (cờ `CONFIG_TYPE_RULES`), nạp từ storage (§4.3 ST-03). Không có bản hợp lệ → **danh sách rule rỗng**. Firmware không bao giờ tự tạo rule.
 - Lý do: hiện `rule_engine_init()` và `rule_engine_reload_rules()` gọi `load_default_rules()` khi đọc file thất bại → sau khi file hỏng hoặc SPIFFS bị format, thiết bị tự có rule "bật sưởi khi < 22 °C" mà người dùng không tạo. Cùng nguyên tắc Q6.
-- `[deviation]` — mới phát hiện khi viết v1.1 (`rule_engine.c:86, 423, 965`), Đợt 2
+- `[implemented]` — bỏ `load_default_rules()`; host test Suite 5 (Đợt 2, fw 2.2.0)
 
 **RE-02 — Rule khai báo rõ đại lượng.** Mỗi rule có `metric` bắt buộc. Rule chỉ được đánh giá với số đo từ cảm biến có `device_id` **trùng chính xác** `sensor_device_id`, dùng đúng đại lượng `metric`. Số đo không có đại lượng đó (vd `has_humidity=false`) → rule bỏ qua số đo này.
 - Lý do: hiện đại lượng được đoán từ tên (`"hum"`, `"dehum"`, `relay_3`), và rule ghép với **mọi** cảm biến có `"temp"` trong tên → ý nghĩa rule phụ thuộc vào cách đặt tên.
@@ -1410,7 +1410,7 @@ OLED SSD1327 + nút bấm + buzzer. Module hiển thị dữ liệu từ hệ th
 | DI-04 | Hiển thị báo thức + bật buzzer | Handler `EVT_SCHEDULE_ALARM_TRIGGERED` `[implemented]` |
 | DI-05 | Tắt / Snooze báo thức | Xử lý Direct-to-Task ISR, tắt buzzer và post `EVT_BUTTON_ALARM_STOP` `[implemented]` |
 | DI-06 | Cập nhật khi module khác yêu cầu | Handler `EVT_DISPLAY_UPDATE_REQUEST` `[implemented]` |
-| DI-07 | Hiển thị màn hình Provisioning | Tự động kích hoạt khi chưa có Wi-Fi Station hoặc sau Wi-Fi reset: hiển thị SSID `SmartClock-Setup`, **mật khẩu SoftAP riêng của máy** (Q2, §4.4 WP-02), IP 192.168.4.1. `[deviation]` — hiện SoftAP mở, Đợt 2 |
+| DI-07 | Hiển thị màn hình Provisioning | Tự động kích hoạt khi chưa có Wi-Fi Station hoặc sau Wi-Fi reset: hiển thị SSID `SmartClock-Setup`, **mật khẩu SoftAP riêng của máy** (Q2, §4.4 WP-02), IP 192.168.4.1; khi mở bằng GPIO 7 hiện số phút còn lại. Mật khẩu người dùng tự đặt hiện `(user-set)`. `[implemented]` (Đợt 2, fw 2.2.0) |
 
 #### 4.9.3 Màn hình OLED
 
@@ -1727,14 +1727,14 @@ Chịu trách nhiệm toàn bộ thao tác I/O với thẻ nhớ MicroSD qua chu
 
 | ID | Yêu cầu | Trạng thái |
 |---|---|---|
-| SD-01 | Hàng đợi ghi SD 16 mục (`SD_QUEUE_DEPTH`); handler chỉ copy vào hàng đợi, không I/O. Thẻ vắng mặt → RAM fallback 50 bản ghi; thử mount lại mỗi 20 s | Hàng đợi, fallback, mount lại: `[implemented]`. "Handler không I/O": `[deviation]` — `on_mqtt_connected` gọi `sd_logger_trigger_backfill()` đọc file và publish trong dispatcher (`sd_logger.c:536–540`) |
-| SD-02 | **Có trần:** `sync_queue.bin` ≤ 50 000 bản ghi (~8.6 MB). Chạm trần → bỏ bản ghi **cũ nhất** (tăng `read_offset`), đếm số bản bị bỏ và gửi kèm batch kế tiếp | `[deviation]` — hiện file chỉ lớn lên; đối soát 4.11.3, Đợt 2 |
-| SD-03 | **Thu gọn khi rỗng:** khi `read_offset == write_offset` → truncate file về header, đặt hai offset về đầu | `[deviation]` — Đợt 2 |
-| SD-04 | **`read_offset` chỉ tiến sau PUBACK:** gắn `msg_id` của từng batch; chỉ khi `MQTT_EVENT_PUBLISHED` với `msg_id` đó mới tăng `read_offset` và ghi header. Mất kết nối trước PUBACK → gửi lại batch đó | `[deviation]` — hiện tăng ngay khi vào outbox; đối soát 4.11.4, Đợt 2 |
-| SD-05 | **Ghi lý do reset:** lúc boot, nếu `esp_reset_reason()` ≠ power-on/software, hoặc có crash dump của supervisor → ghi một dòng vào `logs/crash.log` (thời điểm, lý do, task treo) và đưa vào `announce` (`reset_reason`) | `[deviation]` — `sd_logger_append_crash_log()` có nhưng không ai gọi; đối soát 1.21, 4.13.5, Đợt 2 |
-| SD-06 | **Đồng bộ xuống thẻ:** `fflush` + `fsync(fileno(f))` sau mỗi 10 bản ghi hoặc 5 s, tuỳ điều kiện nào tới trước. Mất điện → mất tối đa 5 s dữ liệu, header luôn nhất quán (header ghi **sau** dữ liệu) | `[deviation]` — hiện chỉ `fflush`; đối soát 4.11.5, 11.6, Đợt 2 |
-| SD-07 | **Nhãn thời gian:** bản ghi có `timestamp` epoch khi `rtc_is_valid()`; khi giờ chưa tin cậy, đặt `flags` bit 2 = `uptime` và `timestamp` = uptime giây. Backend không được hiểu uptime là epoch | `[deviation]` — hiện dùng uptime nhưng không đánh dấu (`sd_logger.c:320, 348`) |
-| SD-08 | Backfill: QoS 1, topic `telemetry/batch`, **gộp 20 bản ghi một bản tin**, cách nhau ≥ 100 ms | `[deviation]` — hiện mỗi bản ghi một bản tin, không giãn cách (`sd_logger.c:405`) |
+| SD-01 | Hàng đợi ghi SD 16 mục (`SD_QUEUE_DEPTH`); handler chỉ copy vào hàng đợi, không I/O. Thẻ vắng mặt → RAM fallback 50 bản ghi; thử mount lại mỗi 20 s | `[implemented]` — `on_mqtt_connected` chỉ đặt cờ; backfill chạy trong `sd_log_task` (Đợt 2, fw 2.2.0) |
+| SD-02 | **Có trần:** `sync_queue.bin` ≤ 50 000 bản ghi (~8.6 MB). Chạm trần → bỏ bản ghi **cũ nhất** (tăng `read_offset`), đếm số bản bị bỏ và gửi kèm batch kế tiếp | `[implemented]` — `sync_queue.c` vòng tròn, số bỏ gửi trong `"dropped"`; host test Suite 9 (Đợt 2, fw 2.2.0) |
+| SD-03 | **Thu gọn khi rỗng:** khi `read_offset == write_offset` → truncate file về header, đặt hai offset về đầu | `[implemented]` — host test Suite 9 (Đợt 2, fw 2.2.0) |
+| SD-04 | **`read_offset` chỉ tiến sau PUBACK:** gắn `msg_id` của từng batch; chỉ khi `MQTT_EVENT_PUBLISHED` với `msg_id` đó mới tăng `read_offset` và ghi header. Mất kết nối trước PUBACK → gửi lại batch đó | `[implemented]` — commit khi `MQTT_EVENT_PUBLISHED` đúng `msg_id`; quá 30 s hoặc mất kết nối → gửi lại (Đợt 2, fw 2.2.0) |
+| SD-05 | **Ghi lý do reset:** lúc boot, nếu `esp_reset_reason()` ≠ power-on/software, hoặc có crash dump của supervisor → ghi một dòng vào `logs/crash.log` (thời điểm, lý do, task treo) và đưa vào `announce` (`reset_reason`) | `[implemented]` — `supervisor_log_boot_record()` (Đợt 2, fw 2.2.0) |
+| SD-06 | **Đồng bộ xuống thẻ:** `fflush` + `fsync(fileno(f))` sau mỗi 10 bản ghi hoặc 5 s, tuỳ điều kiện nào tới trước. Mất điện → mất tối đa 5 s dữ liệu, header luôn nhất quán (header ghi **sau** dữ liệu) | `[implemented]` — chặt hơn yêu cầu: `fsync` mỗi bản ghi (queue và CSV); dữ liệu trước header (Đợt 2, fw 2.2.0) |
+| SD-07 | **Nhãn thời gian:** bản ghi có `timestamp` epoch khi `rtc_is_valid()`; khi giờ chưa tin cậy, đặt `flags` bit 2 = `uptime` và `timestamp` = uptime giây. Backend không được hiểu uptime là epoch | `[implemented]` — cờ `SYNC_FLAG_UPTIME_TS`; payload có `"uptime_s"`, `"uptime":true`, không có `"ts"`; CSV vào `nodate.csv` (Đợt 2, fw 2.2.0) |
+| SD-08 | Backfill: QoS 1, topic `telemetry/batch`, **gộp 20 bản ghi một bản tin**, cách nhau ≥ 100 ms | `[implemented]` — `{"records":[…],"dropped":N}`, 20 bản ghi, cách ≥ 100 ms (Đợt 2, fw 2.2.0) |
 
 #### 4.11.5 Verification Contracts — SD Card Logger
 
@@ -1765,7 +1765,7 @@ Chịu trách nhiệm toàn bộ thao tác I/O với thẻ nhớ MicroSD qua chu
 - **Timing / tolerance:** Tốc độ backfill: 20–50 records/s; sai số CRC32 = 0.
 - **Prohibited:** Bản ghi bị mất thông tin command UUID do payload quá ngắn (< 128B); tràn RAM outbox; tốc độ backfill vượt quá 50 records/s gây nghẽn mạng; cập nhật `read_offset` trước khi có `PUBACK`.
 - **Operator instructions:**
-  1. `test/host/test_sync_queue.c` biên dịch `sd_logger.c` (phần queue) thật trên file tạm, với MQTT giả trả `msg_id` và PUBACK theo lệnh — test: missing (Đợt 2). `tests/host/test_native_assertions.py` hiện có chỉ tính `struct.calcsize` trong Python, không kiểm tra code nên không được tính.
+  1. `test/host/test_sync_queue.c` (Suite 9) biên dịch `firmware/main/sync_queue.c` thật trên file tạm, trần thu nhỏ còn 5 bản ghi: header mới, peek không tiến con trỏ, commit + thu gọn về 24 byte, trần bỏ bản cũ nhất + đếm, bản ghi hỏng, header hỏng — `[implemented]`. Máy trạng thái PUBACK trong `sd_logger.c` (`backfill_step`) cần IDF nên **chưa có host test**; kiểm bằng target. `tests/host/test_native_assertions.py` hiện có chỉ tính `struct.calcsize` trong Python, không kiểm tra code nên không được tính.
   2. Thêm case: mất kết nối trước PUBACK → batch được gửi lại, không mất bản ghi (SD-04); chạm trần 50 000 → bỏ bản cũ nhất (SD-02); drain hết → kích thước file = 24 byte (SD-03).
 
 ---
@@ -1829,11 +1829,11 @@ API key gửi qua header `X-API-Key`, 8–32 ký tự, so sánh thời gian hằ
 
 **CFG-03 — Dữ liệu bí mật cần có mặt vật lý hoặc API key.** `GET /api/status` chỉ trả `claim_pin` khi client kết nối qua SoftAP hoặc gửi API key đúng. Không có → trường bị bỏ.
 - Lý do: bất kỳ thiết bị nào trong mạng LAN (khách, thiết bị IoT bị chiếm) hiện đọc được PIN → claim gateway trên cloud trước chủ nhà.
-- `[deviation]` — `web_server.c:811–813`; đối soát 4.12.4 (M5a), Đợt 2
+- `[implemented]` — `has_valid_api_key()` (Đợt 2, fw 2.2.0); kiểm trên board: không key → không có `claim_pin`, có key → có
 
 **CFG-04 — Không để lại bí mật dạng rõ trên thẻ SD.** Sau khi nạp `/sdcard/config.json` thành công vào NVS → **xoá** file (không đổi tên `.bak`). Nạp thất bại → giữ nguyên file, log lỗi.
 - Lý do: file `.bak` chứa mật khẩu Wi-Fi, API key, mật khẩu MQTT dạng rõ; ai rút thẻ cũng đọc được.
-- `[deviation]` — đối soát 4.12.1, Đợt 2
+- `[implemented]` — `config_manager.c` xoá file sau khi nạp, xoá luôn `config.json.bak` cũ (Đợt 2, fw 2.2.0)
 
 **CFG-05 — GET không xác thực chỉ trả dữ liệu không nhạy cảm.** Danh sách rule/lịch/cảm biến và telemetry được coi là không nhạy cảm trong LAN gia đình (chấp nhận rủi ro, ghi rõ). Mọi thao tác ghi cần API key. `[implemented]`
 
@@ -1869,10 +1869,10 @@ API key gửi qua header `X-API-Key`, 8–32 ký tự, so sánh thời gian hằ
 | ID | Yêu cầu | Trạng thái |
 |---|---|---|
 | SUP-01 | Supervisor phần mềm: 7 task báo nhịp tim (mask `0x7F`), kiểm tra mỗi 1 s, task nào im > 15 s → ghi crash dump vào RTC memory rồi `esp_restart()` | `[implemented]` |
-| SUP-02 | **So sánh thời gian không bị tràn số:** đọc `now` trong cùng vùng khoá với `last_seen`; nếu `last_seen > now` thì coi là vừa báo danh. Không bao giờ reboot vì phép trừ không dấu bị âm | `[deviation]` — `supervisor.c:86, 95` có thể reboot nhầm (M1), Đợt 2 |
-| SUP-03 | **Người giám sát người giám sát:** `supervisor_task` đăng ký vào TWDT phần cứng (`esp_task_wdt_add`, timeout 30 s) và gọi `esp_task_wdt_reset()` mỗi vòng | `[deviation]` — hiện không dùng `esp_task_wdt_*`; đối soát 4.13.1, 11.4, Đợt 2 |
-| SUP-04 | **Ghi mọi lý do reset:** lúc boot đọc `esp_reset_reason()` (panic, brownout, TWDT, supervisor…), in `[BOOT] reset_reason=<...>`, đưa vào `announce` và `crash.log` (§4.11 SD-05) | `[deviation]` — hiện chỉ ghi crash do supervisor; đối soát 4.13.5, Đợt 2 |
-| SUP-05 | **Chống bootloop tối giản:** đếm số lần reset bất thường liên tiếp (RTC memory, xoá sau 120 s chạy ổn định). ≥ 3 → boot ở chế độ an toàn: **không nạp** rule/lịch từ storage, relay giữ LOW, Wi-Fi/MQTT/web vẫn chạy để sửa cấu hình; OLED hiện `SAFE MODE` | `[deviation]` — đối soát 4.13.4, Đợt 2 |
+| SUP-02 | **So sánh thời gian không bị tràn số:** đọc `now` trong cùng vùng khoá với `last_seen`; nếu `last_seen > now` thì coi là vừa báo danh. Không bao giờ reboot vì phép trừ không dấu bị âm | `[implemented]` (Đợt 2, fw 2.2.0) |
+| SUP-03 | **Người giám sát người giám sát:** `supervisor_task` đăng ký vào TWDT phần cứng (`esp_task_wdt_add`, timeout 10 s = `CONFIG_ESP_TASK_WDT_TIMEOUT_S`) và gọi `esp_task_wdt_reset()` mỗi vòng | `[implemented]` — timeout dùng TWDT chung của dự án `CONFIG_ESP_TASK_WDT_TIMEOUT_S=10` (Đợt 2, fw 2.2.0) |
+| SUP-04 | **Ghi mọi lý do reset:** lúc boot đọc `esp_reset_reason()` (panic, brownout, TWDT, supervisor…), in `[BOOT] reset_reason=<...>`, đưa vào `announce` và `crash.log` (§4.11 SD-05) | `[implemented]` — announce có `reset_reason`; board: `test freeze event_bus` → `reset_reason=supervisor task=event_bus` trong `crash.log` (Đợt 2, fw 2.2.0) |
+| SUP-05 | **Chống bootloop tối giản:** đếm số lần reset bất thường liên tiếp (RTC memory, xoá sau 120 s chạy ổn định). ≥ 3 → boot ở chế độ an toàn: **không nạp** rule/lịch từ storage, relay giữ LOW, Wi-Fi/MQTT/web vẫn chạy để sửa cấu hình; OLED hiện `SAFE MODE` | `[implemented]` — RTC_NOINIT, xoá sau 120 s (Đợt 2, fw 2.2.0) |
 | SUP-06 | Mặt nạ động khi thiếu SD/OLED | `[dropped]` **Bỏ** — `sd_log_task`, `display_task` vẫn chạy và báo nhịp tim khi thiếu phần cứng (đối soát 4.13.3) |
 
 Các mô tả bên dưới (từ v1.0) chỉ còn giá trị tham khảo ở những điểm không mâu thuẫn với bảng trên. Log thật: `[SYS HEALTH] Active: 0x7F | Alive: 0x7F` và `[SUP] CRASH DUMP DETECTED FROM PREVIOUS RUN!`.

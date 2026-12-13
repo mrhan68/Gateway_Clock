@@ -6,6 +6,7 @@
 #include <sys/stat.h>
 #include <errno.h>
 #include "esp_log.h"
+#include "esp_app_desc.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "driver/uart.h"
@@ -65,7 +66,7 @@ static void print_help(void)
     printf("  wifi scan                            - Scan and list nearby Wi-Fi networks\n");
     printf("  wifi select <index> [password]       - Connect to a scanned Wi-Fi by list number\n");
     printf("  wifi connect <ssid> [password]       - Connect to Wi-Fi by SSID string\n");
-    printf("  wifi reset                           - Reset Wi-Fi config and open SoftAP Portal\n");
+    printf("  wifi ap [min]                        - Open SoftAP 'SmartClock-Setup' (default 10 min, WP-11)\n");
     printf("  mqtt status                          - Show MQTT broker connection status\n");
     printf("  mqtt pub <topic_suffix> <payload>    - Publish message to MQTT broker\n");
     printf("  config show                          - Print active configuration\n");
@@ -97,7 +98,7 @@ static void print_help(void)
     printf("  cmd send <target_id> <command>       - Dispatch command to device\n");
     printf("  test freeze event_bus                - Test hook: simulate frozen event_bus task (FR-SUP-02)\n");
     printf("  test burst [count]                   - Test hook: burst events into event bus queue (FSD §4.1.6)\n");
-    printf("  system factory-reset                 - Wipe Wi-Fi NVS credentials & restore SoftAP pass to empty (OPEN)\n");
+    printf("  system factory-reset confirm         - Factory reset (rules, schedules, Wi-Fi, queue; new PIN/API key; reboot)\n");
     printf("  reboot                               - Reboot the ESP32 gateway\n\n");
 }
 
@@ -209,9 +210,14 @@ static void handle_command(char *cmd_line)
         } else {
             printf("Usage: wifi connect <ssid> [password]\n");
         }
+    } else if (strncmp(cmd_line, "wifi ap", 7) == 0) {
+        int minutes = 10;
+        sscanf(cmd_line + 7, "%d", &minutes);
+        if (minutes < 1 || minutes > 60) minutes = 10;
+        wifi_provisioning_open_softap((uint32_t)minutes);   // WP-11, same as holding GPIO 7
+        printf("SoftAP 'SmartClock-Setup' open for %d min (password on OLED)\n", minutes);
     } else if (strcmp(cmd_line, "wifi reset") == 0) {
-        printf("Resetting Wi-Fi configuration and starting SoftAP 'SmartClock-Setup'...\n");
-        wifi_provisioning_force_reset();
+        printf("'wifi reset' was removed: use 'wifi ap' to change Wi-Fi, or 'system factory-reset confirm'.\n");
     } else if (strcmp(cmd_line, "mqtt status") == 0) {
         const gateway_config_t *cfg = config_manager_get();
         printf("MQTT Broker URI: %s\n", cfg ? cfg->mqtt_broker_uri : "none");
@@ -242,7 +248,7 @@ static void handle_command(char *cmd_line)
                     cJSON_AddStringToObject(ann, "imei", config_manager_get_imei());
                     cJSON_AddStringToObject(ann, "mac_address", config_manager_get_mac_str());
                     cJSON_AddStringToObject(ann, "claim_pin", config_manager_get_claim_pin());
-                    cJSON_AddStringToObject(ann, "firmware_version", "2.1.0");
+                    cJSON_AddStringToObject(ann, "firmware_version", esp_app_get_description()->version);
                     char *str = cJSON_PrintUnformatted(ann);
                     cJSON_Delete(ann);
                     if (str != NULL) {
@@ -863,11 +869,11 @@ static void handle_command(char *cmd_line)
         } else {
             printf("Usage: pin <gpio_num> <0|1> (e.g. pin 2 1 or pin 48 0)\n");
         }
+    } else if (strcmp(cmd_line, "system factory-reset confirm") == 0) {
+        printf("[FACTORY_RESET] Wiping rules, schedules, Wi-Fi, sync queue; new PIN + API key; rebooting...\n");
+        supervisor_factory_reset("cli");
     } else if (strcmp(cmd_line, "system factory-reset") == 0 || strcmp(cmd_line, "factory-reset") == 0) {
-        printf("[FACTORY_RESET] Erasing NVS credentials and restoring SoftAP password to empty (OPEN)...\n");
-        config_manager_factory_reset();
-        vTaskDelay(pdMS_TO_TICKS(500));
-        esp_restart();
+        printf("Refused: type 'system factory-reset confirm' (wipes all user data, WP-07)\n");
     } else if (strcmp(cmd_line, "reboot") == 0) {
         printf("Restarting ESP32 Gateway...\n");
         vTaskDelay(pdMS_TO_TICKS(500));

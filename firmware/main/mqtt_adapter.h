@@ -24,6 +24,16 @@ void mqtt_adapter_init(const char *broker_uri, const char *gateway_id, const cha
 bool mqtt_adapter_publish(const char *topic_suffix, const char *payload_json);
 
 /**
+ * @brief FSD MA-02/MA-03: non-blocking publish with explicit QoS.
+ * @return msg_id (> 0 for QoS 1, 0 for QoS 0), or < 0 when offline / on error.
+ */
+int mqtt_adapter_publish_ex(const char *topic_suffix, const char *payload_json, int qos, bool retain);
+
+/** Called from the MQTT task with the msg_id of every PUBACK (FSD SD-04). */
+typedef void (*mqtt_adapter_puback_cb_t)(int msg_id);
+void mqtt_adapter_set_puback_cb(mqtt_adapter_puback_cb_t cb);
+
+/**
  * @brief Kiem tra trang thai ket noi toi broker
  */
 bool mqtt_adapter_is_connected(void);

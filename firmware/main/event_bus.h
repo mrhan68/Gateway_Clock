@@ -80,7 +80,7 @@ typedef struct {
  * @brief Device Command Request Payload (FSD §4.1.5)
  */
 typedef struct {
-    char     command_id[36];       // UUID v4 định danh lệnh (chống trùng lặp & đối soát ACK)
+    char     command_id[40];       // UUID v4 định danh lệnh (chống trùng lặp & đối soát ACK)
     char     target_device_id[32]; // Thiết bị nhận lệnh
     char     action[32];           // "ON", "OFF", "SET:75", "TOGGLE"
     uint32_t ttl_seconds;          // Thời hạn hiệu lực của lệnh (mặc định 60s)
@@ -91,7 +91,7 @@ typedef struct {
  * @brief Command Response / ACK Payload (FSD §4.1.5)
  */
 typedef struct {
-    char     command_id[36];       // Khớp command_id của yêu cầu gửi xuống
+    char     command_id[40];       // Khớp command_id của yêu cầu gửi xuống
     char     target_device_id[32]; // Thiết bị thực thi
     bool     success;              // true nếu thực thi thành công
     int      error_code;           // 0: OK, 1: TIMEOUT, 2: INVALID_CMD, 3: EXPIRED
@@ -103,7 +103,7 @@ typedef struct {
  * @brief Rule Action Request Payload (FSD §4.1.5)
  */
 typedef struct {
-    char     command_id[36];       // Tự sinh UUID cho action do Rule kích hoạt
+    char     command_id[40];       // Tự sinh UUID cho action do Rule kích hoạt
     char     target_device_id[32]; // Adapter tự tra cứu danh sách thiết bị
     union {
         char command[32];          // VD: "ON", "OFF", "SET:75"

@@ -3,6 +3,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include "esp_log.h"
+#include "esp_app_desc.h"
 #include "mqtt_client.h"
 #include "event_bus.h"
 #include "config_manager.h"
@@ -14,6 +15,8 @@
 #include "rule_engine.h"
 #include "rtc.h"
 #include "ble_adapter.h"
+#include "supervisor.h"
+#include <time.h>
 #if __has_include("secrets.h")
 #include "secrets.h"
 #else
@@ -26,6 +29,8 @@ static esp_mqtt_client_handle_t s_client = NULL;
 static bool s_is_connected = false;
 static bool s_manual_disconnect = false;
 static bool s_clear_retained_sched_on_connect = false;
+static bool s_rx_retain = false;                 // retain flag of the message being assembled
+static bool s_ignore_retained_config = false;    // WP-07: right after a factory reset
 static char s_rx_topic[128] = {0};
 static char *s_rx_buf = NULL;
 static int s_rx_total_len = 0;
@@ -38,6 +43,7 @@ static char s_cmd_sub_topic[64] = {0};
 static char s_sched_sub_topic[64] = {0};
 static char s_unclaim_sub_topic[80] = {0};
 static char s_announce_topic[80] = {0};
+static mqtt_adapter_puback_cb_t s_puback_cb = NULL;
 
 static void publish_gateway_announce(void)
 {
@@ -52,11 +58,13 @@ static void publish_gateway_announce(void)
     cJSON_AddStringToObject(root, "imei", config_manager_get_imei());
     cJSON_AddStringToObject(root, "mac_address", config_manager_get_mac_str());
     cJSON_AddStringToObject(root, "claim_pin", config_manager_get_claim_pin());
-    cJSON_AddStringToObject(root, "firmware_version", "2.1.0");
+    cJSON_AddStringToObject(root, "firmware_version", esp_app_get_description()->version);
+    cJSON_AddStringToObject(root, "reset_reason", supervisor_reset_reason_str());   // SUP-04
+    if (supervisor_is_safe_mode()) cJSON_AddBoolToObject(root, "safe_mode", true);   // SUP-05
     char *str = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (str != NULL) {
-        esp_mqtt_client_publish(s_client, s_announce_topic, str, 0, 1, 1);
+        esp_mqtt_client_enqueue(s_client, s_announce_topic, str, 0, 1, 1, true);   // MA-02
         ESP_LOGI(TAG, "Published gateway announce to '%s' (IMEI=%s)", s_announce_topic, config_manager_get_imei());
         cJSON_free(str);
     }
@@ -110,6 +118,13 @@ static void process_mqtt_message(const char *topic, const char *data)
                 cJSON *j_id = cJSON_GetObjectItem(json, "command_id");
                 cJSON *j_target = cJSON_GetObjectItem(json, "target_device_id");
                 cJSON *j_ttl = cJSON_GetObjectItem(json, "ttl_seconds");
+                cJSON *j_issued = cJSON_GetObjectItem(json, "issued_at");
+                if (!j_issued) j_issued = cJSON_GetObjectItem(json, "timestamp");
+                if (j_issued && cJSON_IsNumber(j_issued) && j_issued->valuedouble > 0) {
+                    req->timestamp = (uint32_t)j_issued->valuedouble;   // epoch the cloud issued the command
+                } else {
+                    req->timestamp = 0;
+                }
 
                 if (j_cmd && cJSON_IsString(j_cmd)) {
                     strncpy(req->action, j_cmd->valuestring, sizeof(req->action) - 1);
@@ -131,6 +146,31 @@ static void process_mqtt_message(const char *topic, const char *data)
                 snprintf(req->command_id, sizeof(req->command_id), "cmd_%lu", (unsigned long)req->timestamp);
             }
 
+            // FSD MA-04: reject a command that has outlived its TTL — only when our clock is trusted.
+            if (req->action[0] != '\0' && req->timestamp > 0) {
+                if (!rtc_is_valid()) {
+                    ESP_LOGW(TAG, "Command %s: clock untrusted, TTL not checked", req->command_id);
+                } else {
+                    time_t now = time(NULL);
+                    if ((int64_t)now > (int64_t)req->timestamp + (int64_t)req->ttl_seconds) {
+                        ESP_LOGW(TAG, "Command %s EXPIRED (issued %lu, ttl %lu s, now %lld)", req->command_id,
+                                 (unsigned long)req->timestamp, (unsigned long)req->ttl_seconds, (long long)now);
+                        command_ack_t *ack = (command_ack_t *)calloc(1, sizeof(command_ack_t));
+                        if (ack != NULL) {
+                            strncpy(ack->command_id, req->command_id, sizeof(ack->command_id) - 1);
+                            strncpy(ack->target_device_id, req->target_device_id, sizeof(ack->target_device_id) - 1);
+                            ack->success = false;
+                            ack->error_code = 3;   // EXPIRED
+                            strncpy(ack->message, "EXPIRED", sizeof(ack->message) - 1);
+                            ack->executed_at = (uint32_t)now;
+                            event_bus_post(EVT_COMMAND_RESPONSE, ack, sizeof(command_ack_t), false);
+                        }
+                        free(req);
+                        return;
+                    }
+                }
+            }
+
             if (req->action[0] != '\0') {
                 ESP_LOGI(TAG, "Dispatched device command: target='%s', action='%s', cmd_id='%s'",
                          req->target_device_id, req->action, req->command_id);
@@ -140,6 +180,11 @@ static void process_mqtt_message(const char *topic, const char *data)
             }
         }
     } else if (strstr(topic, "/config/schedule") != NULL) {
+        if (s_ignore_retained_config && s_rx_retain) {
+            // WP-07: the retained config belongs to the previous owner; the backend clears it
+            ESP_LOGW(TAG, "Ignoring stale retained config/schedule after factory reset");
+            return;
+        }
         cJSON *json = cJSON_Parse(data);
         if (json != NULL) {
             if (cJSON_IsArray(json)) {
@@ -155,9 +200,10 @@ static void process_mqtt_message(const char *topic, const char *data)
                 }
                 cJSON *tz = cJSON_GetObjectItem(json, "timezone");
                 if (tz != NULL && cJSON_IsString(tz) && tz->valuestring[0] != '\0') {
-                    app_rtc_set_timezone(tz->valuestring);
-                    config_manager_set_timezone(tz->valuestring);
-                    event_bus_post(EVT_DISPLAY_UPDATE_REQUEST, NULL, 0, false);
+                    if (app_rtc_set_timezone(tz->valuestring)) {
+                        config_manager_set_timezone(tz->valuestring);
+                        event_bus_post(EVT_DISPLAY_UPDATE_REQUEST, NULL, 0, false);
+                    }
                 }
                 cJSON *ble_sensors = cJSON_GetObjectItem(json, "ble_sensors");
                 if (ble_sensors != NULL && cJSON_IsArray(ble_sensors)) {
@@ -193,10 +239,28 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
         fflush(stdout);
 
         // Publish LWT clear (status: online, retain: 1)
-        esp_mqtt_client_publish(s_client, s_status_topic, "online", 6, 1, 1);
+        esp_mqtt_client_enqueue(s_client, s_status_topic, "online", 6, 1, 1, true);
+
+        if (config_manager_factory_reset_pending()) {
+            // WP-07: tell the cloud (it un-claims and deletes rules/schedules/devices) and drop the
+            // retained config before it can be re-applied.
+            s_ignore_retained_config = true;
+            char fr_payload[96];
+            snprintf(fr_payload, sizeof(fr_payload), "{\"reason\":\"factory_reset\",\"imei\":\"%s\"}",
+                     config_manager_get_imei());
+            char fr_topic[96];
+            snprintf(fr_topic, sizeof(fr_topic), "gateway/%s/system/factory_reset", s_gateway_id);
+            if (s_sched_sub_topic[0] != '\0') {
+                esp_mqtt_client_enqueue(s_client, s_sched_sub_topic, "", 0, 1, 1, true);
+            }
+            if (esp_mqtt_client_enqueue(s_client, fr_topic, fr_payload, 0, 1, 0, true) > 0) {
+                config_manager_clear_factory_reset_pending();
+                ESP_LOGW(TAG, "Queued %s (QoS 1)", fr_topic);
+            }
+        }
 
         if (s_clear_retained_sched_on_connect && s_sched_sub_topic[0] != '\0') {
-            esp_mqtt_client_publish(s_client, s_sched_sub_topic, "", 0, 1, 1);
+            esp_mqtt_client_enqueue(s_client, s_sched_sub_topic, "", 0, 1, 1, true);
             s_clear_retained_sched_on_connect = false;
         }
 
@@ -229,6 +293,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
     case MQTT_EVENT_DATA:
         if (event != NULL) {
             if (event->current_data_offset == 0) {
+                s_rx_retain = event->retain;
                 if (event->topic_len > 0 && event->topic != NULL) {
                     size_t tlen = (size_t)event->topic_len < (sizeof(s_rx_topic) - 1)
                                       ? (size_t)event->topic_len
@@ -287,6 +352,12 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                     s_rx_total_len = 0;
                 }
             }
+        }
+        break;
+
+    case MQTT_EVENT_PUBLISHED:
+        if (event != NULL && s_puback_cb != NULL) {
+            s_puback_cb(event->msg_id);   // SD-04: backfill advances read_offset only on PUBACK
         }
         break;
 
@@ -416,34 +487,46 @@ void mqtt_adapter_init(const char *broker_uri, const char *gateway_id, const cha
     event_bus_register_handler(EVT_RELAY_STATE_CHANGED, on_relay_state_changed);
 }
 
-bool mqtt_adapter_publish(const char *topic_suffix, const char *payload_json)
+int mqtt_adapter_publish_ex(const char *topic_suffix, const char *payload_json, int qos, bool retain)
 {
-    bool is_local_cfg_sync = (topic_suffix != NULL &&
-                              (strcmp(topic_suffix, "schedule/sync") == 0 ||
-                               strcmp(topic_suffix, "rules/sync") == 0));
+    if (topic_suffix == NULL || payload_json == NULL) return -1;
+    bool is_local_cfg_sync = (strcmp(topic_suffix, "schedule/sync") == 0 ||
+                              strcmp(topic_suffix, "rules/sync") == 0);
 
     if (s_client == NULL || !s_is_connected) {
         if (is_local_cfg_sync) {
             s_clear_retained_sched_on_connect = true;
         }
-        return false;
+        return -1;
     }
 
     if (is_local_cfg_sync && s_sched_sub_topic[0] != '\0') {
-        // Clear any stale retained config/schedule message on the broker so local edits persist across reboots/reconnects
-        esp_mqtt_client_publish(s_client, s_sched_sub_topic, "", 0, 1, 1);
+        // Clear any stale retained config/schedule message (MA-06b: to be replaced in Đợt 3)
+        esp_mqtt_client_enqueue(s_client, s_sched_sub_topic, "", 0, 1, 1, true);
     }
 
     char full_topic[128];
     if (strncmp(topic_suffix, "gateway/", 8) == 0) {
         strncpy(full_topic, topic_suffix, sizeof(full_topic) - 1);
+        full_topic[sizeof(full_topic) - 1] = '\0';
     } else {
         snprintf(full_topic, sizeof(full_topic), "gateway/%s/%s", s_gateway_id, topic_suffix);
     }
 
-    // timeout=0 (non-blocking - chi enqueue vao esp-mqtt outbox) theo FSD §4.6.3
-    int msg_id = esp_mqtt_client_publish(s_client, full_topic, payload_json, 0, 1, 0);
-    return (msg_id >= 0);
+    // FSD MA-02: never block the caller (event-bus handlers) on the socket — enqueue into the
+    // esp-mqtt outbox; the MQTT task sends it. Returns msg_id (> 0 for QoS 1), 0 for QoS 0, < 0 on error.
+    return esp_mqtt_client_enqueue(s_client, full_topic, payload_json, 0, qos, retain ? 1 : 0, true);
+}
+
+bool mqtt_adapter_publish(const char *topic_suffix, const char *payload_json)
+{
+    // FSD MA-03: events, ACKs, alarms, sync → QoS 1
+    return mqtt_adapter_publish_ex(topic_suffix, payload_json, 1, false) >= 0;
+}
+
+void mqtt_adapter_set_puback_cb(mqtt_adapter_puback_cb_t cb)
+{
+    s_puback_cb = cb;
 }
 
 bool mqtt_adapter_is_connected(void)

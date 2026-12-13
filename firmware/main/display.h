@@ -47,6 +47,9 @@ void display_init(void);
  */
 void display_render(void);
 
+/** Full-screen two-line message that stays until reboot (WP-07 "FACTORY RESET"). */
+void display_show_banner(const char *line1, const char *line2);
+
 /**
  * @brief Chuyển sang màn hình cụ thể (0..DISPLAY_SCREEN_COUNT-1, hoặc >=DISPLAY_SCREEN_COUNT để chuyển trang kế tiếp 1/4..4/4)
  */
