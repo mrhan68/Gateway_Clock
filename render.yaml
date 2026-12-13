@@ -25,3 +25,9 @@ services:
         sync: false
       - key: REQUIRE_AUTH
         value: "true"
+      # FSD BE-10: fixed MQTT clientId + persistent session (do not reuse this id locally)
+      - key: MQTT_CLIENT_ID
+        value: smartclock-backend-render
+      # FSD BE-13: TelemetryLog retention in days
+      - key: TELEMETRY_RETENTION_DAYS
+        value: "30"

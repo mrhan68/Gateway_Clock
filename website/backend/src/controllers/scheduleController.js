@@ -6,6 +6,7 @@
  */
 const prisma = require('../config/prisma');
 const { createError } = require('../middleware/errorHandler');
+const { GATEWAY_LIMITS, assertBelowLimit } = require('./limits');
 const broker = require('../mqtt/broker');
 
 /**
@@ -31,23 +32,11 @@ async function listSchedules(req, res, next) {
       ...(type ? { type: type.toLowerCase() } : {})
     };
 
-    let schedules = await prisma.schedule.findMany({
+    const schedules = await prisma.schedule.findMany({
       where,
       orderBy: [{ type: 'asc' }, { hour: 'asc' }, { minute: 'asc' }]
     });
 
-    if (!type && schedules.length === 0 && typeof broker.ensureDefaultSchedulesAndRules === 'function') {
-      await broker.ensureDefaultSchedulesAndRules(gateway_id);
-      schedules = await prisma.schedule.findMany({
-        where,
-        orderBy: [{ type: 'asc' }, { hour: 'asc' }, { minute: 'asc' }]
-      });
-      if (schedules.length > 0 && typeof broker.publishScheduleConfig === 'function') {
-        broker.publishScheduleConfig(gateway_id, { skipSeed: true }).catch((err) => {
-          console.error('[SCHEDULE] Failed to publish config to gateway:', err.message);
-        });
-      }
-    }
 
     const formatted = schedules.map(s => ({
       id: s.id,
@@ -94,6 +83,8 @@ async function createSchedule(req, res, next) {
       throw createError('GATEWAY_NOT_FOUND',
         `Gateway '${gateway_id}' not found`);
     }
+
+    await assertBelowLimit('schedule', { gatewayId: gateway_id }, GATEWAY_LIMITS.schedules, 'schedules');
 
     // Validate: repeat_days and one_time_date are mutually exclusive
     if (repeat_days && one_time_date) {

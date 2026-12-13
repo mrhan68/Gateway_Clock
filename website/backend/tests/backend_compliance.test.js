@@ -45,7 +45,12 @@ jest.mock('@prisma/client', () => {
     $connect: jest.fn().mockResolvedValue(),
     $disconnect: jest.fn().mockResolvedValue(),
     gateway: {
-      findUnique: jest.fn().mockResolvedValue(mockGateway),
+      // gw_test is owned by the mocked user (FSD BE-06 owner check); other ids return the unclaimed fixture
+      findUnique: jest.fn(({ where } = {}) => Promise.resolve(
+        where && where.id === 'gw_test'
+          ? { id: 'gw_test', userId: 'usr_test', name: 'Owned GW', status: 'online' }
+          : mockGateway
+      )),
       findFirst: jest.fn().mockResolvedValue(mockGateway),
       findMany: jest.fn().mockResolvedValue([mockGateway]),
       create: jest.fn().mockResolvedValue(mockGateway),
@@ -87,7 +92,8 @@ jest.mock('@prisma/client', () => {
       ]),
       create: jest.fn().mockResolvedValue({ id: 102 }),
       update: jest.fn().mockResolvedValue({ id: 101, enabled: true }),
-      delete: jest.fn().mockResolvedValue({ id: 101 })
+      delete: jest.fn().mockResolvedValue({ id: 101 }),
+      count: jest.fn().mockResolvedValue(0)
     },
     automationRule: {
       findMany: jest.fn().mockResolvedValue([
@@ -184,7 +190,7 @@ describe('FSD Backend Compliance Tests', () => {
   });
 
   describe('2. Gateway Claim Handshake (§8.2)', () => {
-    test('POST /api/v1/gateways/register-claim succeeds with valid MAC', async () => {
+    test('POST /api/v1/gateways/register-claim is removed (FSD BE-08) → 404', async () => {
       const res = await request(app)
         .post('/api/v1/gateways/register-claim')
         .send({
@@ -193,8 +199,7 @@ describe('FSD Backend Compliance Tests', () => {
           firmware_version: '1.0.0'
         });
 
-      expect(res.statusCode).toBe(200);
-      expect(res.body.status).toBeDefined();
+      expect(res.statusCode).toBe(404);
     });
 
     test('POST /api/v1/gateways/claim validates required imei and claim_pin', async () => {
@@ -280,7 +285,8 @@ describe('FSD Backend Compliance Tests', () => {
     test('POST /api/v1/gateways/gw_test/devices/:dev/command returns 202 with command_id UUID', async () => {
       // Mock gateway as online
       const mockPrisma = new (require('@prisma/client').PrismaClient)();
-      mockPrisma.gateway.findUnique.mockResolvedValueOnce({ status: 'online' });
+      mockPrisma.gateway.findUnique.mockResolvedValueOnce({ id: 'gw_test', userId: 'usr_test', status: 'online' });
+      mockPrisma.gateway.findUnique.mockResolvedValueOnce({ id: 'gw_test', userId: 'usr_test', status: 'online' });
 
       const res = await request(app)
         .post('/api/v1/gateways/gw_test/devices/dev_01/command')

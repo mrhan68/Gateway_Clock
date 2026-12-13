@@ -11,12 +11,13 @@
  */
 const express = require('express');
 const cookieParser = require('cookie-parser');
-const { authenticate } = require('./middleware/auth');
+const { authenticate, assertAuthConfig } = require('./middleware/auth');
 const cors = require('cors');
 const http = require('http');
 const config = require('./config');
 const { errorHandler } = require('./middleware/errorHandler');
 const mqttBroker = require('./mqtt/broker');
+const telemetryRetention = require('./jobs/telemetryRetention');
 
 // ─── Routes ───
 const gatewayRoutes = require('./routes/gateways');
@@ -91,6 +92,9 @@ app.use(errorHandler);
 // ─── Start server ───
 async function startServer() {
   try {
+    // FSD BE-05: refuse to start without a JWT secret (checked before touching the DB)
+    assertAuthConfig();
+
     // Verify DB connection
     const prisma = require('./config/prisma');
     await prisma.$connect();
@@ -105,6 +109,9 @@ async function startServer() {
 
     // Start MQTT broker
     await mqttBroker.startBroker(config.mqttPort);
+
+    // FSD BE-13: telemetry retention
+    telemetryRetention.startTelemetryRetention();
 
     // Graceful shutdown
     process.on('SIGTERM', async () => {
@@ -133,3 +140,4 @@ if (require.main === module) {
 }
 
 module.exports = app;
+module.exports.startServer = startServer;

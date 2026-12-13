@@ -19,7 +19,7 @@ jest.mock('mqtt', () => ({
 const mockPrisma = {
   $transaction: jest.fn(async (cb) => cb(mockPrisma)),
   gateway: {
-    findUnique: jest.fn().mockResolvedValue({ id: 'gw_01', status: 'online', timezone: 'ICT-7' }),
+    findUnique: jest.fn().mockResolvedValue({ id: 'gw_01', userId: 1, status: 'online', timezone: 'ICT-7' }),
     update: jest.fn().mockResolvedValue({ id: 'gw_01', name: 'Gateway', timezone: 'Asia/Tokyo' }),
     updateMany: jest.fn().mockResolvedValue({ count: 1 })
   },
@@ -29,6 +29,7 @@ const mockPrisma = {
     create: jest.fn().mockResolvedValue({ id: 10 }),
     update: jest.fn().mockResolvedValue({ id: 10 }),
     updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+    count: jest.fn().mockResolvedValue(0),
     delete: jest.fn().mockResolvedValue({ id: 10, protocol: 'ble' })
   },
   telemetryLog: {
@@ -91,7 +92,7 @@ describe('Plan 1 Backend: Relay Aliases, MQTT Handlers & Telemetry Batching', ()
     }
     mockMqttClient.connected = true;
     mockPrisma.$transaction.mockImplementation(async (cb) => cb(mockPrisma));
-    mockPrisma.gateway.findUnique.mockResolvedValue({ id: 'gw_01', status: 'online', timezone: 'ICT-7' });
+    mockPrisma.gateway.findUnique.mockResolvedValue({ id: 'gw_01', userId: 1, status: 'online', timezone: 'ICT-7' });
     mockPrisma.gateway.update.mockResolvedValue({ id: 'gw_01', name: 'Gateway', timezone: 'Asia/Tokyo' });
     mockPrisma.gateway.updateMany.mockResolvedValue({ count: 1 });
     mockPrisma.device.findFirst.mockResolvedValue(null);
@@ -390,10 +391,9 @@ describe('Schedule & Rule 2-Way Sync (PLAN_SCHEDULE_SYNC)', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     clearPendingCommands();
-    broker.resetSeededGateways();
     mockMqttClient.connected = true;
     mockPrisma.$transaction.mockImplementation(async (cb) => cb(mockPrisma));
-    mockPrisma.gateway.findUnique.mockResolvedValue({ id: 'gw_01', status: 'online', timezone: 'ICT-7' });
+    mockPrisma.gateway.findUnique.mockResolvedValue({ id: 'gw_01', userId: 1, status: 'online', timezone: 'ICT-7' });
     mockPrisma.gateway.update.mockResolvedValue({ id: 'gw_01', name: 'Gateway', timezone: 'Asia/Tokyo' });
     mockPrisma.device.findFirst.mockResolvedValue(null);
     mockPrisma.device.findMany.mockResolvedValue([]);
@@ -425,7 +425,7 @@ describe('Schedule & Rule 2-Way Sync (PLAN_SCHEDULE_SYNC)', () => {
     expect(subscribedTopics).toContain('gateway/+/rules/sync');
   });
 
-  test('publishScheduleConfig seeds defaults once, maps aliases & repeat_days_indices, and publishes retained QoS 1', async () => {
+  test('publishScheduleConfig publishes only user rows (no seeding, BE-07), maps aliases & repeat_days_indices, retained QoS 1', async () => {
     const seededSchedules = [
       {
         id: 1,
@@ -469,20 +469,15 @@ describe('Schedule & Rule 2-Way Sync (PLAN_SCHEDULE_SYNC)', () => {
       }
     ];
 
-    // First findMany calls inside ensureDefaultSchedulesAndRules return [], subsequent queries return seeded rows
-    mockPrisma.automationRule.findMany
-      .mockResolvedValueOnce([])
-      .mockResolvedValue(seededRules);
-    mockPrisma.schedule.findMany
-      .mockResolvedValueOnce([])
-      .mockResolvedValue(seededSchedules);
+    mockPrisma.automationRule.findMany.mockResolvedValue(seededRules);
+    mockPrisma.schedule.findMany.mockResolvedValue(seededSchedules);
 
     const ok = await broker.publishScheduleConfig('gw_01');
     expect(ok).toBe(true);
 
-    // 3 default rules + 2 default schedules created
-    expect(mockPrisma.automationRule.create).toHaveBeenCalledTimes(3);
-    expect(mockPrisma.schedule.create).toHaveBeenCalledTimes(2);
+    // FSD BE-07: the backend never creates rows on its own
+    expect(mockPrisma.automationRule.create).not.toHaveBeenCalled();
+    expect(mockPrisma.schedule.create).not.toHaveBeenCalled();
 
     // Verify MQTT publish topic, qos: 1, retain: true
     expect(mockMqttClient.publish).toHaveBeenCalledTimes(1);
@@ -520,20 +515,22 @@ describe('Schedule & Rule 2-Way Sync (PLAN_SCHEDULE_SYNC)', () => {
       enabled: true
     });
 
-    // Calling again in same process must NOT re-seed even if DB returns empty (user deleted all)
-    mockPrisma.automationRule.create.mockClear();
-    mockPrisma.schedule.create.mockClear();
+    // User deleted everything → empty lists are published, nothing is re-created
+    mockMqttClient.publish.mockClear();
     mockPrisma.automationRule.findMany.mockResolvedValue([]);
     mockPrisma.schedule.findMany.mockResolvedValue([]);
 
     await broker.publishScheduleConfig('gw_01');
     expect(mockPrisma.automationRule.create).not.toHaveBeenCalled();
     expect(mockPrisma.schedule.create).not.toHaveBeenCalled();
+    const emptyPayload = JSON.parse(mockMqttClient.publish.mock.calls[0][1]);
+    expect(emptyPayload.rules).toEqual([]);
+    expect(emptyPayload.schedules).toEqual([]);
   });
 
   test('publishScheduleConfig returns false when MQTT client is disconnected', async () => {
     mockMqttClient.connected = false;
-    const ok = await broker.publishScheduleConfig('gw_01', { skipSeed: true });
+    const ok = await broker.publishScheduleConfig('gw_01');
     expect(ok).toBe(false);
     expect(mockMqttClient.publish).not.toHaveBeenCalled();
   });
@@ -704,7 +701,7 @@ describe('Schedule & Rule 2-Way Sync (PLAN_SCHEDULE_SYNC)', () => {
 
     // Known standard sensor & target missing in DB -> auto-created and rule created (201)
     jest.clearAllMocks();
-    mockPrisma.gateway.findUnique.mockResolvedValue({ id: 'gw_01', status: 'online' });
+    mockPrisma.gateway.findUnique.mockResolvedValue({ id: 'gw_01', userId: 1, status: 'online' });
     mockPrisma.device.findFirst.mockResolvedValue(null);
     mockPrisma.device.create.mockResolvedValue({ id: 20 });
     mockPrisma.automationRule.create.mockResolvedValue({ id: 55 });
@@ -754,43 +751,19 @@ describe('Schedule & Rule 2-Way Sync (PLAN_SCHEDULE_SYNC)', () => {
     );
   });
 
-  test('listSchedules and listRules auto-seed defaults when gateway DB is empty', async () => {
-    mockPrisma.schedule.findMany
-      .mockResolvedValueOnce([]) // initial listSchedules query
-      .mockResolvedValueOnce([]) // ensureDefaultSchedulesAndRules check
-      .mockResolvedValue([{
-        id: 1,
-        gatewayId: 'gw_01',
-        type: 'alarm',
-        hour: 7,
-        minute: 0,
-        repeatDays: 'SUN,MON,TUE,WED,THU,FRI,SAT',
-        oneTimeDate: null,
-        enabled: true,
-        targetDeviceId: null,
-        actionCommand: null,
-        title: 'Good Morning Alarm',
-        buzzer: true
-      }]);
-    mockPrisma.automationRule.findMany
-      .mockResolvedValueOnce([]) // ensureDefaultSchedulesAndRules check
-      .mockResolvedValue([{
-        id: 1,
-        gatewayId: 'gw_01',
-        sensorDeviceId: 'sensor_temp_01',
-        conditionType: 'gt',
-        threshold: 30.0,
-        targetDeviceId: 'fan_01',
-        actionCommand: 'ON',
-        enabled: true
-      }]);
+  test('listSchedules and listRules return [] on an empty DB and never seed (BE-07, Q6)', async () => {
+    mockPrisma.schedule.findMany.mockResolvedValue([]);
+    mockPrisma.automationRule.findMany.mockResolvedValue([]);
 
     const schedRes = await request(app).get('/api/v1/gateways/gw_01/schedules');
+    const ruleRes = await request(app).get('/api/v1/gateways/gw_01/rules');
     await new Promise((r) => setImmediate(r));
     expect(schedRes.statusCode).toBe(200);
-    expect(schedRes.body).toHaveLength(1);
-    expect(mockPrisma.schedule.create).toHaveBeenCalledTimes(2);
-    expect(mockPrisma.automationRule.create).toHaveBeenCalledTimes(3);
+    expect(schedRes.body).toEqual([]);
+    expect(ruleRes.statusCode).toBe(200);
+    expect(mockPrisma.schedule.create).not.toHaveBeenCalled();
+    expect(mockPrisma.automationRule.create).not.toHaveBeenCalled();
+    expect(mockMqttClient.publish).not.toHaveBeenCalled();
   });
 });
 
@@ -798,10 +771,9 @@ describe('Master Plan: Telemetry Batch Backfill, Hysteresis, Timezone & BLE Sync
   beforeEach(() => {
     jest.clearAllMocks();
     clearPendingCommands();
-    broker.resetSeededGateways();
     mockMqttClient.connected = true;
     mockPrisma.$transaction.mockImplementation(async (cb) => cb(mockPrisma));
-    mockPrisma.gateway.findUnique.mockResolvedValue({ id: 'gw_01', status: 'online', timezone: 'Asia/Ho_Chi_Minh' });
+    mockPrisma.gateway.findUnique.mockResolvedValue({ id: 'gw_01', userId: 1, status: 'online', timezone: 'Asia/Ho_Chi_Minh' });
     mockPrisma.gateway.update.mockResolvedValue({ id: 'gw_01', name: 'Gateway', timezone: 'Asia/Tokyo' });
     mockPrisma.device.findFirst.mockResolvedValue(null);
     mockPrisma.device.findMany.mockResolvedValue([]);
@@ -914,7 +886,7 @@ describe('Master Plan: Telemetry Batch Backfill, Hysteresis, Timezone & BLE Sync
   });
 
   test('publishScheduleConfig includes hysteresis, cooldown_s, timezone, and ble_sensors', async () => {
-    mockPrisma.gateway.findUnique.mockResolvedValue({ id: 'gw_01', timezone: 'Asia/Tokyo' });
+    mockPrisma.gateway.findUnique.mockResolvedValue({ id: 'gw_01', userId: 1, timezone: 'Asia/Tokyo' });
     mockPrisma.device.findMany.mockResolvedValue([
       { deviceId: 'sensor_temp_01', macAddress: 'FA:BB:CC:11:22:33', protocol: 'ble' },
       { deviceId: 'sensor_hum_01', macAddress: 'FA:BB:CC:44:55:66', protocol: 'ble' }
@@ -946,7 +918,7 @@ describe('Master Plan: Telemetry Batch Backfill, Hysteresis, Timezone & BLE Sync
       }
     ]);
 
-    const ok = await broker.publishScheduleConfig('gw_01', { skipSeed: true });
+    const ok = await broker.publishScheduleConfig('gw_01');
     expect(ok).toBe(true);
     expect(mockMqttClient.publish).toHaveBeenCalledTimes(1);
 

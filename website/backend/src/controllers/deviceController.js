@@ -3,6 +3,7 @@
  */
 const prisma = require('../config/prisma');
 const { createError } = require('../middleware/errorHandler');
+const { GATEWAY_LIMITS, assertBelowLimit } = require('./limits');
 const relay = require('../mqtt/relay');
 const broker = require('../mqtt/broker');
 const { getAliasCandidates, recordPendingCommand } = require('../mqtt/relayAliases');
@@ -105,6 +106,10 @@ async function createDevice(req, res, next) {
     if (!gateway) {
       throw createError('GATEWAY_NOT_FOUND',
         `Gateway '${gateway_id}' not found`);
+    }
+
+    if (protocol === 'ble') {
+      await assertBelowLimit('device', { gatewayId: gateway_id, protocol: 'ble' }, GATEWAY_LIMITS.bleSensors, 'BLE sensors');
     }
 
     // Check if device_id already exists

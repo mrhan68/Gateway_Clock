@@ -2,6 +2,7 @@ const express = require('express');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const prisma = require('../config/prisma');
+const { getJwtSecret } = require('../middleware/auth');
 const router = express.Router();
 
 function verifyPassword(stored, provided) {
@@ -61,15 +62,11 @@ router.post('/login', authLimiter, async (req, res) => {
     return res.status(401).json({ error: 'Tên đăng nhập hoặc mật khẩu không chính xác' });
   }
 
-  const jwtSecret = process.env.JWT_SECRET;
-  if (!jwtSecret) {
-    if (process.env.NODE_ENV === 'production') {
-      console.error('[FATAL SECURITY ERROR] JWT_SECRET must be configured in production!');
-      return res.status(500).json({ error: 'Server misconfiguration: JWT_SECRET environment variable is missing' });
-    }
+  const secretToUse = getJwtSecret();
+  if (!secretToUse) {
+    console.error('[FATAL SECURITY ERROR] JWT_SECRET is not configured');
+    return res.status(500).json({ error: 'Server misconfiguration: JWT_SECRET environment variable is missing' });
   }
-
-  const secretToUse = jwtSecret || 'fallback_secret';
   const token = jwt.sign(
     { id: user.id, username: user.username },
     secretToUse,
@@ -113,13 +110,13 @@ router.post('/register', authLimiter, async (req, res) => {
       }
     });
 
-    const jwtSecret = process.env.JWT_SECRET;
-    if (!jwtSecret && process.env.NODE_ENV === 'production') {
+    const jwtSecret = getJwtSecret();
+    if (!jwtSecret) {
       return res.status(500).json({ error: 'Server misconfiguration: JWT_SECRET environment variable is missing' });
     }
     const token = jwt.sign(
       { id: user.id, username: user.username },
-      jwtSecret || 'fallback_secret',
+      jwtSecret,
       { expiresIn: process.env.JWT_EXPIRES_IN || '24h' }
     );
     res.cookie('token', token, { httpOnly: true, sameSite: 'strict', maxAge: 24 * 60 * 60 * 1000 });
@@ -143,11 +140,11 @@ router.get('/me', async (req, res) => {
   }
 
   try {
-    const jwtSecret = process.env.JWT_SECRET;
-    if (!jwtSecret && process.env.NODE_ENV === 'production') {
+    const jwtSecret = getJwtSecret();
+    if (!jwtSecret) {
       return res.status(500).json({ error: 'Server misconfiguration: JWT_SECRET environment variable is missing' });
     }
-    const decoded = jwt.verify(token, jwtSecret || 'fallback_secret');
+    const decoded = jwt.verify(token, jwtSecret);
     const user = await prisma.user.findUnique({
       where: { id: decoded.id },
       select: { id: true, username: true, email: true, createdAt: true }

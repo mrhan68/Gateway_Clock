@@ -1,5 +1,9 @@
 const express = require('express');
 const router = express.Router({ mergeParams: true });
+const { requireGatewayOwner } = require('../middleware/gatewayOwner');
+
+// FSD BE-06: owner check before any handler that takes :gateway_id
+router.param('gateway_id', requireGatewayOwner);
 const scheduleController = require('../controllers/scheduleController');
 const { scheduleRules, gatewayIdRules, numericIdRules } = require('../middleware/validation');
 const { body, validationResult } = require('express-validator');

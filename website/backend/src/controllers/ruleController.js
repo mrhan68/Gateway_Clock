@@ -3,6 +3,7 @@
  */
 const prisma = require('../config/prisma');
 const { createError } = require('../middleware/errorHandler');
+const { GATEWAY_LIMITS, assertBelowLimit } = require('./limits');
 const broker = require('../mqtt/broker');
 const { DEFAULT_ACTUATOR_NAMES } = require('../mqtt/relayAliases');
 
@@ -103,23 +104,11 @@ async function listRules(req, res, next) {
         `Gateway '${gateway_id}' not found`);
     }
 
-    let rules = await prisma.automationRule.findMany({
+    const rules = await prisma.automationRule.findMany({
       where: { gatewayId: gateway_id },
       orderBy: { createdAt: 'desc' }
     });
 
-    if (rules.length === 0 && typeof broker.ensureDefaultSchedulesAndRules === 'function') {
-      await broker.ensureDefaultSchedulesAndRules(gateway_id);
-      rules = await prisma.automationRule.findMany({
-        where: { gatewayId: gateway_id },
-        orderBy: { createdAt: 'desc' }
-      });
-      if (rules.length > 0 && typeof broker.publishScheduleConfig === 'function') {
-        broker.publishScheduleConfig(gateway_id, { skipSeed: true }).catch((err) => {
-          console.error('[RULE] Failed to publish config to gateway:', err.message);
-        });
-      }
-    }
 
     const formatted = rules.map(r => ({
       id: r.id,
@@ -162,6 +151,8 @@ async function createRule(req, res, next) {
       throw createError('GATEWAY_NOT_FOUND',
         `Gateway '${gateway_id}' not found`);
     }
+
+    await assertBelowLimit('automationRule', { gatewayId: gateway_id }, GATEWAY_LIMITS.rules, 'rules');
 
     const resolvedHysteresis = parseNonNegativeFloat(
       hysteresis,

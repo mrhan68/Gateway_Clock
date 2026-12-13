@@ -33,9 +33,6 @@ async function getGateway(req, res, next) {
       throw createError('GATEWAY_NOT_FOUND',
         `Gateway '${gateway_id}' not found`);
     }
-    if (req.user?.id && gateway.userId !== undefined && gateway.userId !== req.user.id) {
-      throw createError('FORBIDDEN', 'Access to this gateway is denied');
-    }
 
     const { _count, claimCode: _cc, claimExpiresAt: _ce, ...gatewayData } = gateway;
     res.json({ ...gatewayData, deviceCount: _count ? (_count.devices ?? 0) : 0 });
@@ -60,9 +57,6 @@ async function updateGateway(req, res, next) {
     if (!existing) {
       throw createError('GATEWAY_NOT_FOUND',
         `Gateway '${gateway_id}' not found`);
-    }
-    if (req.user?.id && existing.userId !== undefined && existing.userId !== req.user.id) {
-      throw createError('FORBIDDEN', 'Access to this gateway is denied');
     }
 
     const updated = await prisma.gateway.update({
@@ -160,79 +154,6 @@ async function listGateways(req, res, next) {
 }
 
 /**
- * POST /gateways/register-claim (FSD §8.2)
- * Gateway registers its hardware MAC and claim code upon initial boot.
- */
-async function registerClaim(req, res, next) {
-  try {
-    let { mac_address, claim_code, firmware_version, gateway_id } = req.body;
-    const now = new Date();
-    const expiresAt = new Date(now.getTime() + 24 * 60 * 60 * 1000); // TTL 24 hours
-
-    const cleanMac = mac_address ? mac_address.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() : 'unknown';
-    const targetId = gateway_id || `gw_${cleanMac.slice(-8)}`;
-
-    if (!claim_code) {
-      claim_code = `GW-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
-    }
-
-    let gateway = await prisma.gateway.findFirst({
-      where: {
-        OR: [
-          ...(mac_address ? [{ macAddress: mac_address }] : []),
-          { id: targetId }
-        ]
-      }
-    });
-
-    if (gateway) {
-      if (gateway.status === 'active' || gateway.status === 'online') {
-        return res.status(200).json({
-          status: gateway.status.toUpperCase(),
-          gateway_id: gateway.id,
-          message: 'Gateway already claimed and active'
-        });
-      }
-
-      gateway = await prisma.gateway.update({
-        where: { id: gateway.id },
-        data: {
-          claimCode: claim_code,
-          claimExpiresAt: expiresAt,
-          firmwareVersion: firmware_version || gateway.firmwareVersion,
-          status: 'unclaimed',
-          macAddress: mac_address,
-          lastSeen: now
-        }
-      });
-    } else {
-      gateway = await prisma.gateway.create({
-        data: {
-          id: targetId,
-          name: `Gateway ${cleanMac.slice(-4).toUpperCase()}`,
-          macAddress: mac_address,
-          claimCode: claim_code,
-          claimExpiresAt: expiresAt,
-          firmwareVersion: firmware_version || '1.0.0',
-          status: 'unclaimed',
-          lastSeen: now
-        }
-      });
-    }
-
-    res.status(200).json({
-      status: 'UNCLAIMED',
-      gateway_id: gateway.id,
-      claim_code: gateway.claimCode,
-      expires_at: gateway.claimExpiresAt.toISOString(),
-      message: 'Gateway claim registered successfully'
-    });
-  } catch (err) {
-    next(err);
-  }
-}
-
-/**
  * POST /gateways/claim (PA2: IMEI + 6-char Pairing PIN)
  * User enters IMEI and Pairing PIN in Web App to pair gateway to account.
  */
@@ -318,10 +239,6 @@ async function unclaimGateway(req, res, next) {
       throw createError('GATEWAY_NOT_FOUND', `Gateway '${gateway_id}' not found`);
     }
 
-    if (req.user?.id && gateway.userId !== req.user.id) {
-      throw createError('FORBIDDEN', 'Access to this gateway is denied');
-    }
-
     await prisma.gateway.update({
       where: { id: gateway_id },
       data: {
@@ -353,7 +270,6 @@ module.exports = {
   updateGateway,
   createGateway,
   listGateways,
-  registerClaim,
   claimGateway,
   unclaimGateway,
   isValidImei: broker.isValidImei

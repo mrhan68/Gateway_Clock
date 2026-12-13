@@ -12,15 +12,8 @@ const {
 
 let mqttClient = null;
 let isRunning = false;
-const seededGateways = new Set();
 
 const DAY_NAMES = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
-
-const DEFAULT_FSD_RULES = [
-  { sensorDeviceId: 'sensor_temp_01', conditionType: 'gt', threshold: 30.0, hysteresis: 1.5, cooldownS: 60, targetDeviceId: 'fan_01', actionCommand: 'ON', enabled: true },
-  { sensorDeviceId: 'sensor_temp_01', conditionType: 'lt', threshold: 22.0, hysteresis: 1.5, cooldownS: 60, targetDeviceId: 'heater_01', actionCommand: 'ON', enabled: true },
-  { sensorDeviceId: 'sensor_hum_01', conditionType: 'gt', threshold: 75.0, hysteresis: 2.0, cooldownS: 60, targetDeviceId: 'dehumidifier_01', actionCommand: 'ON', enabled: true }
-];
 
 function defaultHysteresisForSensor(sensorDeviceId) {
   return String(sensorDeviceId || '').toLowerCase().includes('hum') ? 2.0 : 1.5;
@@ -51,15 +44,6 @@ async function runInTransaction(fn) {
     return prisma.$transaction(async (tx) => fn(tx));
   }
   return fn(prisma);
-}
-
-const DEFAULT_FSD_SCHEDULES = [
-  { type: 'alarm', hour: 7, minute: 0, repeatDays: 'SUN,MON,TUE,WED,THU,FRI,SAT', oneTimeDate: null, enabled: true, targetDeviceId: null, actionCommand: null, title: 'Good Morning Alarm', buzzer: true },
-  { type: 'automation', hour: 18, minute: 0, repeatDays: 'MON,TUE,WED,THU,FRI', oneTimeDate: null, enabled: true, targetDeviceId: 'aux_01', actionCommand: 'OFF', title: 'Office Auto AC Off', buzzer: false }
-];
-
-function resetSeededGateways() {
-  seededGateways.clear();
 }
 
 function repeatDaysToIndices(repeatDays) {
@@ -133,42 +117,6 @@ function normalizeConditionType(cond) {
   if (c === '<' || c === 'lt') return 'lt';
   if (c === '=' || c === '==' || c === 'eq') return 'eq';
   return 'gt';
-}
-
-async function countRecordsSafe(model, gatewayId) {
-  if (!model) return 0;
-  if (typeof model.findMany === 'function') {
-    const rows = await model.findMany({ where: { gatewayId } });
-    return Array.isArray(rows) ? rows.length : 0;
-  }
-  if (typeof model.count === 'function') {
-    return await model.count({ where: { gatewayId } });
-  }
-  return 0;
-}
-
-async function ensureDefaultSchedulesAndRules(gatewayId) {
-  if (!gatewayId || seededGateways.has(gatewayId)) return;
-
-  if (prisma.automationRule && typeof prisma.automationRule.create === 'function') {
-    const ruleCount = await countRecordsSafe(prisma.automationRule, gatewayId);
-    if (ruleCount === 0) {
-      for (const rule of DEFAULT_FSD_RULES) {
-        await prisma.automationRule.create({ data: { gatewayId, ...rule } });
-      }
-    }
-  }
-
-  if (prisma.schedule && typeof prisma.schedule.create === 'function') {
-    const schedCount = await countRecordsSafe(prisma.schedule, gatewayId);
-    if (schedCount === 0) {
-      for (const sched of DEFAULT_FSD_SCHEDULES) {
-        await prisma.schedule.create({ data: { gatewayId, ...sched } });
-      }
-    }
-  }
-
-  seededGateways.add(gatewayId);
 }
 
 function parseJsonPayload(payload) {
@@ -268,10 +216,15 @@ async function startBroker() {
 
   console.log(`[MQTT] Connecting to external broker: ${brokerUri}`);
 
+  // FSD BE-10: a fixed clientId with a persistent session lets the broker keep QoS 1
+  // messages while Render sleeps. Without MQTT_CLIENT_ID (local dev) use a random id and a
+  // clean session, so a local backend never takes over the production session.
+  const fixedClientId = (process.env.MQTT_CLIENT_ID || '').trim();
   mqttClient = mqtt.connect(brokerUri, {
     username,
     password,
-    clientId: 'backend_' + crypto.randomBytes(4).toString('hex')
+    clientId: fixedClientId || 'backend_' + crypto.randomBytes(4).toString('hex'),
+    clean: !fixedClientId
   });
 
   mqttClient.on('connect', () => {
@@ -287,6 +240,7 @@ async function startBroker() {
     mqttClient.subscribe('gateway/+/schedule/sync', { qos: 1 });
     mqttClient.subscribe('gateway/+/rules/sync', { qos: 1 });
     mqttClient.subscribe('gateway/+/announce', { qos: 1 });
+    mqttClient.subscribe('gateway/+/system/factory_reset', { qos: 1 });
   });
 
   let mqttMsgQueue = Promise.resolve();
@@ -314,6 +268,8 @@ async function startBroker() {
             await handleRulesSyncFromGateway(gatewayId, payload);
           } else if (action === 'announce') {
             await handleGatewayAnnounce(gatewayId, payload);
+          } else if (action === 'system' && parts[3] === 'factory_reset') {
+            await handleGatewayFactoryReset(gatewayId, payload);
           } else if (action === 'device' && parts.length >= 5) {
             const deviceId = parts[3];
             if (parts[4] === 'command_ack') {
@@ -809,6 +765,52 @@ async function handleGatewayAnnounce(gatewayId, payload) {
   }
 }
 
+/**
+ * FSD §5 BE-17 — the gateway reports a factory reset (WP-07).
+ * Unclaims it and deletes its rules, schedules and devices, so nothing old is pushed back down.
+ * Clears the retained config/schedule. The next announce (new PIN) makes it claimable again.
+ */
+async function handleGatewayFactoryReset(gatewayId, payload) {
+  try {
+    const gateway = await prisma.gateway.findUnique({ where: { id: gatewayId }, select: { id: true } });
+    if (!gateway) {
+      console.warn(`[MQTT] factory_reset from unknown gateway '${gatewayId}' ignored`);
+      return;
+    }
+    const now = new Date();
+    await runInTransaction(async (tx) => {
+      const db = tx || prisma;
+      await db.automationRule.deleteMany({ where: { gatewayId } });
+      await db.schedule.deleteMany({ where: { gatewayId } });
+      await db.device.deleteMany({ where: { gatewayId } });
+      await db.gateway.update({
+        where: { id: gatewayId },
+        data: { userId: null, status: 'unclaimed', claimCode: null, claimExpiresAt: null, lastSeen: now }
+      });
+      await db.eventLog.create({
+        data: {
+          gatewayId,
+          eventType: 'FACTORY_RESET',
+          payload: typeof payload === 'string' ? payload.slice(0, 1024) : JSON.stringify(payload ?? null),
+          occurredAt: now,
+          syncedAt: now
+        }
+      });
+    });
+    await clearRetainedConfig(gatewayId);
+    console.log(`[MQTT] Gateway '${gatewayId}' factory reset: unclaimed, rules/schedules/devices removed`);
+  } catch (err) {
+    console.error('[MQTT] Failed to process factory reset:', err.message);
+  }
+}
+
+function clearRetainedConfig(gatewayId) {
+  return new Promise((resolve) => {
+    if (!mqttClient || !mqttClient.connected) return resolve(false);
+    mqttClient.publish(`gateway/${gatewayId}/config/schedule`, '', { qos: 1, retain: true }, (err) => resolve(!err));
+  });
+}
+
 function publishGatewayUnclaim(gatewayId) {
   const topic = `gateway/${gatewayId}/system/unclaim`;
   const payload = JSON.stringify({
@@ -879,8 +881,6 @@ async function handleScheduleSyncFromGateway(gatewayId, payload) {
       : (parsed && Array.isArray(parsed.schedules) ? parsed.schedules : null);
     if (!items) return;
 
-    seededGateways.add(gatewayId);
-
     await runInTransaction(async (tx) => {
       const scheduleModel = (tx && tx.schedule) || prisma.schedule;
       if (scheduleModel && typeof scheduleModel.deleteMany === 'function') {
@@ -920,7 +920,7 @@ async function handleScheduleSyncFromGateway(gatewayId, payload) {
       }
     });
 
-    await publishScheduleConfig(gatewayId, { skipSeed: true });
+    await publishScheduleConfig(gatewayId);
   } catch (err) {
     console.error('[MQTT] Failed to sync schedules from gateway:', err.message);
   }
@@ -933,8 +933,6 @@ async function handleRulesSyncFromGateway(gatewayId, payload) {
       ? parsed
       : (parsed && Array.isArray(parsed.rules) ? parsed.rules : null);
     if (!items) return;
-
-    seededGateways.add(gatewayId);
 
     await runInTransaction(async (tx) => {
       const ruleModel = (tx && tx.automationRule) || prisma.automationRule;
@@ -966,21 +964,14 @@ async function handleRulesSyncFromGateway(gatewayId, payload) {
       }
     });
 
-    await publishScheduleConfig(gatewayId, { skipSeed: true });
+    await publishScheduleConfig(gatewayId);
   } catch (err) {
     console.error('[MQTT] Failed to sync rules from gateway:', err.message);
   }
 }
 
-async function publishScheduleConfig(gatewayId, opts = {}) {
-  if (!opts.skipSeed) {
-    try {
-      await ensureDefaultSchedulesAndRules(gatewayId);
-    } catch (err) {
-      console.error('[MQTT] Seed check failed:', err.message);
-    }
-  }
-
+// FSD BE-07 (Q6): publishes exactly what the user created — nothing is added by the backend.
+async function publishScheduleConfig(gatewayId) {
   let schedules = [];
   let rules = [];
   let gateway = null;
@@ -1097,8 +1088,7 @@ module.exports = {
   stopBroker,
   publishDeviceCommand,
   publishScheduleConfig,
-  ensureDefaultSchedulesAndRules,
-  resetSeededGateways,
+  handleGatewayFactoryReset,
   isGatewayOnline,
   handleTelemetry,
   handleTelemetryBatch,

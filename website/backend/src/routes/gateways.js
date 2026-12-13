@@ -1,5 +1,9 @@
 const express = require('express');
 const router = express.Router();
+const { requireGatewayOwner } = require('../middleware/gatewayOwner');
+
+// FSD BE-06: owner check before any handler that takes :gateway_id
+router.param('gateway_id', requireGatewayOwner);
 const rateLimit = require('express-rate-limit');
 const { body, validationResult } = require('express-validator');
 const gatewayController = require('../controllers/gatewayController');
@@ -36,19 +40,6 @@ router.post('/', [
     next();
   }
 ], gatewayController.createGateway);
-
-// POST /gateways/register-claim — Gateway registers initial claim code (FSD §8.2)
-router.post('/register-claim', [
-  body('mac_address').trim().isLength({ min: 11, max: 18 }),
-  body('claim_code').optional().trim().isLength({ min: 4, max: 16 }),
-  body('gateway_id').optional().trim(),
-  body('firmware_version').optional().isString(),
-  (req, res, next) => {
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) return next(errors);
-    next();
-  }
-], gatewayController.registerClaim);
 
 // POST /gateways/claim — User claims gateway from Web App (PA2: IMEI + 6-char Pairing PIN)
 router.post('/claim', claimLimiter, [

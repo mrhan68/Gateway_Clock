@@ -306,6 +306,10 @@ describe('PA2: IMEI Luhn Validation, MQTT Announce & Secure Claim/Unclaim', () =
         id: 'gw_smartclock_01',
         userId: 10
       });
+      mockPrisma.gateway.findUnique.mockResolvedValueOnce({
+        id: 'gw_smartclock_01',
+        userId: 10
+      });
       mockPrisma.gateway.update.mockResolvedValueOnce({
         id: 'gw_smartclock_01',
         status: 'unclaimed'
@@ -337,7 +341,7 @@ describe('PA2: IMEI Luhn Validation, MQTT Announce & Secure Claim/Unclaim', () =
       );
     });
 
-    test('non-owner unclaim returns 403 FORBIDDEN', async () => {
+    test('non-owner unclaim returns 404 (BE-06)', async () => {
       mockPrisma.gateway.findUnique.mockResolvedValueOnce({
         id: 'gw_smartclock_01',
         userId: 99
@@ -346,8 +350,8 @@ describe('PA2: IMEI Luhn Validation, MQTT Announce & Secure Claim/Unclaim', () =
       const res = await request(app)
         .post('/api/v1/gateways/gw_smartclock_01/unclaim');
 
-      expect(res.statusCode).toBe(403);
-      expect(res.body.error.code).toBe('FORBIDDEN');
+      expect(res.statusCode).toBe(404);
+      expect(res.body.error.code).toBe('GATEWAY_NOT_FOUND');
       expect(mockPrisma.gateway.update).not.toHaveBeenCalled();
     });
 
@@ -370,7 +374,7 @@ describe('PA2: IMEI Luhn Validation, MQTT Announce & Secure Claim/Unclaim', () =
       });
     });
 
-    test('GET /api/v1/gateways/:id returns 403 FORBIDDEN for another user gateway', async () => {
+    test('GET /api/v1/gateways/:id returns 404 for another user gateway (BE-06)', async () => {
       mockPrisma.gateway.findUnique.mockResolvedValueOnce({
         id: 'gw_other',
         userId: 99,
@@ -379,11 +383,11 @@ describe('PA2: IMEI Luhn Validation, MQTT Announce & Secure Claim/Unclaim', () =
 
       const res = await request(app).get('/api/v1/gateways/gw_other');
 
-      expect(res.statusCode).toBe(403);
-      expect(res.body.error.code).toBe('FORBIDDEN');
+      expect(res.statusCode).toBe(404);
+      expect(res.body.error.code).toBe('GATEWAY_NOT_FOUND');
     });
 
-    test('GET /api/v1/gateways/:id returns 403 FORBIDDEN for unclaimed gateway (userId: null)', async () => {
+    test('GET /api/v1/gateways/:id returns 404 for unclaimed gateway (userId: null)', async () => {
       mockPrisma.gateway.findUnique.mockResolvedValueOnce({
         id: 'gw_unclaimed',
         userId: null,
@@ -395,11 +399,20 @@ describe('PA2: IMEI Luhn Validation, MQTT Announce & Secure Claim/Unclaim', () =
 
       const res = await request(app).get('/api/v1/gateways/gw_unclaimed');
 
-      expect(res.statusCode).toBe(403);
-      expect(res.body.error.code).toBe('FORBIDDEN');
+      expect(res.statusCode).toBe(404);
+      expect(res.body.error.code).toBe('GATEWAY_NOT_FOUND');
     });
 
     test('GET /api/v1/gateways/:id strips claimCode and claimExpiresAt when owned', async () => {
+      mockPrisma.gateway.findUnique.mockResolvedValueOnce({
+        id: 'gw_mine',
+        userId: 10,
+        imei: VALID_IMEI,
+        macAddress: '30:30:F9:1A:65:9C',
+        claimCode: 'SECRET',
+        claimExpiresAt: new Date(),
+        _count: { devices: 2 }
+      });
       mockPrisma.gateway.findUnique.mockResolvedValueOnce({
         id: 'gw_mine',
         userId: 10,
@@ -429,9 +442,13 @@ describe('PA2: IMEI Luhn Validation, MQTT Announce & Secure Claim/Unclaim', () =
         .put('/api/v1/gateways/gw_unclaimed')
         .send({ name: 'Hijacked' });
 
-      expect(forbiddenRes.statusCode).toBe(403);
-      expect(forbiddenRes.body.error.code).toBe('FORBIDDEN');
+      expect(forbiddenRes.statusCode).toBe(404);
+      expect(forbiddenRes.body.error.code).toBe('GATEWAY_NOT_FOUND');
 
+      mockPrisma.gateway.findUnique.mockResolvedValueOnce({
+        id: 'gw_mine',
+        userId: 10
+      });
       mockPrisma.gateway.findUnique.mockResolvedValueOnce({
         id: 'gw_mine',
         userId: 10
