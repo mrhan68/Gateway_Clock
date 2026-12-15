@@ -30,6 +30,10 @@ static const char *TAG = "WIFI_PROV";
 #define SOFTAP_OFF_AFTER_STA_MS  (5 * 60 * 1000)   // STA stable 5 min → AP off
 #define SOFTAP_ON_AFTER_LOSS_MS  (2 * 60 * 1000)   // STA lost > 2 min → AP on
 #define SOFTAP_POLICY_TICK_MS    100
+/* The policy task starts/stops the SoftAP itself (esp_wifi_set_mode/config, netif, DNS task,
+ * logging). 3072 B overflowed when the AP was switched on at runtime (seen after a factory-reset
+ * wipe, 2026-12-15). The free-stack low-water mark is logged after each AP switch. */
+#define SOFTAP_POLICY_STACK      6144
 
 static volatile bool s_ap_on = false;          // AP interface actually running
 static int64_t s_forced_until_ms = 0;           // WP-11 window end (0 = none)
@@ -597,9 +601,13 @@ static void softap_policy_task(void *pv)
         if (want && !s_ap_on) {
             ESP_LOGW(TAG, "[PROVISIONING] STA down > 2 min or not configured -> SoftAP ON (WP-08)");
             start_softap_internal(true);
+            ESP_LOGI(TAG, "[PROVISIONING] softap_policy stack free min: %u B",
+                     (unsigned)uxTaskGetStackHighWaterMark(NULL));
         } else if (!want && s_ap_on) {
             stop_softap_internal();
             event_bus_post(EVT_DISPLAY_UPDATE_REQUEST, NULL, 0, false);
+            ESP_LOGI(TAG, "[PROVISIONING] softap_policy stack free min: %u B",
+                     (unsigned)uxTaskGetStackHighWaterMark(NULL));
         }
     }
 }
@@ -695,7 +703,7 @@ void wifi_provisioning_init(void)
 
     // WP-08: AP starts on at boot and is switched by softap_policy_task
     start_softap_internal(false);
-    xTaskCreate(softap_policy_task, "softap_policy", 3072, NULL, 2, NULL);
+    xTaskCreate(softap_policy_task, "softap_policy", SOFTAP_POLICY_STACK, NULL, 2, NULL);
 
     const gateway_config_t *sys_cfg = config_manager_get();
     if (sys_cfg != NULL && strlen(sys_cfg->wifi_ssid) > 0) {
