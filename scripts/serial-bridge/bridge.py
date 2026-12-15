@@ -47,6 +47,9 @@ ALLOWED = {
     # Alarm test (FSD GPIO 4 dismiss check): rings the buzzer, writes no
     # config. "alarm dismiss" is the fallback stop if the touch fails.
     "schedule test", "alarm dismiss",
+    # GOAL-018 A2/A3 (operator-approved 2026-12-15): exact fake-sensor
+    # registration and a reboot. No other `ble reg` argument is accepted.
+    "ble reg fake-sens-01 AA:BB:CC:DD:EE:01", "reboot",
 }
 # NOT allowed on purpose: "config show" prints the claim PIN, Wi-Fi/SoftAP
 # passwords and the API key. Regex masking is only a second layer, so the
