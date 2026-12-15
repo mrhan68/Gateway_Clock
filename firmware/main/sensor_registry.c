@@ -251,16 +251,21 @@ bool sensor_registry_get_mac(const char *device_id, char *out, size_t out_sz)
 
 typedef struct { char id[SENSOR_ID_LEN]; char mac[MAC_STR_LEN]; } cloud_item_t;
 
-int sensor_registry_apply_cloud_list(const cJSON *list)
-{
-    if (!list) return -1;
-    const cJSON *arr = list;
-    if (cJSON_IsObject(list)) arr = cJSON_GetObjectItemCaseSensitive(list, "devices");
-    if (!cJSON_IsArray(arr)) return -1;
-    int n = cJSON_GetArraySize(arr);
-    if (n > SENSOR_REGISTRY_MAX) return -1;
-
+/* Scratch for apply_cloud_list. Kept on the heap: the caller runs on the small esp-mqtt task
+ * stack and the arrays below are several KB. */
+typedef struct {
     cloud_item_t items[SENSOR_REGISTRY_MAX];
+    bool         active[SENSOR_REGISTRY_MAX];
+    reg_entry_t  saved_reg[SENSOR_REGISTRY_MAX];
+    disc_entry_t saved_disc[SENSOR_DISCOVERED_MAX];
+} apply_scratch_t;
+
+static int apply_cloud_list_impl(const cJSON *arr, apply_scratch_t *S)
+{
+    cloud_item_t *items = S->items;
+    bool *active = S->active;
+    reg_entry_t *saved_reg = S->saved_reg;
+    disc_entry_t *saved_disc = S->saved_disc;
     int cnt = 0;
     const cJSON *it;
     cJSON_ArrayForEach(it, arr) {
@@ -288,7 +293,6 @@ int sensor_registry_apply_cloud_list(const cJSON *list)
     /* active[k]: entry k is applied. An entry is rejected (not applied, not counted) when an
      * earlier applied entry with a different device_id already claims the same MAC in this list:
      * the first claimant in list order wins, like "MAC already owned by another id" in add(). */
-    bool active[SENSOR_REGISTRY_MAX];
     for (int k = 0; k < cnt; k++) {
         active[k] = true;
         if (!items[k].mac[0]) continue;
@@ -298,8 +302,6 @@ int sensor_registry_apply_cloud_list(const cJSON *list)
     }
 
     lock();
-    reg_entry_t  saved_reg[SENSOR_REGISTRY_MAX];
-    disc_entry_t saved_disc[SENSOR_DISCOVERED_MAX];
     memcpy(saved_reg, s_reg, sizeof(s_reg));
     memcpy(saved_disc, s_disc, sizeof(s_disc));
 
@@ -375,6 +377,21 @@ int sensor_registry_apply_cloud_list(const cJSON *list)
     }
     unlock();
     return ok ? applied : -1;
+}
+
+int sensor_registry_apply_cloud_list(const cJSON *list)
+{
+    if (!list) return -1;
+    const cJSON *arr = list;
+    if (cJSON_IsObject(list)) arr = cJSON_GetObjectItemCaseSensitive(list, "devices");
+    if (!cJSON_IsArray(arr)) return -1;
+    if (cJSON_GetArraySize(arr) > SENSOR_REGISTRY_MAX) return -1;
+
+    apply_scratch_t *S = calloc(1, sizeof(*S));
+    if (!S) return -1;
+    int r = apply_cloud_list_impl(arr, S);
+    free(S);
+    return r;
 }
 
 /* ── resolve / offline ───────────────────────────────────────────────────── */
