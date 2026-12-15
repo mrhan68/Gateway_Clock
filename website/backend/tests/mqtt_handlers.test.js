@@ -158,21 +158,15 @@ describe('Plan 1 Backend: Relay Aliases, MQTT Handlers & Telemetry Batching', ()
     expect(getAliasCandidates('light_01')).toEqual(['light_01', 'relay_4', 'aux_01']);
   });
 
-  test('handleTelemetry uses identical timestamp, batches via createMany, and sets sensor_hum_01 lastValue to hum', async () => {
+  test('handleTelemetry uses identical timestamp, batches via createMany and creates no Device for an unknown id', async () => {
     await broker.handleTelemetry('gw_01', JSON.stringify({
       device_id: 'sensor_hum_01',
       temperature: 26.0,
       humidity: 82.0
     }));
 
-    expect(mockPrisma.device.create).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: expect.objectContaining({
-          deviceId: 'sensor_hum_01',
-          lastValue: 82.0
-        })
-      })
-    );
+    // GOAL-011: unknown device_id never creates a Device (telemetry is still logged)
+    expect(mockPrisma.device.create).not.toHaveBeenCalled();
 
     expect(mockPrisma.telemetryLog.createMany).toHaveBeenCalledTimes(1);
     const batchArg = mockPrisma.telemetryLog.createMany.mock.calls[0][0];
@@ -480,7 +474,9 @@ describe('Schedule & Rule 2-Way Sync (PLAN_SCHEDULE_SYNC)', () => {
     expect(mockPrisma.schedule.create).not.toHaveBeenCalled();
 
     // Verify MQTT publish topic, qos: 1, retain: true
-    expect(mockMqttClient.publish).toHaveBeenCalledTimes(1);
+    // schedule config first, then the retained config/devices (GOAL-013)
+    expect(mockMqttClient.publish).toHaveBeenCalledTimes(2);
+    expect(mockMqttClient.publish.mock.calls[1][0]).toBe('gateway/gw_01/config/devices');
     const [topic, payloadStr, opts] = mockMqttClient.publish.mock.calls[0];
     expect(topic).toBe('gateway/gw_01/config/schedule');
     expect(opts).toEqual({ qos: 1, retain: true });
@@ -661,6 +657,7 @@ describe('Schedule & Rule 2-Way Sync (PLAN_SCHEDULE_SYNC)', () => {
         cooldownS: 60,
         targetDeviceId: 'fan_01',
         actionCommand: 'ON',
+        metric: 'temperature',
         enabled: true
       }
     });
@@ -674,6 +671,7 @@ describe('Schedule & Rule 2-Way Sync (PLAN_SCHEDULE_SYNC)', () => {
         cooldownS: 60,
         targetDeviceId: 'heater_01',
         actionCommand: 'ON',
+        metric: 'temperature',
         enabled: false
       }
     });
@@ -685,15 +683,16 @@ describe('Schedule & Rule 2-Way Sync (PLAN_SCHEDULE_SYNC)', () => {
     );
   });
 
-  test('createRule auto-creates known standard devices but returns 404 for unknown devices', async () => {
-    // Unknown sensor -> 404 DEVICE_NOT_FOUND
+  test('createRule auto-creates known standard actuators (never sensors) but returns 404 for unknown targets', async () => {
+    // Unknown (non-standard) target -> 404 DEVICE_NOT_FOUND
     const resUnknown = await request(app)
       .post('/api/v1/gateways/gw_01/rules')
       .send({
-        sensor_device_id: 'unknown_sensor_99',
+        sensor_device_id: 'sensor_temp_01',
         condition_type: 'gt',
         threshold: 30,
-        target_device_id: 'fan_01',
+        metric: 'temperature',
+        target_device_id: 'unknown_target_99',
         action_command: 'ON'
       });
     expect(resUnknown.statusCode).toBe(404);
@@ -736,12 +735,14 @@ describe('Schedule & Rule 2-Way Sync (PLAN_SCHEDULE_SYNC)', () => {
         sensor_device_id: 'sensor_temp_01',
         condition_type: 'gt',
         threshold: 31,
+        metric: 'temperature',
         target_device_id: 'fan_01',
         action_command: 'ON'
       });
     await new Promise((r) => setImmediate(r));
     expect(resKnown.statusCode).toBe(201);
-    expect(mockPrisma.device.create).toHaveBeenCalledTimes(2);
+    expect(mockPrisma.device.create).toHaveBeenCalledTimes(1);
+    expect(mockPrisma.device.create.mock.calls[0][0].data).toMatchObject({ deviceId: 'fan_01', deviceType: 'actuator' });
     expect(mockPrisma.automationRule.create).toHaveBeenCalledTimes(1);
     expect(mockMqttClient.publish).toHaveBeenCalledWith(
       'gateway/gw_01/config/schedule',
@@ -920,7 +921,7 @@ describe('Master Plan: Telemetry Batch Backfill, Hysteresis, Timezone & BLE Sync
 
     const ok = await broker.publishScheduleConfig('gw_01');
     expect(ok).toBe(true);
-    expect(mockMqttClient.publish).toHaveBeenCalledTimes(1);
+    expect(mockMqttClient.publish).toHaveBeenCalledTimes(2);
 
     const payload = JSON.parse(mockMqttClient.publish.mock.calls[0][1]);
     expect(payload.timezone).toBe('Asia/Tokyo');
@@ -980,6 +981,7 @@ describe('Master Plan: Telemetry Batch Backfill, Hysteresis, Timezone & BLE Sync
         threshold: 75.0,
         hysteresis: 2.5,
         cooldown_s: 90,
+        metric: 'humidity',
         target_device_id: 'dehumidifier_01',
         action_command: 'ON'
       });
@@ -1001,6 +1003,7 @@ describe('Master Plan: Telemetry Batch Backfill, Hysteresis, Timezone & BLE Sync
         threshold: 78.0,
         hysteresis: 3.0,
         cooldown_s: 120,
+        metric: 'humidity',
         target_device_id: 'dehumidifier_01',
         action_command: 'ON',
         enabled: true

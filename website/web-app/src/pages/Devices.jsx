@@ -10,6 +10,7 @@ import {
   ArrowPathIcon,
   FunnelIcon,
   XMarkIcon,
+  SignalIcon,
 } from '@heroicons/react/24/outline'
 import StatusBadge from '../components/StatusBadge'
 import ConfirmDialog from '../components/ConfirmDialog'
@@ -20,6 +21,13 @@ import {
   devicesAPI,
   telemetryAPI,
 } from '../api/client'
+
+const DISCOVERY_REFRESH_MS = 20000
+
+const normalizeMac = (mac) => String(mac || '').toUpperCase()
+
+const deviceIdFromMac = (mac) =>
+  `ble_${String(mac || '').replace(/[^0-9A-Fa-f]/g, '').toLowerCase()}`.slice(0, 32)
 
 function Devices() {
   const gatewayId = getActiveGateway()
@@ -37,6 +45,10 @@ function Devices() {
   const [telemetryDevice, setTelemetryDevice] = useState(null)
   const [telemetryData, setTelemetryData] = useState([])
   const [loadingTelemetry, setLoadingTelemetry] = useState(false)
+  const [discovered, setDiscovered] = useState([])
+  const [loadingDiscovered, setLoadingDiscovered] = useState(false)
+  const [discoveredError, setDiscoveredError] = useState(null)
+  const [addingMac, setAddingMac] = useState(null)
 
   useEffect(() => {
     if (gatewayId) {
@@ -45,6 +57,52 @@ function Devices() {
       return () => clearInterval(interval)
     }
   }, [gatewayId])
+
+  useEffect(() => {
+    if (gatewayId) {
+      loadDiscovered()
+      const interval = setInterval(loadDiscovered, DISCOVERY_REFRESH_MS)
+      return () => clearInterval(interval)
+    }
+  }, [gatewayId])
+
+  const loadDiscovered = async () => {
+    if (!gatewayId) return
+    setLoadingDiscovered(true)
+    try {
+      const res = await devicesAPI.listDiscovered(gatewayId)
+      setDiscovered(Array.isArray(res.data) ? res.data : [])
+      setDiscoveredError(null)
+    } catch (err) {
+      console.error('Failed to load discovered sensors:', err)
+      setDiscoveredError(err.message || 'Không thể tải danh sách cảm biến phát hiện')
+    } finally {
+      setLoadingDiscovered(false)
+    }
+  }
+
+  const handleAddDiscovered = async (entry) => {
+    const mac = normalizeMac(entry.mac_address)
+    const payload = {
+      device_id: deviceIdFromMac(mac),
+      name: (entry.name && String(entry.name).trim()) || `Cảm biến ${mac.slice(-5)}`,
+      device_type: 'sensor',
+      protocol: 'ble',
+      mac_address: mac,
+      mqtt_topic: null,
+      capabilities: JSON.stringify(['temperature', 'humidity']),
+    }
+    setAddingMac(mac)
+    try {
+      await devicesAPI.create(gatewayId, payload)
+      setNotification({ type: 'success', message: `Đã thêm cảm biến "${payload.name}"` })
+      await Promise.all([loadDevices(), loadDiscovered()])
+    } catch (err) {
+      setNotification({ type: 'error', message: err.message || 'Không thể thêm cảm biến' })
+    } finally {
+      setAddingMac(null)
+    }
+  }
 
   const loadDevices = async () => {
     if (!gatewayId) return
@@ -180,6 +238,9 @@ function Devices() {
     return matchesType && matchesSearch
   })
 
+  const knownMacs = new Set(devices.map((d) => normalizeMac(d.mac_address)).filter(Boolean))
+  const discoveredToShow = discovered.filter((e) => !knownMacs.has(normalizeMac(e.mac_address)))
+
   if (!gatewayId) {
     return (
       <div className="max-w-md mx-auto text-center py-20">
@@ -282,6 +343,80 @@ function Devices() {
             </button>
           )}
         </div>
+      </div>
+
+      {/* Discovered BLE Sensors */}
+      <div className="bg-dark-900 border border-zinc-800 rounded-xl p-4">
+        <div className="flex items-center justify-between gap-3 mb-3">
+          <div className="flex items-center gap-2">
+            <SignalIcon className="w-4 h-4 text-sky-400" />
+            <h2 className="text-sm font-semibold text-zinc-100">Cảm biến phát hiện</h2>
+            <span className="text-xs font-mono px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-300 border border-zinc-700">
+              {discoveredToShow.length}
+            </span>
+          </div>
+          <button
+            onClick={loadDiscovered}
+            disabled={loadingDiscovered}
+            className="p-1.5 rounded-lg bg-zinc-950 border border-zinc-800 text-zinc-400 hover:text-zinc-200 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
+            title="Làm mới cảm biến phát hiện"
+            aria-label="Làm mới cảm biến phát hiện"
+          >
+            <ArrowPathIcon className={`w-4 h-4 ${loadingDiscovered ? 'animate-spin text-emerald-400' : ''}`} />
+          </button>
+        </div>
+
+        {discoveredError && (
+          <p className="text-xs text-rose-400 mb-2">{discoveredError}</p>
+        )}
+
+        {discoveredToShow.length === 0 ? (
+          <p className="text-xs text-zinc-400 py-3 text-center">
+            Chưa phát hiện cảm biến BLE nào gần Gateway. Hãy bật cảm biến và đặt gần thiết bị; danh sách tự làm mới mỗi 20 giây.
+          </p>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+            {discoveredToShow.map((entry) => {
+              const mac = normalizeMac(entry.mac_address)
+              const hasHum = entry.humidity !== null && entry.humidity !== undefined
+              return (
+                <div
+                  key={mac}
+                  className="bg-zinc-950/70 border border-zinc-800 rounded-lg p-3 flex items-center justify-between gap-3"
+                >
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-zinc-100 truncate" title={entry.name}>
+                      {entry.name || 'Không tên'}
+                    </p>
+                    <p className="text-[11px] font-mono text-zinc-500 truncate">{mac}</p>
+                    <p className="text-[11px] font-mono text-sky-300 tabular-nums mt-1">
+                      {entry.temperature !== null && entry.temperature !== undefined ? `${entry.temperature}°C` : '--'}
+                      {' • '}
+                      {hasHum ? `${entry.humidity}%` : '--'}
+                      {' • '}
+                      {entry.rssi !== null && entry.rssi !== undefined ? `${entry.rssi} dBm` : '-- dBm'}
+                    </p>
+                    <p className="text-[10px] text-zinc-500 mt-0.5">
+                      Thấy lúc{' '}
+                      {entry.last_seen
+                        ? new Date(entry.last_seen).toLocaleTimeString('vi-VN')
+                        : 'Chưa rõ'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleAddDiscovered(entry)}
+                    disabled={addingMac === mac}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-dark-950 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex-shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+                  >
+                    <PlusIcon className="w-3.5 h-3.5 stroke-[2.5]" />
+                    <span>{addingMac === mac ? 'Đang thêm...' : 'Thêm'}</span>
+                  </button>
+                </div>
+              )
+            })}
+          </div>
+        )}
       </div>
 
       {/* Device Grid */}

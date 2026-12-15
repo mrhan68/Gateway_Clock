@@ -5,6 +5,7 @@
 #include <math.h>
 #include <time.h>
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -12,6 +13,9 @@
 #include "event_bus.h"
 #include "supervisor.h"
 #include "rule_engine.h"
+#include "sensor_registry.h"
+#include "storage.h"
+#include "mqtt_adapter.h"
 
 /* NimBLE Stack Includes */
 #include "nimble/nimble_port.h"
@@ -23,19 +27,34 @@
 
 static const char *TAG = "BLE_ADAPTER";
 
-typedef struct {
-    char device_id[32];
-    char mac_address[18];
-    float last_value;
-    float last_humidity;
-    TickType_t last_seen_tick;
-    uint32_t packet_count;
-    bool registered;
-} ble_device_entry_t;
+/* The registered sensor list (identity, MAC, origin, offline tracking) and the discovered
+ * table live in sensor_registry. This file only keeps runtime statistics per registered id
+ * and the per-MAC publish rate limiter for gateway/<id>/ble/discovered. */
 
-static ble_device_entry_t s_devices[BLE_MAX_DEVICES];
-static int s_device_count = 0;
+#define DISCOVERED_PUBLISH_INTERVAL_MS  60000
+
+typedef struct {
+    bool     used;
+    char     device_id[SENSOR_ID_LEN];
+    float    last_value;
+    float    last_humidity;
+    bool     has_humidity;     /* latest reading carried humidity */
+    TickType_t last_post_tick;
+    bool     posted_once;
+    bool     offline;
+    uint32_t packet_count;
+} ble_stat_t;
+
+typedef struct {
+    bool       used;
+    char       mac[18];
+    TickType_t last_pub_tick;
+} disc_pub_t;
+
+static ble_stat_t s_stats[BLE_MAX_DEVICES];
+static disc_pub_t s_disc_pub[SENSOR_DISCOVERED_MAX];
 static SemaphoreHandle_t s_device_mutex = NULL;
+static bool s_cloud_devices_seen = false;   /* config/devices received this boot */
 
 static TaskHandle_t s_ble_scan_task_handle = NULL;
 static bool s_scan_active = false;
@@ -63,95 +82,319 @@ static void unlock_devices(void)
     }
 }
 
-void ble_adapter_register_device(const char *device_id, const char *mac_address)
+/* Caller holds the lock. Finds or allocates the stats slot for a registered id. */
+static ble_stat_t *stat_get_locked(const char *device_id)
 {
-    if (device_id == NULL) return;
-    lock_devices();
-
-    for (int i = 0; i < s_device_count; i++) {
-        if (strcmp(s_devices[i].device_id, device_id) == 0) {
-            if (mac_address != NULL && mac_address[0] != '\0') {
-                strncpy(s_devices[i].mac_address, mac_address, sizeof(s_devices[i].mac_address) - 1);
-                s_devices[i].mac_address[sizeof(s_devices[i].mac_address) - 1] = '\0';
+    ble_stat_t *free_slot = NULL;
+    for (int i = 0; i < BLE_MAX_DEVICES; i++) {
+        if (s_stats[i].used) {
+            if (strcmp(s_stats[i].device_id, device_id) == 0) return &s_stats[i];
+            /* reclaim slots of sensors that were removed / pruned by a cloud list */
+            if (free_slot == NULL && !sensor_registry_is_registered(s_stats[i].device_id)) {
+                s_stats[i].used = false;
+                free_slot = &s_stats[i];
             }
-            s_devices[i].registered = true;
-            unlock_devices();
-            ESP_LOGI(TAG, "Updated registered BLE device '%s' (MAC: %s)", device_id, s_devices[i].mac_address);
-            return;
+        } else if (free_slot == NULL) {
+            free_slot = &s_stats[i];
         }
     }
+    if (free_slot == NULL) return NULL;
+    memset(free_slot, 0, sizeof(*free_slot));
+    free_slot->used = true;
+    strncpy(free_slot->device_id, device_id, sizeof(free_slot->device_id) - 1);
+    return free_slot;
+}
 
-    if (s_device_count < BLE_MAX_DEVICES) {
-        ble_device_entry_t *entry = &s_devices[s_device_count++];
-        memset(entry, 0, sizeof(ble_device_entry_t));
-        strncpy(entry->device_id, device_id, sizeof(entry->device_id) - 1);
-        entry->device_id[sizeof(entry->device_id) - 1] = '\0';
-        if (mac_address != NULL) {
-            strncpy(entry->mac_address, mac_address, sizeof(entry->mac_address) - 1);
-            entry->mac_address[sizeof(entry->mac_address) - 1] = '\0';
+static void stat_drop(const char *device_id)
+{
+    lock_devices();
+    for (int i = 0; i < BLE_MAX_DEVICES; i++) {
+        if (s_stats[i].used && strcmp(s_stats[i].device_id, device_id) == 0) {
+            s_stats[i].used = false;
         }
-        entry->registered = true;
-        ESP_LOGI(TAG, "Registered new BLE device #%d '%s' (MAC: %s)", s_device_count, device_id, entry->mac_address);
-    } else {
-        ESP_LOGW(TAG, "BLE device table full (max %d)", BLE_MAX_DEVICES);
     }
     unlock_devices();
 }
 
-static ble_device_entry_t* find_or_add_device_locked(const char *mac, const char *name)
+/* ------------------------------------------------------------------------- */
+/* Registration API (thread-safe: sensor_registry has its own mutex)          */
+/* ------------------------------------------------------------------------- */
+
+bool ble_adapter_register_local(const char *device_id, const char *mac)
 {
-    // 1. Try to find by MAC address
-    for (int i = 0; i < s_device_count; i++) {
-        if (s_devices[i].mac_address[0] != '\0' && strcasecmp(s_devices[i].mac_address, mac) == 0) {
-            return &s_devices[i];
-        }
+    if (device_id == NULL || device_id[0] == '\0') return false;
+    bool ok = sensor_registry_add(device_id, mac != NULL ? mac : "", SENSOR_ORIGIN_LOCAL);
+    if (ok) {
+        ESP_LOGI(TAG, "Registered local BLE sensor '%s' (MAC: %s)", device_id,
+                 (mac != NULL && mac[0] != '\0') ? mac : "unbound");
+    } else {
+        ESP_LOGW(TAG, "Register of BLE sensor '%s' rejected (invalid id/MAC, MAC owned by another sensor, or table full)",
+                 device_id);
     }
-
-    // 2. Try to find by Name / device_id
-    if (name != NULL && name[0] != '\0') {
-        for (int i = 0; i < s_device_count; i++) {
-            if (strcasecmp(s_devices[i].device_id, name) == 0) {
-                // Associate discovered MAC with registered device
-                strncpy(s_devices[i].mac_address, mac, sizeof(s_devices[i].mac_address) - 1);
-                s_devices[i].mac_address[sizeof(s_devices[i].mac_address) - 1] = '\0';
-                return &s_devices[i];
-            }
-        }
-    }
-
-    // 3. Add as auto-discovered device if space permits
-    if (s_device_count < BLE_MAX_DEVICES) {
-        ble_device_entry_t *entry = &s_devices[s_device_count++];
-        memset(entry, 0, sizeof(ble_device_entry_t));
-        if (name != NULL && name[0] != '\0') {
-            strncpy(entry->device_id, name, sizeof(entry->device_id) - 1);
-        } else {
-            snprintf(entry->device_id, sizeof(entry->device_id), "ble_%s", mac);
-        }
-        entry->device_id[sizeof(entry->device_id) - 1] = '\0';
-        strncpy(entry->mac_address, mac, sizeof(entry->mac_address) - 1);
-        entry->mac_address[sizeof(entry->mac_address) - 1] = '\0';
-        entry->registered = false;
-        return entry;
-    }
-
-    return NULL;
+    return ok;
 }
 
-// Handler executed in Event Bus Dispatcher context - MUST NEVER BLOCK
+void ble_adapter_register_device(const char *device_id, const char *mac_address)
+{
+    (void)ble_adapter_register_local(device_id, mac_address);
+}
+
+bool ble_adapter_remove_device(const char *device_id)
+{
+    if (device_id == NULL) return false;
+    bool ok = sensor_registry_remove(device_id);
+    if (ok) {
+        stat_drop(device_id);
+        ESP_LOGI(TAG, "Removed BLE sensor '%s'", device_id);
+    }
+    return ok;
+}
+
+int ble_adapter_apply_cloud_devices(const cJSON *list)
+{
+    int n = sensor_registry_apply_cloud_list(list);
+    if (n >= 0) {
+        s_cloud_devices_seen = true;
+        ESP_LOGI(TAG, "[CLOUD SYNC] config/devices applied: %d sensor(s), registry now %d",
+                 n, sensor_registry_count());
+    } else {
+        ESP_LOGW(TAG, "[CLOUD SYNC] config/devices rejected (invalid list), registry unchanged");
+    }
+    return n;
+}
+
+/* Legacy channel: config/schedule.ble_sensors (fw <= 2.2.1 era, and local config file import).
+ * Cloud-list semantics (only cloud-origin entries are pruned, local ones survive). Ignored once
+ * config/devices has been received this boot (it is the authoritative channel); an empty or
+ * entry-less array never prunes anything. */
+void ble_adapter_sync_devices_from_json(const cJSON *devices_arr)
+{
+    if (devices_arr == NULL || !cJSON_IsArray(devices_arr)) return;
+    if (s_cloud_devices_seen) {
+        ESP_LOGD(TAG, "ble_sensors ignored: config/devices is authoritative");
+        return;
+    }
+    cJSON *norm = cJSON_CreateArray();
+    if (norm == NULL) return;
+    const cJSON *item;
+    cJSON_ArrayForEach(item, devices_arr) {
+        if (!cJSON_IsObject(item)) continue;
+        const cJSON *id = cJSON_GetObjectItem(item, "device_id");
+        if (!id) id = cJSON_GetObjectItem(item, "id");
+        const cJSON *mac = cJSON_GetObjectItem(item, "mac_address");
+        if (!mac) mac = cJSON_GetObjectItem(item, "mac");
+        if (!cJSON_IsString(id) || id->valuestring[0] == '\0') continue;
+        cJSON *o = cJSON_CreateObject();
+        if (o == NULL) continue;
+        cJSON_AddStringToObject(o, "device_id", id->valuestring);
+        cJSON_AddStringToObject(o, "mac_address", cJSON_IsString(mac) ? mac->valuestring : "");
+        cJSON_AddItemToArray(norm, o);
+    }
+    if (cJSON_GetArraySize(norm) > 0) {
+        int n = sensor_registry_apply_cloud_list(norm);
+        ESP_LOGI(TAG, "[CLOUD SYNC] legacy ble_sensors applied: %d sensor(s)", n);
+    }
+    cJSON_Delete(norm);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Telemetry path                                                             */
+/* ------------------------------------------------------------------------- */
+
+static void post_telemetry(const char *device_id, float temp, bool has_hum, float hum)
+{
+    ble_telemetry_t *telem = (ble_telemetry_t *)calloc(1, sizeof(ble_telemetry_t));
+    if (telem == NULL) return;
+    strncpy(telem->device_id, device_id, sizeof(telem->device_id) - 1);
+    telem->temperature = temp;
+    telem->has_humidity = has_hum;
+    telem->humidity = has_hum ? hum : 0.0f;
+    telem->valid = isfinite(temp) && (!has_hum || isfinite(hum));
+    telem->timestamp = (uint32_t)time(NULL);
+    event_bus_post(EVT_BLE_DEVICE_DATA, telem, sizeof(ble_telemetry_t), false);
+}
+
+/* Delivery for an id that sensor_registry_resolve() / is_registered() already accepted.
+ * Marks the sensor seen (every packet), rate-limits to 1 event / 2 s unless the value moved. */
+static void deliver_registered(const char *device_id, const char *mac, int rssi,
+                               float temp, bool has_hum, float hum, bool force)
+{
+    if (sensor_registry_mark_seen(device_id)) {
+        printf("[BLE] sensor %s ONLINE\n", device_id);
+        fflush(stdout);
+    }
+
+    lock_devices();
+    ble_stat_t *st = stat_get_locked(device_id);
+    if (st == NULL) {
+        unlock_devices();
+        return;
+    }
+    st->offline = false;
+    TickType_t now = xTaskGetTickCount();
+    bool sig_change = !st->posted_once ||
+                      (fabsf(temp - st->last_value) >= 0.2f) ||
+                      (has_hum && (!st->has_humidity || fabsf(hum - st->last_humidity) >= 0.5f));
+    st->packet_count++;
+    if (!force && st->posted_once && (now - st->last_post_tick < pdMS_TO_TICKS(2000)) && !sig_change) {
+        unlock_devices();
+        return;
+    }
+    st->posted_once = true;
+    st->last_post_tick = now;
+    st->last_value = temp;
+    st->has_humidity = has_hum;
+    if (has_hum) st->last_humidity = hum;
+    unlock_devices();
+
+    if (has_hum) {
+        printf("\n[BLE] Sensor '%s' (MAC: %s, RSSI: %d dBm) -> Temp=%.2f C, Hum=%.2f %%\n",
+               device_id, mac, rssi, temp, hum);
+    } else {
+        printf("\n[BLE] Sensor '%s' (MAC: %s, RSSI: %d dBm) -> Temp=%.2f C\n",
+               device_id, mac, rssi, temp);
+    }
+    fflush(stdout);
+
+    post_telemetry(device_id, temp, has_hum, hum);
+}
+
+/* true when this MAC may be published now (and records the attempt as taken). */
+static bool discovered_publish_due(const char *mac)
+{
+    TickType_t now = xTaskGetTickCount();
+    bool due = false;
+    lock_devices();
+    disc_pub_t *slot = NULL, *oldest = NULL;
+    for (int i = 0; i < SENSOR_DISCOVERED_MAX; i++) {
+        if (s_disc_pub[i].used && strcasecmp(s_disc_pub[i].mac, mac) == 0) { slot = &s_disc_pub[i]; break; }
+        if (!s_disc_pub[i].used) { if (slot == NULL) slot = &s_disc_pub[i]; }
+        else if (oldest == NULL || (now - s_disc_pub[i].last_pub_tick) > (now - oldest->last_pub_tick)) {
+            oldest = &s_disc_pub[i];
+        }
+    }
+    if (slot != NULL && slot->used) {
+        due = (now - slot->last_pub_tick) >= pdMS_TO_TICKS(DISCOVERED_PUBLISH_INTERVAL_MS);
+    } else {
+        due = true;
+        if (slot == NULL) slot = oldest;
+    }
+    if (due && slot != NULL) {
+        slot->used = true;
+        strncpy(slot->mac, mac, sizeof(slot->mac) - 1);
+        slot->mac[sizeof(slot->mac) - 1] = '\0';
+        slot->last_pub_tick = now;
+    }
+    unlock_devices();
+    return due;
+}
+
+static void discovered_publish_undo(const char *mac)
+{
+    lock_devices();
+    for (int i = 0; i < SENSOR_DISCOVERED_MAX; i++) {
+        if (s_disc_pub[i].used && strcasecmp(s_disc_pub[i].mac, mac) == 0) s_disc_pub[i].used = false;
+    }
+    unlock_devices();
+}
+
+static void publish_discovered(const char *mac, const char *name, int rssi,
+                               float temp, bool has_hum, float hum, const char *format)
+{
+    if (!mqtt_adapter_is_connected()) return;      /* retry on a later packet, nothing recorded */
+    if (!discovered_publish_due(mac)) return;
+
+    cJSON *o = cJSON_CreateObject();
+    bool ok = false;
+    if (o != NULL) {
+        cJSON_AddStringToObject(o, "mac_address", mac);
+        cJSON_AddStringToObject(o, "name", name);
+        cJSON_AddNumberToObject(o, "rssi", rssi);
+        cJSON_AddNumberToObject(o, "temperature", isfinite(temp) ? (double)temp : 0.0);
+        if (has_hum && isfinite(hum)) cJSON_AddNumberToObject(o, "humidity", (double)hum);
+        cJSON_AddStringToObject(o, "format", format);
+        char *str = cJSON_PrintUnformatted(o);
+        cJSON_Delete(o);
+        if (str != NULL) {
+            ok = mqtt_adapter_publish_discovered(str);
+            cJSON_free(str);
+        }
+    }
+    if (!ok) {
+        discovered_publish_undo(mac);
+    } else {
+        printf("[BLE] Unregistered advertiser %s ('%s', %d dBm) published to ble/discovered\n", mac, name, rssi);
+        fflush(stdout);
+    }
+}
+
+static void handle_advertisement(const char *mac, const char *name, int rssi,
+                                 float temp, bool has_hum, float hum, const char *format)
+{
+    char id[SENSOR_ID_LEN];
+    if (sensor_registry_resolve(mac, name, id, sizeof(id))) {
+        deliver_registered(id, mac, rssi, temp, has_hum, hum, false);
+        return;
+    }
+    /* Not registered: never produces EVT_BLE_DEVICE_DATA. */
+    sensor_registry_note_discovered(mac, name, rssi, temp, has_hum, hum);
+    publish_discovered(mac, name, rssi, temp, has_hum, hum, format);
+}
+
+void ble_adapter_inject_test_packet(const char *device_id, float temp, bool has_hum, float hum)
+{
+    if (device_id == NULL || device_id[0] == '\0' || !sensor_registry_is_registered(device_id)) {
+        printf("[BLE] inject rejected: '%s' is not a registered sensor (register it first)\n",
+               device_id != NULL ? device_id : "");
+        fflush(stdout);
+        return;
+    }
+    printf("\n[BLE] Injecting synthetic test telemetry: Dev='%s', Temp=%.2f C", device_id, temp);
+    if (has_hum) printf(", Hum=%.2f %%", hum);
+    printf("\n");
+    fflush(stdout);
+    deliver_registered(device_id, "injected", 0, temp, has_hum, hum, true);
+}
+
+/* Offline checker, runs once per second from ble_scan_task. */
+static void check_offline_sensors(void)
+{
+    char ids[8][SENSOR_ID_LEN];
+    int n = sensor_registry_poll_offline(ids, 8);
+    for (int i = 0; i < n; i++) {
+        printf("[BLE] sensor %s OFFLINE\n", ids[i]);
+        fflush(stdout);
+        ESP_LOGW(TAG, "Sensor '%s' OFFLINE (no packet for > 60 s)", ids[i]);
+
+        lock_devices();
+        ble_stat_t *st = stat_get_locked(ids[i]);
+        if (st != NULL) st->offline = true;
+        unlock_devices();
+
+        device_alert_t *alert = (device_alert_t *)calloc(1, sizeof(device_alert_t));
+        if (alert != NULL) {
+            strncpy(alert->device_id, ids[i], sizeof(alert->device_id) - 1);
+            alert->alert_type = ALERT_SENSOR_OFFLINE;
+            alert->monotonic_time_us = esp_timer_get_time();
+            alert->timestamp = (uint32_t)time(NULL);
+            event_bus_post(EVT_DEVICE_OFFLINE_ALERT, alert, sizeof(device_alert_t), false);
+        }
+    }
+}
+
 static void ble_scan_task(void *pvParameters)
 {
     ESP_LOGI(TAG, "BLE Scan & Worker Task started on Core %d (Prio %d)",
              xPortGetCoreID(), (int)uxTaskPriorityGet(NULL));
 
     while (1) {
-        // 1. Report heartbeat to Supervisor to prevent watchdog timeout
         supervisor_report_heartbeat(TASK_HEARTBEAT_BLE);
 
-        // 2. Keep GAP discovery procedure running once NimBLE host is synced
         if (s_nimble_synced && s_scanning_enabled && !s_scan_active) {
             ble_gap_start_disc();
         }
+
+        check_offline_sensors();
 
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
@@ -181,6 +424,7 @@ static int parse_advertisement_data(const struct ble_gap_disc_desc *disc)
     float temp_val = 0.0f;
     float hum_val = 0.0f;
     bool has_hum = false;
+    const char *format = "unknown";
 
     // A. Parse 16-bit Service Data (UUID 0x181A Environmental Sensing or 0xFCD2 BTHome)
     if (fields.svc_data_uuid16 != NULL && fields.svc_data_uuid16_len >= 2) {
@@ -191,6 +435,7 @@ static int parse_advertisement_data(const struct ble_gap_disc_desc *disc)
             int16_t raw_t = (int16_t)(fields.svc_data_uuid16[2] | (fields.svc_data_uuid16[3] << 8));
             temp_val = raw_t * 0.01f;
             found_telemetry = true;
+            format = "env_sensing";
 
             if (fields.svc_data_uuid16_len >= 6) {
                 uint16_t raw_h = (uint16_t)(fields.svc_data_uuid16[4] | (fields.svc_data_uuid16[5] << 8));
@@ -199,6 +444,7 @@ static int parse_advertisement_data(const struct ble_gap_disc_desc *disc)
             }
         } else if (uuid16 == 0xFCD2 && fields.svc_data_uuid16_len >= 3) {
             // BTHome V2 format (UUID 0xFCD2)
+            format = "bthome";
             int idx = 3;
             while (idx < fields.svc_data_uuid16_len) {
                 uint8_t obj_id = fields.svc_data_uuid16[idx++];
@@ -231,6 +477,7 @@ static int parse_advertisement_data(const struct ble_gap_disc_desc *disc)
         if (p) {
             temp_val = strtof(p + 5, NULL);
             found_telemetry = true;
+            format = "mfg_text";
         }
     }
 
@@ -238,56 +485,7 @@ static int parse_advertisement_data(const struct ble_gap_disc_desc *disc)
         return 0;
     }
 
-    lock_devices();
-    ble_device_entry_t *entry = find_or_add_device_locked(mac_str, name_str);
-    if (entry == NULL) {
-        unlock_devices();
-        return 0;
-    }
-
-    TickType_t now = xTaskGetTickCount();
-    // Rate limit: Max 1 event per 2 seconds per device unless temp or humidity changes significantly
-    bool sig_change = (fabsf(temp_val - entry->last_value) >= 0.2f) ||
-                      (has_hum && fabsf(hum_val - entry->last_humidity) >= 0.5f);
-    if ((now - entry->last_seen_tick < pdMS_TO_TICKS(2000)) && !sig_change) {
-        entry->packet_count++;
-        unlock_devices();
-        return 0;
-    }
-
-    entry->last_seen_tick = now;
-    entry->last_value = temp_val;
-    if (has_hum) {
-        entry->last_humidity = hum_val;
-    }
-    entry->packet_count++;
-    char dev_id_buf[32];
-    strncpy(dev_id_buf, entry->device_id, sizeof(dev_id_buf) - 1);
-    dev_id_buf[sizeof(dev_id_buf) - 1] = '\0';
-    unlock_devices();
-
-    if (has_hum) {
-        printf("\n[BLE] Discovered sensor '%s' (MAC: %s, RSSI: %d dBm) -> Temp=%.2f C, Hum=%.2f %%\n",
-               dev_id_buf, mac_str, disc->rssi, temp_val, hum_val);
-    } else {
-        printf("\n[BLE] Discovered sensor '%s' (MAC: %s, RSSI: %d dBm) -> Temp=%.2f C\n",
-               dev_id_buf, mac_str, disc->rssi, temp_val);
-    }
-    fflush(stdout);
-
-    // Post to Event Bus (Rule Engine & Display & SD Logger)
-    sensor_telemetry_t *telem = (sensor_telemetry_t *)malloc(sizeof(sensor_telemetry_t));
-    if (telem != NULL) {
-        memset(telem, 0, sizeof(sensor_telemetry_t));
-        strncpy(telem->device_id, dev_id_buf, sizeof(telem->device_id) - 1);
-        telem->device_id[sizeof(telem->device_id) - 1] = '\0';
-        telem->value = temp_val;
-        telem->humidity = has_hum ? hum_val : 60.0f;
-        telem->valid = true;
-        telem->timestamp = (uint32_t)time(NULL);
-        event_bus_post(EVT_BLE_DEVICE_DATA, telem, sizeof(sensor_telemetry_t), false);
-    }
-
+    handle_advertisement(mac_str, name_str, disc->rssi, temp_val, has_hum, hum_val, format);
     return 1;
 }
 
@@ -378,26 +576,26 @@ void ble_adapter_init(void)
         s_device_mutex = xSemaphoreCreateMutex();
     }
 
-    // Default known sensor mapping (aligned with Board 2 Static Random MAC)
-    ble_adapter_register_device("sensor_temp_01", "FA:BB:CC:11:22:33");
-    ble_adapter_register_device("sensor_hum_01",  "FA:BB:CC:44:55:66");
+    /* Persisted registered list first, before any scan can start. Empty if nothing stored. */
+    bool loaded = sensor_registry_load();
+    ESP_LOGI(TAG, "Sensor registry loaded (%s): %d registered sensor(s)",
+             loaded ? "from storage" : "empty", sensor_registry_count());
 
     // Initialize NimBLE host stack
     esp_err_t ret = nimble_port_init();
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to initialize nimble port: %d", ret);
-        return;
+        ESP_LOGE(TAG, "Failed to initialize nimble port: %d (offline checker still runs)", ret);
+    } else {
+        ble_hs_cfg.reset_cb = ble_on_reset;
+        ble_hs_cfg.sync_cb = ble_on_sync;
+
+        ble_svc_gap_device_name_set("SmartClockGateway");
+
+        // Start NimBLE Host Task
+        nimble_port_freertos_init(ble_host_task);
     }
 
-    ble_hs_cfg.reset_cb = ble_on_reset;
-    ble_hs_cfg.sync_cb = ble_on_sync;
-
-    ble_svc_gap_device_name_set("SmartClockGateway");
-
-    // Start NimBLE Host Task
-    nimble_port_freertos_init(ble_host_task);
-
-    // Start BLE Scan & Worker task on Core 0, priority 5
+    // Start BLE Scan & Worker task (1 s: scan keep-alive, offline checker) on Core 0, priority 5
     xTaskCreatePinnedToCore(ble_scan_task,
                            "ble_scan_task",
                            5120,
@@ -406,7 +604,7 @@ void ble_adapter_init(void)
                            &s_ble_scan_task_handle,
                            0);
 
-    ESP_LOGI(TAG, "BLE Adapter initialized successfully with NimBLE stack");
+    ESP_LOGI(TAG, "BLE Adapter initialized with NimBLE stack");
 }
 
 bool ble_adapter_is_scanning(void)
@@ -451,210 +649,121 @@ void ble_adapter_resume_scan(void)
     }
 }
 
-void ble_adapter_print_status(void)
-{
-    lock_devices();
-    printf("\n=== BLE ADAPTER STATUS ===\n");
-    printf("Scanner state: %s\n", s_scan_active ? "RUNNING" : "STOPPED");
-    printf("Known/Discovered devices (%d/%d):\n", s_device_count, BLE_MAX_DEVICES);
-    printf(" %-4s | %-16s | %-18s | %-8s | %-7s | %s\n",
-           "No.", "Device ID", "MAC Address", "Last Val", "Packets", "Type");
-    printf("------+------------------+--------------------+----------+---------+-----------\n");
-
-    for (int i = 0; i < s_device_count; i++) {
-        ble_device_entry_t *d = &s_devices[i];
-        printf(" %-4d | %-16s | %-18s | %-8.2f | %-7lu | %s\n",
-               i + 1,
-               d->device_id,
-               d->mac_address[0] ? d->mac_address : "Unknown",
-               d->last_value,
-               (unsigned long)d->packet_count,
-               d->registered ? "Configured" : "Discovered");
-    }
-    printf("==========================\n\n");
-    unlock_devices();
-}
-
-void ble_adapter_inject_test_packet(const char *device_id, float temp, float hum)
-{
-    const char *dev = (device_id != NULL && device_id[0] != '\0') ? device_id : "sensor_temp_01";
-    float actual_hum = (hum > 0.0f) ? hum : 60.0f;
-    printf("\n[BLE] Injecting synthetic test telemetry: Dev='%s', Temp=%.2f C, Hum=%.2f %%\n", dev, temp, actual_hum);
-    fflush(stdout);
-
-    sensor_telemetry_t *telem = (sensor_telemetry_t *)malloc(sizeof(sensor_telemetry_t));
-    if (telem != NULL) {
-        memset(telem, 0, sizeof(sensor_telemetry_t));
-        strncpy(telem->device_id, dev, sizeof(telem->device_id) - 1);
-        telem->device_id[sizeof(telem->device_id) - 1] = '\0';
-        telem->temperature = temp;
-        telem->humidity = actual_hum;
-        telem->valid = true;
-        telem->timestamp = (uint32_t)time(NULL);
-        event_bus_post(EVT_BLE_DEVICE_DATA, telem, sizeof(sensor_telemetry_t), false);
-    }
-}
-
-static bool is_builtin_ble_sensor(const char *device_id)
-{
-    if (device_id == NULL) return false;
-    return (strcmp(device_id, "sensor_temp_01") == 0 ||
-            strcmp(device_id, "sensor_hum_01") == 0);
-}
-
-static bool json_array_has_device_id(const cJSON *devices_arr, int count, const char *device_id)
-{
-    for (int i = 0; i < count; i++) {
-        const cJSON *item = cJSON_GetArrayItem(devices_arr, i);
-        if (!item || !cJSON_IsObject(item)) continue;
-        const cJSON *dev_id = cJSON_GetObjectItem(item, "device_id");
-        if (!dev_id) dev_id = cJSON_GetObjectItem(item, "id");
-        if (dev_id && cJSON_IsString(dev_id) && strcmp(dev_id->valuestring, device_id) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
+/* ------------------------------------------------------------------------- */
+/* JSON views / status                                                        */
+/* ------------------------------------------------------------------------- */
 
 cJSON *ble_adapter_get_devices_json(void)
 {
-    cJSON *arr = cJSON_CreateArray();
-    if (arr == NULL) {
-        return NULL;
-    }
+    cJSON *out = cJSON_CreateArray();
+    if (out == NULL) return NULL;
 
-    lock_devices();
-    for (int i = 0; i < s_device_count; i++) {
-        const ble_device_entry_t *d = &s_devices[i];
-        cJSON *obj = cJSON_CreateObject();
-        if (obj == NULL) {
-            continue;
-        }
-        cJSON_AddStringToObject(obj, "device_id", d->device_id);
-        cJSON_AddStringToObject(obj, "mac_address", d->mac_address);
-        cJSON_AddNumberToObject(obj, "last_value", isfinite(d->last_value) ? (double)d->last_value : 0.0);
-        cJSON_AddNumberToObject(obj, "last_humidity", isfinite(d->last_humidity) ? (double)d->last_humidity : 0.0);
-        cJSON_AddNumberToObject(obj, "packet_count", (double)d->packet_count);
-        cJSON_AddBoolToObject(obj, "registered", d->registered);
-        cJSON_AddItemToArray(arr, obj);
-    }
-    unlock_devices();
+    /* The registry persists {device_id, mac_address, origin} on every change; that is the
+     * source for the registered list (it has no iterator). Runtime stats are merged in. */
+    char *txt = storage_load(STORAGE_NAME_DEVICES, NULL, 0);
+    if (txt == NULL) return out;
+    cJSON *root = cJSON_Parse(txt);
+    free(txt);
+    if (root == NULL) return out;
+    const cJSON *arr = cJSON_IsObject(root) ? cJSON_GetObjectItemCaseSensitive(root, "devices") : root;
 
-    return arr;
-}
-
-void ble_adapter_sync_devices_from_json(const cJSON *devices_arr)
-{
-    if (devices_arr == NULL || !cJSON_IsArray(devices_arr)) {
-        return;
-    }
-
-    int count = cJSON_GetArraySize(devices_arr);
-    if (count <= 0) {
-        ESP_LOGI(TAG, "[CLOUD SYNC] Empty BLE sensor array received; preserving existing devices");
-        return;
-    }
-
-    int valid_incoming = 0;
-    for (int i = 0; i < count; i++) {
-        const cJSON *item = cJSON_GetArrayItem(devices_arr, i);
-        if (!item || !cJSON_IsObject(item)) continue;
-        const cJSON *dev_id = cJSON_GetObjectItem(item, "device_id");
-        if (!dev_id) dev_id = cJSON_GetObjectItem(item, "id");
-        if (dev_id && cJSON_IsString(dev_id) && dev_id->valuestring[0] != '\0') {
-            valid_incoming++;
-        }
-    }
-    if (valid_incoming == 0) {
-        return;
-    }
-
-    int synced = 0;
-    int pruned = 0;
-
-    lock_devices();
-
-    // 1. Prune previously-registered entries absent from devices_arr (never prune built-in defaults)
-    int write_idx = 0;
-    for (int i = 0; i < s_device_count; i++) {
-        if (s_devices[i].registered &&
-            !is_builtin_ble_sensor(s_devices[i].device_id) &&
-            !json_array_has_device_id(devices_arr, count, s_devices[i].device_id)) {
-            ESP_LOGI(TAG, "[CLOUD SYNC] Pruned removed BLE sensor '%s' (MAC: %s)",
-                     s_devices[i].device_id, s_devices[i].mac_address);
-            pruned++;
-            continue;
-        }
-        if (write_idx != i) {
-            s_devices[write_idx] = s_devices[i];
-        }
-        write_idx++;
-    }
-    s_device_count = write_idx;
-
-    // 2. Update existing entries (preserving MAC if incoming MAC is empty + runtime stats) or add new ones
-    for (int i = 0; i < count; i++) {
-        const cJSON *item = cJSON_GetArrayItem(devices_arr, i);
-        if (!item || !cJSON_IsObject(item)) continue;
-        const cJSON *dev_id = cJSON_GetObjectItem(item, "device_id");
-        if (!dev_id) dev_id = cJSON_GetObjectItem(item, "id");
-        const cJSON *mac = cJSON_GetObjectItem(item, "mac_address");
-        if (!mac) mac = cJSON_GetObjectItem(item, "mac");
-
-        if (!dev_id || !cJSON_IsString(dev_id) || dev_id->valuestring[0] == '\0') {
-            continue;
-        }
-
-        const char *id_str = dev_id->valuestring;
-        const char *mac_str = (mac && cJSON_IsString(mac) && mac->valuestring[0] != '\0')
-                              ? mac->valuestring : NULL;
-
-        bool found = false;
-        for (int j = 0; j < s_device_count; j++) {
-            if (strcmp(s_devices[j].device_id, id_str) == 0) {
-                if (mac_str != NULL) {
-                    strncpy(s_devices[j].mac_address, mac_str, sizeof(s_devices[j].mac_address) - 1);
-                    s_devices[j].mac_address[sizeof(s_devices[j].mac_address) - 1] = '\0';
-                }
-                s_devices[j].registered = true;
-                found = true;
-                break;
-            }
-        }
-
-        if (!found && mac_str != NULL) {
-            for (int j = 0; j < s_device_count; j++) {
-                if (!s_devices[j].registered &&
-                    s_devices[j].mac_address[0] != '\0' &&
-                    strcasecmp(s_devices[j].mac_address, mac_str) == 0) {
-                    strncpy(s_devices[j].device_id, id_str, sizeof(s_devices[j].device_id) - 1);
-                    s_devices[j].device_id[sizeof(s_devices[j].device_id) - 1] = '\0';
-                    s_devices[j].registered = true;
-                    found = true;
+    const cJSON *it;
+    if (cJSON_IsArray(arr)) {
+        cJSON_ArrayForEach(it, arr) {
+            const cJSON *id = cJSON_GetObjectItemCaseSensitive(it, "device_id");
+            const cJSON *mac = cJSON_GetObjectItemCaseSensitive(it, "mac_address");
+            const cJSON *org = cJSON_GetObjectItemCaseSensitive(it, "origin");
+            if (!cJSON_IsString(id) || !sensor_registry_is_registered(id->valuestring)) continue;
+            cJSON *o = cJSON_CreateObject();
+            if (o == NULL) continue;
+            float lv = 0, lh = 0; uint32_t pc = 0; bool offline = false, hh = false;
+            lock_devices();
+            for (int i = 0; i < BLE_MAX_DEVICES; i++) {
+                if (s_stats[i].used && strcmp(s_stats[i].device_id, id->valuestring) == 0) {
+                    lv = s_stats[i].last_value; lh = s_stats[i].last_humidity; hh = s_stats[i].has_humidity;
+                    pc = s_stats[i].packet_count; offline = s_stats[i].offline;
                     break;
                 }
             }
-        }
-
-        if (!found) {
-            if (s_device_count < BLE_MAX_DEVICES) {
-                ble_device_entry_t *entry = &s_devices[s_device_count++];
-                memset(entry, 0, sizeof(ble_device_entry_t));
-                strncpy(entry->device_id, id_str, sizeof(entry->device_id) - 1);
-                entry->device_id[sizeof(entry->device_id) - 1] = '\0';
-                if (mac_str != NULL) {
-                    strncpy(entry->mac_address, mac_str, sizeof(entry->mac_address) - 1);
-                    entry->mac_address[sizeof(entry->mac_address) - 1] = '\0';
-                }
-                entry->registered = true;
+            unlock_devices();
+            cJSON_AddStringToObject(o, "device_id", id->valuestring);
+            cJSON_AddStringToObject(o, "mac_address", cJSON_IsString(mac) ? mac->valuestring : "");
+            cJSON_AddStringToObject(o, "origin", (cJSON_IsString(org) && strcmp(org->valuestring, "cloud") == 0) ? "cloud" : "local");
+            cJSON_AddNumberToObject(o, "last_value", isfinite(lv) ? (double)lv : 0.0);
+            if (hh && isfinite(lh)) {
+                cJSON_AddNumberToObject(o, "last_humidity", (double)lh);
             } else {
-                ESP_LOGW(TAG, "BLE device table full (max %d), skipping '%s'", BLE_MAX_DEVICES, id_str);
-                continue;
+                cJSON_AddNullToObject(o, "last_humidity");   /* never report a fake humidity */
             }
+            cJSON_AddNumberToObject(o, "packet_count", (double)pc);
+            cJSON_AddBoolToObject(o, "online", !offline);
+            cJSON_AddBoolToObject(o, "registered", true);
+            cJSON_AddItemToArray(out, o);
         }
-        synced++;
     }
+    cJSON_Delete(root);
+    return out;
+}
 
-    unlock_devices();
-    ESP_LOGI(TAG, "[CLOUD SYNC] Synchronized %d BLE sensor(s) from JSON (pruned %d)", synced, pruned);
+cJSON *ble_adapter_get_discovered_json(void)
+{
+    return sensor_registry_discovered_json();
+}
+
+void ble_adapter_print_status(void)
+{
+    printf("\n=== BLE ADAPTER STATUS ===\n");
+    printf("Scanner state: %s\n", s_scan_active ? "RUNNING" : "STOPPED");
+
+    cJSON *reg = ble_adapter_get_devices_json();
+    int nreg = reg ? cJSON_GetArraySize(reg) : 0;
+    printf("Registered sensors (%d/%d):\n", nreg, SENSOR_REGISTRY_MAX);
+    printf(" %-4s | %-16s | %-18s | %-6s | %-6s | %-8s | %-7s | %s\n",
+           "No.", "Device ID", "MAC Address", "Origin", "State", "Last Val", "Packets", "Last Hum");
+    printf("------+------------------+--------------------+--------+--------+----------+---------+---------\n");
+    for (int i = 0; i < nreg; i++) {
+        const cJSON *o = cJSON_GetArrayItem(reg, i);
+        const cJSON *id = cJSON_GetObjectItem(o, "device_id");
+        const cJSON *mac = cJSON_GetObjectItem(o, "mac_address");
+        const cJSON *org = cJSON_GetObjectItem(o, "origin");
+        const cJSON *on = cJSON_GetObjectItem(o, "online");
+        const cJSON *lv = cJSON_GetObjectItem(o, "last_value");
+        const cJSON *lh = cJSON_GetObjectItem(o, "last_humidity");
+        const cJSON *pc = cJSON_GetObjectItem(o, "packet_count");
+        char tbuf[16], hbuf[16];
+        if (cJSON_IsNumber(lv) && pc && pc->valuedouble > 0) snprintf(tbuf, sizeof(tbuf), "%.2f", lv->valuedouble);
+        else snprintf(tbuf, sizeof(tbuf), "--");
+        if (cJSON_IsNumber(lh)) snprintf(hbuf, sizeof(hbuf), "%.2f", lh->valuedouble);
+        else snprintf(hbuf, sizeof(hbuf), "--");
+        printf(" %-4d | %-16s | %-18s | %-6s | %-6s | %-8s | %-7lu | %s\n",
+               i + 1,
+               id ? id->valuestring : "?",
+               (mac && mac->valuestring[0]) ? mac->valuestring : "Unbound",
+               org ? org->valuestring : "?",
+               cJSON_IsTrue(on) ? "ONLINE" : "OFFLINE",
+               tbuf,
+               (unsigned long)(pc ? pc->valuedouble : 0),
+               hbuf);
+    }
+    cJSON_Delete(reg);
+
+    cJSON *disc = ble_adapter_get_discovered_json();
+    int nd = disc ? cJSON_GetArraySize(disc) : 0;
+    printf("\nDiscovered (unregistered) advertisers (%d/%d):\n", nd, SENSOR_DISCOVERED_MAX);
+    printf(" %-4s | %-18s | %-16s | %-6s | %-8s | %s\n", "No.", "MAC Address", "Name", "RSSI", "Temp", "Hum");
+    printf("------+--------------------+------------------+--------+----------+---------\n");
+    for (int i = 0; i < nd; i++) {
+        const cJSON *o = cJSON_GetArrayItem(disc, i);
+        const cJSON *mac = cJSON_GetObjectItem(o, "mac_address");
+        const cJSON *name = cJSON_GetObjectItem(o, "name");
+        const cJSON *rssi = cJSON_GetObjectItem(o, "rssi");
+        const cJSON *t = cJSON_GetObjectItem(o, "temperature");
+        const cJSON *h = cJSON_GetObjectItem(o, "humidity");
+        printf(" %-4d | %-18s | %-16s | %-6d | %-8.2f | ", i + 1,
+               mac ? mac->valuestring : "?", name ? name->valuestring : "",
+               rssi ? (int)rssi->valuedouble : 0, t ? t->valuedouble : 0.0);
+        if (cJSON_IsNumber(h)) printf("%.2f\n", h->valuedouble); else printf("-\n");
+    }
+    cJSON_Delete(disc);
+    printf("==========================\n\n");
 }

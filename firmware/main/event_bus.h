@@ -58,7 +58,8 @@ typedef struct {
         float temperature;  // Nhiệt độ (°C)
         float value;        // Giá trị đo (tương thích ngược)
     };
-    float    humidity;      // Độ ẩm (%RH)
+    float    humidity;      // Độ ẩm (%RH); chỉ hợp lệ khi has_humidity == true
+    bool     has_humidity;  // true nếu gói tin thực sự mang độ ẩm (không có giá trị thay thế)
     float    battery_pct;   // Mức pin (0 - 100%)
     bool     valid;         // false -> rule engine PHẢI áp dụng safe-default
     uint32_t timestamp;     // Thời gian đọc (UNIX epoch từ RTC)

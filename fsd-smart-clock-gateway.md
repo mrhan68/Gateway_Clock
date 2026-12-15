@@ -1,9 +1,9 @@
 # Functional Specification Document (FSD)
 # Smart Clock as Edge IoT Gateway
 
-**Phiên bản:** 1.2 (trạng thái cập nhật theo firmware 2.2.0 — Đợt 2; nội dung yêu cầu giữ như 1.1 trừ SUP-03 timeout 10 s, WP-07 tên hàm gộp)  
+**Phiên bản:** 1.3 (mô hình cảm biến — Đợt 3, mục tiêu firmware 2.3.0; trạng thái code vẫn theo firmware 2.2.1 cho tới khi 2.3.0 được flash và kiểm; xem "Thay đổi v1.3" ở §0)  
 **Ngày tạo:** 2026-08-14  
-**Sửa đổi:** 2026-12-13 — đối soát toàn bộ với code, xem `report/Doi_Soat_FSD_Code.md`  
+**Sửa đổi:** 2026-12-13 — đối soát toàn bộ với code, xem `report/Doi_Soat_FSD_Code.md`; 2026-12-14 — v1.3 mô hình cảm biến (Đợt 3)  
 **Dự án:** Xây dựng đồng hồ thông minh tích hợp Edge IoT Gateway và hệ thống điều khiển tự động hóa  
 
 ---
@@ -37,6 +37,24 @@ FSD v1.0 được viết trước code và không được kiểm chứng lại;
 | Q7 | Mất cảm biến → máy hút ẩm (relay 3) TẮT |
 | Q8 | Giữ BOOT 5 s = **reset xưởng** (WP-07). Đổi Wi-Fi không cần reset: một chân riêng **GPIO 7** mở SoftAP (WP-11) |
 | Q9 | Relay **chưa lắp**: mọi việc phần cứng/kiểm thử trên tải của §4.10 **treo**, làm sau (Đợt R) |
+| Q10 | Mô hình cảm biến (v1.3): chỉ cảm biến **đã đăng ký** mới điều khiển rule/relay. Đăng ký luôn là hành động chủ động của người dùng, ở ba nơi: web cloud, web local của gateway, CLI `ble reg` |
+| Q11 | Danh sách "phát hiện" của backend chỉ ở RAM, TTL 10 phút, tối đa 32 mục mỗi gateway, không có bảng DB |
+| Q12 | Ngưỡng mất cảm biến: 60 s cho từng cảm biến |
+
+### Thay đổi v1.3 (2026-12-14) — Đợt 3, mô hình cảm biến
+
+Nguồn: `report/Ke_Hoach_Dieu_Chinh.md` mục "Đợt 3". Mọi yêu cầu mới/đổi dưới đây mang nhãn `[deviation]` kèm "mục tiêu fw 2.3.0" cho tới khi code được viết, build, flash và kiểm; **không** có mục nào được ghi `[implemented]` chỉ vì đã có trong FSD.
+
+| # | Thay đổi | Mục |
+|---|---|---|
+| 1 | Cảm biến không đo độ ẩm: `has_humidity=false`, không có giá trị thay thế (không còn 60 %) | BA-05, FR-BLE-01 |
+| 2 | Rule có trường `metric` (`temperature` \| `humidity`) bắt buộc; rule cũ được suy ra `metric` **một lần** lúc nạp | RE-02, FR-RULE-03, FR-RULE-08, CS-01, §7.2 |
+| 3 | Luồng discovery → register: topic mới `config/devices` (cloud → GW, retained) và `ble/discovered` (GW → cloud); đăng ký qua cloud, web local, CLI; ngữ nghĩa origin `local`/`cloud` | BA-01, BA-02, BA-11, BA-12, §4.6.4, §9.2, UC-02 |
+| 4 | Danh sách discovered của backend: RAM, TTL 10 phút, tối đa 32 mục; endpoint `GET .../devices/discovered` | BE-09, BE-18, BE-19, §8.3 |
+| 5 | Phát hiện mất cảm biến 60 s theo từng cảm biến, sự kiện `EVT_DEVICE_OFFLINE_ALERT` có nguồn phát; phản ứng của rule (RE-08) | BA-04, RE-08, FR-BLE-03, FR-RULE-05 |
+| 6 | Bảng topic và ST-07 nhất quán với topic `config/devices` | §4.6.4, ST-07 |
+| 7 | Không còn cảm biến cài cứng; danh sách chỉ từ storage | BA-10 |
+| 8 | **Ngoài phạm vi v1.3, giữ `[deferred]` (Đợt R, relay chưa lắp):** chặn phía relay (RC-07, RC-08, RC-09, timeout sưởi theo cảm biến), chống rung/lockout trong `relay_controller.c`. RE-07 (lockout 300 s phía rule) là hành vi sẵn có và giữ nguyên | §4.10 |
 
 ---
 
@@ -257,10 +275,10 @@ Smart Clock không phải là một IoT device đơn lẻ, mà là một **Gatew
 | S01 | MQTT over TLS | Gateway |
 | S02 | Authentication (JWT/API Key) | Backend + Web App |
 | S03 | OTA firmware qua web local (cloud OTA: `[deferred]`) + rollback | Gateway |
-| S04 | BLE discovery: cảm biến lạ hiện trên web để người dùng thêm (Mijia/Tuya: `[deferred]`) | Gateway + Backend |
+| S04 | BLE discovery: cảm biến lạ hiện trên web cloud và web local để người dùng thêm (topic `ble/discovered`, §4.5 BA-02/BA-11; Mijia/Tuya: `[deferred]`) | Gateway + Backend |
 | S05 | Event logging + xem lịch sử trên Web | Backend + Web App |
 | S06 | Luân phiên nhiều màn hình OLED | Gateway |
-| **S07** | **Đăng ký cảm biến BLE qua CLI & Web — là hành động chủ động của người dùng, lưu bền (BA-01)** | **Gateway** |
+| **S07** | **Đăng ký cảm biến BLE qua CLI, web local & web cloud — là hành động chủ động của người dùng, lưu bền (BA-01, BA-11, BA-12)** | **Gateway** |
 | **S08 → Must** | **Phát hiện mất cảm biến theo từng cảm biến + cảnh báo OLED/buzzer (điều kiện an toàn máy sưởi, BA-04)** | **Gateway** |
 
 #### Could Have (có thể có)
@@ -472,9 +490,9 @@ BaseType_t event_bus_post(gateway_event_code_t code, void *data,
 | `EVT_WIFI_CREDENTIALS_RECEIVED` | web_server | display | |
 | `EVT_WIFI_CONNECTED` | wifi_provisioning | display, mqtt_adapter, rtc | |
 | `EVT_WIFI_LOST` | wifi_provisioning | mqtt_adapter | |
-| `EVT_BLE_DEVICE_DATA` | ble_adapter | display, relay_controller, rule_engine, sd_logger, uplink | Chỉ cảm biến đã đăng ký (§4.5 BA-02) `[deviation]` |
-| `EVT_DEVICE_OFFLINE_ALERT` | **ble_adapter** (BA-04) | relay_controller, rule_engine | `[deviation]` — **hiện không có producer**; handler không bao giờ chạy |
-| `EVT_DEVICE_ONLINE` *(mới)* | ble_adapter (BA-04) | relay_controller, display | `[deviation]` |
+| `EVT_BLE_DEVICE_DATA` | ble_adapter | display, relay_controller, rule_engine, sd_logger, uplink | Chỉ cảm biến đã đăng ký (§4.5 BA-02); mang `has_humidity` (BA-05). `[deviation]` — mục tiêu fw 2.3.0 |
+| `EVT_DEVICE_OFFLINE_ALERT` | **ble_adapter** (BA-04) | relay_controller, rule_engine | `[deviation]` — **hiện (fw 2.2.1) không có producer**; handler không bao giờ chạy. Producer: mục tiêu fw 2.3.0 |
+| `EVT_DEVICE_ONLINE` *(mới)* | ble_adapter (BA-04) | relay_controller, display | `[deviation]` — mục tiêu fw 2.3.0 |
 | `EVT_SD_STATUS_CHANGED` | sd_logger | — | |
 | `EVT_MQTT_CONNECTED` | mqtt_adapter | scheduler, sd_logger | |
 | `EVT_MQTT_DISCONNECTED` | mqtt_adapter | — | |
@@ -740,8 +758,9 @@ Lưu cấu hình cục bộ (lịch, rule, danh sách cảm biến) trên phân 
 **ST-06 — Ghi flash không chạy trong dispatcher hay task MQTT.** Cấu hình từ cloud được chuyển vào hàng đợi của một task lưu trữ (Core 1, prio 3, hàng đợi 4 mục); task này parse, kiểm tra, ghi (ST-02), rồi post `EVT_CONFIG_UPDATED_FROM_CLOUD` kèm cờ `CONFIG_TYPE_SCHEDULE|RULES|DEVICES`.
 - `[deviation]` — hiện parse + ghi trong task MQTT; đối soát 4.3.3, Đợt 3
 
-**ST-07 — Một topic cấu hình gộp.** Cloud gửi một bản tin retained `gateway/{id}/config/schedule` chứa `{schedules, rules, timezone, ble_sensors}`. Task lưu trữ tách và ghi từng file.
-- `[implemented]` (gộp) — đối soát 4.3.4
+**ST-07 — Topic cấu hình: một bản gộp cho lịch/rule, một topic riêng cho danh sách cảm biến.** Cloud gửi bản tin retained `gateway/{id}/config/schedule` chứa `{schedules, rules, timezone, ble_sensors}`; task lưu trữ tách và ghi từng file. Từ v1.3, danh sách cảm biến BLE đã đăng ký còn được gửi trên topic retained riêng `gateway/{id}/config/devices` (QoS 1, `{"devices":[{"device_id","mac_address"}],"updated_at"}`, §9.2) và firmware áp qua `sensor_registry_apply_cloud_list` (BA-11). `ble_sensors` trong `config/schedule` được backend giữ nguyên để tương thích gateway fw ≤ 2.2.1 cho tới khi board được flash 2.3.0; firmware 2.3.0 lấy danh sách cảm biến từ `config/devices`. Mỗi topic `config/*` có đúng một nguồn ghi (backend); gateway không bao giờ ghi vào chúng (MA-06b).
+- Lý do: danh sách cảm biến đổi theo hành động đăng ký của người dùng, không theo lịch/rule; tách topic để thêm/xoá cảm biến không phải gửi lại toàn bộ cấu hình, và để factory reset xoá riêng retained của danh sách (BE-19).
+- `[implemented]` cho bản gộp `config/schedule` (đối soát 4.3.4); topic `config/devices`: `[deviation]` — mục tiêu fw 2.3.0 (Đợt 3) · contract: FR-BLE-06, FR-BE-04
 
 **ST-09 — Cấu hình chỉ có một nơi lưu: SPIFFS.** Rule và lịch không được đọc/ghi trên thẻ SD.
 - Hiện trạng: `scheduler.c:307–395` và `rule_engine.c:265–408` ghi **cả** `/sdcard/{schedule,rules}.json` và `/spiffs/…`, và khi nạp thì **ưu tiên bản trên SD**. Hai bản có thể lệch nhau (thẻ rút ra cắm lại, thẻ từ máy khác); bản trên thẻ đè bản trong flash lúc boot; ai cầm thẻ có thể chèn rule bật sưởi.
@@ -925,26 +944,27 @@ Quét thụ động liên tục các gói quảng bá BLE của cảm biến nhi
 
 #### 4.5.3 Chức năng
 
-**BA-01 — Danh sách cảm biến đã đăng ký lưu bền.** Danh sách (tối đa `BLE_MAX_DEVICES = 16`, mỗi mục: `device_id`, `mac`, `name`, `metrics`) được lưu vào `/spiffs/devices.a|.b` theo cơ chế A/B + CRC (§4.3), nạp lại lúc boot **trước** khi bắt đầu quét. Mọi thay đổi (CLI `ble reg`, cloud `config/schedule`, web local) đều ghi file.
+**BA-01 — Danh sách cảm biến đã đăng ký lưu bền.** Danh sách (tối đa 16 mục — `SENSOR_REGISTRY_MAX`; mỗi mục: `device_id` ≤ 31 ký tự, `mac` (có thể rỗng), `origin` ∈ {`local`, `cloud`}) do module thuần logic `sensor_registry` (`sensor_registry.c/.h`, biên dịch được trong `test/host`) nắm giữ và được lưu vào `/spiffs/devices.a|.b` theo cơ chế A/B + CRC (§4.3, tên storage `devices`), nạp lại lúc boot **trước** khi bắt đầu quét. Mọi thay đổi (CLI `ble reg`, cloud `config/devices`, web local, lần gán MAC đầu tiên theo BA-03) đều ghi file. Từ chối: `device_id` rỗng hoặc > 31 ký tự, MAC sai định dạng, MAC đã thuộc `device_id` khác, mục thứ 17. `origin` được lưu và còn nguyên sau reboot (BA-11). Factory reset (WP-07) vẫn xoá file này.
 - Lý do: hiện danh sách chỉ ở RAM; reboot lúc mất mạng → không còn cảm biến đăng ký cho tới khi cloud gửi lại. Khi bật BA-02 mà chưa có BA-01, rule sẽ ngừng chạy sau mỗi lần reboot offline.
 - **Phải hoàn thành trước BA-02.**
-- `[deviation]` — đối soát 4.3.5, 4.12.6, Đợt 3
+- `[deviation]` — đối soát 4.3.5, 4.12.6, Đợt 3; mục tiêu fw 2.3.0 · contract: FR-BLE-04, FR-BLE-06
 
-**BA-02 — Chỉ cảm biến đã đăng ký được phát số đo.** Gói từ MAC không có trong danh sách đã đăng ký **không** sinh `EVT_BLE_DEVICE_DATA`. Nó chỉ được ghi vào bảng `discovered` trong RAM (tối đa 16 mục, cũ nhất bị đẩy ra; mỗi mục: `mac`, `name`, định dạng, số đo cuối, RSSI, `last_seen`) và được báo lên cloud (§9) để người dùng chủ động đăng ký.
+**BA-02 — Chỉ cảm biến đã đăng ký được phát số đo.** Gói từ MAC không có trong danh sách đã đăng ký **không** sinh `EVT_BLE_DEVICE_DATA`. Nó chỉ được ghi vào bảng `discovered` trong RAM (tối đa 16 mục — `SENSOR_DISCOVERED_MAX`, cũ nhất bị đẩy ra; mỗi mục: `mac`, `name`, định dạng, số đo cuối, RSSI, `last_seen`) và được publish lên `gateway/{id}/ble/discovered` (QoS 1, không retain, §9.2), tối đa một lần mỗi 60 s cho mỗi MAC, để người dùng chủ động đăng ký. MAC của cảm biến đã đăng ký không bao giờ nằm trong bảng discovered; đăng ký một MAC thì xoá nó khỏi bảng. `ble status` liệt kê riêng cảm biến đã đăng ký và cảm biến phát hiện.
 - Lý do: hiện thiết bị lạ được tự thêm và số đo của nó đi thẳng vào rule engine → người lạ trong tầm sóng điều khiển được sưởi/quạt.
-- `[deviation]` — đối soát 4.5.1, 1.16, 14.2 (B2), Đợt 3
+- `[deviation]` — đối soát 4.5.1, 1.16, 14.2 (B2), Đợt 3; mục tiêu fw 2.3.0 · contract: FR-BLE-02, FR-BLE-07
 
 **BA-03 — Khớp theo MAC, không theo tên.** Một gói chỉ được gán cho cảm biến đã đăng ký nếu MAC trùng. Ghép theo `name` chỉ được phép khi cảm biến đăng ký **chưa có MAC**, và chỉ một lần: sau khi gán, MAC được lưu (BA-01) và không bao giờ bị ghi đè bởi gói khác cùng tên.
 - Lý do: hiện một thiết bị phát trùng tên có thể ghi đè MAC của cảm biến thật.
-- `[deviation]` — đối soát 4.5.1, Đợt 3
+- Việc khớp MAC không phân biệt hoa/thường. Gói cùng tên nhưng MAC khác, khi cảm biến đã có MAC, bị coi là thiết bị lạ (vào discovered, BA-02).
+- `[deviation]` — đối soát 4.5.1, Đợt 3; mục tiêu fw 2.3.0 · contract: FR-BLE-02
 
-**BA-04 — Phát hiện offline theo từng cảm biến.** Mỗi cảm biến đã đăng ký có `last_seen_mono_us`. Một bộ kiểm tra chạy mỗi 1 s; khi `now − last_seen > 60 s` lần đầu, post `EVT_DEVICE_OFFLINE_ALERT` (`alert_type = ALERT_SENSOR_OFFLINE`, `device_id`) đúng **một** lần và đánh dấu offline. Khi có gói lại → đánh dấu online, post `EVT_DEVICE_ONLINE` *(mới)*. Ngưỡng 60 s cố định, không phụ thuộc trạng thái Wi-Fi.
+**BA-04 — Phát hiện offline theo từng cảm biến.** Mỗi cảm biến đã đăng ký có `last_seen_mono_us`. Một bộ kiểm tra chạy mỗi 1 s; khi `now − last_seen > 60 s` lần đầu, post `EVT_DEVICE_OFFLINE_ALERT` (`alert_type = ALERT_SENSOR_OFFLINE`, `device_id`) đúng **một** lần trong mỗi đợt offline và đánh dấu offline; ghi log `[BLE] sensor <id> OFFLINE`. Khi có gói lại → đánh dấu online, post `EVT_DEVICE_ONLINE` *(mới)*, log `[BLE] sensor <id> ONLINE`. Một mục vừa được thêm hoặc vừa nạp từ storage tính là "thấy lần cuối" tại thời điểm thêm/nạp; vì vậy cảm biến đã đăng ký nhưng chưa từng gửi gói nào bị báo offline **60 s sau boot** (hoặc sau khi được thêm). Cảm biến đã bị xoá khỏi danh sách không bao giờ được báo. Ngưỡng 60 s cố định, không phụ thuộc trạng thái Wi-Fi; đồng hồ là bộ đếm đơn điệu `esp_timer_get_time()`.
 - Lý do: hiện không module nào post `EVT_DEVICE_OFFLINE_ALERT`; mọi handler fail-safe đăng ký cho sự kiện này không bao giờ chạy.
-- `[deviation]` — đối soát 4.5.3, 1.17, 11.1, Đợt 3
+- `[deviation]` — đối soát 4.5.3, 1.17, 11.1, Đợt 3; mục tiêu fw 2.3.0 · contract: FR-BLE-03
 
-**BA-05 — Không bịa số đo.** Gói không có độ ẩm → `ble_telemetry_t.has_humidity = false`; mọi tầng hiển thị/gửi đi "không có" (OLED `--`, JSON bỏ trường hoặc `null`). Rule độ ẩm chỉ dùng số đo có `has_humidity = true`.
+**BA-05 — Không bịa số đo.** Gói không có độ ẩm (và số đo bơm bằng `ble test` không kèm độ ẩm) → `ble_telemetry_t.has_humidity = false` và **không có giá trị độ ẩm thay thế** (không còn 60.0 ở bất kỳ đâu trong đường BLE, kể cả giá trị độ ẩm ban đầu của màn hình). Mọi tầng hiển thị/gửi đi "không có": OLED và serial hiện `--`; JSON `telemetry` bỏ trường `humidity` (hoặc `null`); SD logger ghi là vắng. Rule độ ẩm chỉ dùng số đo có `has_humidity = true`.
 - Lý do: hiện gán 60.0 % `valid=true` → rule máy hút ẩm chạy theo số giả.
-- `[deviation]` — đối soát 4.5.8 (B3), Đợt 3
+- `[deviation]` — đối soát 4.5.8 (B3), Đợt 3; mục tiêu fw 2.3.0 · contract: FR-BLE-01, FR-RULE-03
 
 **BA-06 — Lọc gói.** Một cảm biến chỉ sinh `EVT_BLE_DEVICE_DATA` khi (a) đã ≥ 2 s từ lần post trước, **hoặc** (b) nhiệt độ đổi ≥ 0.2 °C, **hoặc** (c) độ ẩm đổi ≥ 0.5 %.
 - `[implemented]` (`ble_adapter.c:250–252`)
@@ -957,14 +977,33 @@ Quét thụ động liên tục các gói quảng bá BLE của cảm biến nhi
 
 **BA-10 — Không có cảm biến cài cứng.** Lúc boot, danh sách cảm biến chỉ đến từ storage (BA-01). Không có `device_id` hay MAC nào được đăng ký sẵn trong code.
 - Lý do: hiện `ble_adapter_init()` đăng ký cứng `sensor_temp_01` (`FA:BB:CC:11:22:33`) và `sensor_hum_01` (`FA:BB:CC:44:55:66`) mỗi lần boot (`ble_adapter.c:382–383`; thấy trên board 13/12/2026). Kết hợp với ghép theo tên (BA-03), thiết bị bất kỳ quảng bá tên `sensor_temp_01` sẽ được nhận làm cảm biến đã đăng ký.
-- `[deviation]` — mới phát hiện khi đọc serial board, Đợt 3 (cùng BA-01)
+- Kiểm tra: `grep -n 'sensor_temp_01\|sensor_hum_01\|FA:BB:CC' firmware/main/ble_adapter.c` không có kết quả; gateway xuất xưởng có 0 cảm biến đã đăng ký (`ble status`).
+- `[deviation]` — mới phát hiện khi đọc serial board, Đợt 3 (cùng BA-01); mục tiêu fw 2.3.0 · contract: FR-BLE-04, FR-BLE-08
 
 **BA-09 — Test hook có đánh dấu.** CLI `ble test [val]` (và `rule test <sensor_id> <val> [valid]`) bơm số đo giả. Số đo này phải mang `source = test` trong event, log và bản tin MQTT, và chỉ được chấp nhận cho `device_id` đã đăng ký.
-- `[deviation]` — đối soát 4.5.9, Đợt 3
+- `[deviation]` — đối soát 4.5.9, Đợt 3 (ngoài phạm vi v1.3: gắn nhãn `source=test` vẫn mở)
+
+**BA-11 — Luồng discovery → đăng ký; origin `local`/`cloud`.** Đăng ký cảm biến luôn là hành động chủ động của người dùng, ở ba nơi: (1) web cloud (Devices → "Cảm biến phát hiện" → Thêm, hoặc nhập tay) → backend lưu DB và publish retained `gateway/{id}/config/devices` (BE-19); (2) web local của gateway (BA-12); (3) CLI `ble reg <device_id> [mac]`. Mỗi mục có `origin`: `local` (CLI, web local) hoặc `cloud` (từ `config/devices`). Khi gateway nhận `config/devices` (JSON mảng hoặc `{"devices":[...]}`; mỗi mục `device_id`, `mac_address`) → `sensor_registry_apply_cloud_list`:
+- mục có trong danh sách → thêm/cập nhật với `origin = cloud`; `mac_address` rỗng mà mục đã có MAC → **giữ** MAC đã có;
+- mục `origin = cloud` vắng trong danh sách → bị xoá; danh sách rỗng tường minh → xoá mọi mục `cloud`;
+- mục `origin = local` **không bao giờ** bị xoá bởi danh sách cloud;
+- payload dài 0 hoặc không hợp lệ → không đổi gì (trả lỗi, không xoá);
+- thay đổi được lưu (BA-01) và `origin` còn nguyên sau reboot.
+- Lý do: cloud là nguồn sự thật cho cảm biến do nó đẩy xuống, nhưng một cảm biến người dùng đăng ký tại chỗ (có thể lúc offline) không được biến mất chỉ vì danh sách cloud chưa biết nó. Cảm biến đã có trong DB (protocol `ble`) tới gateway qua `config/devices` mà không phải thêm lại sau khi cập nhật firmware.
+- `[deviation]` — mục tiêu fw 2.3.0 (Đợt 3) · contract: FR-BLE-06, FR-BLE-08, FR-BE-04
+
+**BA-12 — Đăng ký tại chỗ: web local và CLI.** Trang dashboard local liệt kê cảm biến đã đăng ký và cảm biến phát hiện, và có nút Thêm cho mỗi mục phát hiện; nút gọi một endpoint POST của web server local, đăng ký với `origin = local` và lưu bền. Endpoint đó yêu cầu `X-API-Key` giống mọi endpoint ghi khác của gateway; thiếu hoặc sai key → 401 và không đổi gì. `ble reg <device_id> [mac]` cũng đăng ký với `origin = local` và lưu bền (CFG-01).
+- Lý do: người dùng phải đăng ký được khi không có mạng/cloud; đăng ký không cần key sẽ cho người cùng mạng LAN/SoftAP cho cảm biến lạ điều khiển relay.
+- `[deviation]` — mục tiêu fw 2.3.0 (Đợt 3) · contract: FR-BLE-08
 
 #### 4.5.4 API (`ble_adapter.h`)
 
 ```c
+// Từ v1.3 (mục tiêu fw 2.3.0): trạng thái đăng ký/discovered/offline nằm trong sensor_registry.h
+//   (thuần logic, host-test được): sensor_registry_load/add/remove/is_registered/get_mac,
+//   sensor_registry_apply_cloud_list, sensor_registry_resolve, sensor_registry_mark_seen,
+//   sensor_registry_poll_offline, sensor_registry_note_discovered, sensor_registry_discovered_json.
+//   ble_adapter.c chỉ còn phần NimBLE và các hàm dưới (vỏ mỏng gọi registry).
 void ble_adapter_init(void);              // nạp devices (A/B, BA-01), khởi động NimBLE, tạo ble_scan_task
 void ble_adapter_register_device(const char *device_id, const char *mac);  // thêm/sửa + lưu file
 void ble_adapter_sync_devices_from_json(const cJSON *devices_arr);         // từ cloud, + lưu file
@@ -981,22 +1020,31 @@ void ble_adapter_inject_test_packet(const char *device_id, float temp, float hum
 **FR-BLE-01 — Giải mã và lọc gói (BA-05, BA-06)**
 - **Tier:** host
 - **Test:** `test/host/test_ble_parsers.c` gọi hàm parse **thật** tách khỏi `ble_adapter.c` (hiện test chạy bản sao — test: missing, Đợt 0)
-- **Stimulus / Expected:** gói 0x181A, BTHome v2, `TEMP:` mẫu → đúng nhiệt độ/độ ẩm; gói thiếu độ ẩm → `has_humidity=false`; gói hỏng/ngắn → bị loại; hai gói cách 1 s chênh 0.1 °C → chỉ post một lần; chênh 0.2 °C → post hai lần.
-- **Prohibited:** độ ẩm có giá trị khi gói không chứa độ ẩm.
+- **Preconditions:** build `test/host` (`make -C test/host`).
+- **Stimulus / Expected:** gói 0x181A, BTHome v2, `TEMP:` mẫu → đúng nhiệt độ/độ ẩm; gói thiếu độ ẩm (vd `TEMP:`, hoặc BTHome chỉ có nhiệt độ) → `has_humidity=false` và không có giá trị độ ẩm; gói hỏng/ngắn → bị loại; hai gói cách 1 s chênh 0.1 °C → chỉ post một lần; chênh 0.2 °C → post hai lần.
+- **Target (sau khi flash):** `ble test 25` (không kèm độ ẩm) → serial và OLED hiện độ ẩm `--`; bản tin `telemetry` không có trường `humidity`.
+- **Prohibited:** độ ẩm có giá trị (đặc biệt 60.0) khi gói không chứa độ ẩm; `grep -n '60\.0' firmware/main/ble_adapter.c` không còn giá trị độ ẩm mặc định.
+- **Trạng thái:** `[deviation]` — parse thật tách khỏi `ble_adapter.c` ngoài phạm vi v1.3; phần `has_humidity` mục tiêu fw 2.3.0
 
 **FR-BLE-02 — Whitelist và khớp MAC (BA-02, BA-03)**
 - **Tier:** host (logic bảng thiết bị) + manual
+- **Host — Stimulus / Expected:** `sensor_registry_resolve(mac, name)`: MAC đã đăng ký (hoa hoặc thường) → true và đúng `device_id`; MAC lạ → false; cảm biến có `device_id` X chưa có MAC, gói tên X từ MAC1 → gắn MAC1 và lưu; sau đó gói tên X từ MAC2 → false, MAC của X vẫn là MAC1; `note_discovered` cho MAC lạ → có trong `discovered_json`, tối đa 16 mục (mục cũ nhất bị đẩy ra), MAC đã đăng ký không bao giờ có trong discovered, đăng ký MAC đó thì nó rời discovered.
 - **Manual — Preconditions:** một cảm biến đã đăng ký đang chạy; điện thoại có nRF Connect.
 - **Stimulus:** (1) điện thoại quảng bá Manufacturer Data `TEMP:35.0` với MAC lạ; (2) điện thoại quảng bá trùng **tên** cảm biến thật.
 - **Expected:** (1) không có rule nào kích hoạt; `ble status` liệt kê điện thoại trong mục discovered; (2) MAC của cảm biến thật trong `ble status` không đổi.
 - **Prohibited:** relay đổi trạng thái do gói từ thiết bị chưa đăng ký.
+- **Trạng thái:** `[deviation]` — mục tiêu fw 2.3.0; phần manual cần cảm biến thật hoặc bộ giả lập BLE của người vận hành: chưa có quan sát thì ghi NOT_VERIFIED, không ghi PASS.
 
 **FR-BLE-03 — Offline theo từng cảm biến (BA-04)**
 - **Tier:** target
 - **Preconditions:** hai cảm biến A, B đã đăng ký, đều đang gửi.
 - **Stimulus:** tháo pin cảm biến A; bấm giờ.
 - **Expected:** sau 60–62 s, serial in `[BLE] sensor <A> OFFLINE` đúng một lần; không có dòng tương tự cho B. Lắp pin lại → `[BLE] sensor <A> ONLINE`.
+- **Prohibited:** hai dòng OFFLINE liên tiếp cho cùng một đợt offline; báo offline cho cảm biến đã bị xoá.
 - **Operator instructions:** 1. Mở serial. 2. Tháo pin A, bấm đồng hồ. 3. Báo thời điểm dòng OFFLINE xuất hiện và các dòng BLE trong 90 s.
+- **Host (cùng contract) — Test:** `sensor_registry_poll_offline` với đồng hồ giả (`g_mock_esp_timer_us`): cảm biến được thêm lúc t0 và không bao giờ `mark_seen` → không báo ở t0+59 s, báo đúng một lần ở t0+61 s, không báo lại ở t0+120 s; `mark_seen` → trả true (offline→online), sau đó im 61 s → báo lại đúng một lần; `remove` rồi quá 60 s → không báo.
+- **Manual (không cần cảm biến) — Preconditions:** fw ≥ 2.3.0; `ble reg ghost_01 AA:BB:CC:DD:EE:01` (MAC giả). **Stimulus:** `reboot`, mở serial, bấm giờ từ dòng boot. **Expected:** đúng một dòng `[BLE] sensor ghost_01 OFFLINE` ở 60–62 s sau boot. **Operator instructions:** gửi các dòng `[BLE]` trong 90 s đầu sau boot.
+- **Trạng thái:** `[deviation]` — mục tiêu fw 2.3.0
 
 **FR-BLE-05 — Cấu hình quét (BA-07, BA-08)**
 - **Tier:** target · **Expected:** log boot in `GAP passive scanner active (Coexistence: 30% Duty Cycle, itvl=100ms, win=30ms)`; `status` cho bit BLE trong mask Alive.
@@ -1005,6 +1053,32 @@ void ble_adapter_inject_test_packet(const char *device_id, float temp, float hum
 - **Tier:** manual
 - **Stimulus:** tắt router Wi-Fi; rút điện gateway 5 s rồi cắm lại.
 - **Expected:** sau boot, `ble status` liệt kê đúng các cảm biến đã đăng ký trước đó; rule theo cảm biến vẫn chạy khi chưa có mạng.
+- **Host — Test:** registry với storage giả trong RAM: `add` nhiều mục → `init` (mô phỏng reboot) → `load` → các mục, MAC và `origin` giống hệt; storage rỗng → registry rỗng (gateway xuất xưởng có 0 cảm biến, BA-10); `device_id` rỗng/> 31 ký tự, MAC sai định dạng, MAC trùng `device_id` khác, mục thứ 17 → bị từ chối và không ghi.
+- **Operator instructions (manual, không cần cảm biến thật):** 1. `ble reg test_sensor AA:BB:CC:DD:EE:02`, rồi `ble status` thấy mục đó. 2. `reboot`, `ble status` vẫn thấy. 3. Tắt router, rút điện 5 s, cắm lại, `ble status` vẫn thấy. Báo output `ble status` của từng bước.
+- **Trạng thái:** `[deviation]` — mục tiêu fw 2.3.0
+
+
+**FR-BLE-06 — Danh sách cloud và origin (BA-11, ST-07)**
+- **Tier:** host
+- **Preconditions:** registry rỗng; có mục `local_a` đăng ký bằng `add(..., LOCAL)`.
+- **Stimulus / Expected:** `apply_cloud_list({"devices":[{"device_id":"c1","mac_address":"AA:BB:CC:DD:EE:11"},{"device_id":"c2","mac_address":""}]})` → trả 2; `c1`, `c2` là `origin=cloud`, `local_a` còn nguyên. Danh sách mới chỉ còn `c1` với `mac_address` rỗng → `c2` bị xoá, `c1` giữ MAC cũ, `local_a` còn. Danh sách `[]` tường minh → mọi mục cloud bị xoá, `local_a` còn. Đầu vào không hợp lệ (không phải mảng/đối tượng `devices`, null) → trả -1, registry không đổi. Sau `init` + `load`, `origin` của từng mục không đổi.
+- **Prohibited:** mục `local` bị xoá bởi danh sách cloud; payload không hợp lệ làm mất mục nào.
+- **Trạng thái:** `[deviation]` — mục tiêu fw 2.3.0
+
+**FR-BLE-07 — Topic `ble/discovered` (BA-02, §9.2)**
+- **Tier:** target
+- **Preconditions:** fw ≥ 2.3.0, MQTT kết nối, đã subscribe `gateway/{id}/ble/discovered`; một thiết bị quảng bá chưa đăng ký (điện thoại/bộ giả lập).
+- **Stimulus:** quảng bá `TEMP:35.0` từ MAC lạ trong 130 s.
+- **Expected:** có bản tin QoS 1, không retain, một đối tượng `{"mac_address","name","rssi","temperature","format"}` (không có `humidity` vì gói không có); không quá một bản tin mỗi 60 s cho MAC đó; không rule nào kích hoạt.
+- **Operator instructions:** 1. `mosquitto_sub` hoặc MQTT client của EMQX vào `gateway/<id>/ble/discovered`. 2. Bật quảng bá 130 s. 3. Báo các bản tin và thời điểm. Không có cảm biến/giả lập → NOT_VERIFIED.
+- **Trạng thái:** `[deviation]` · `[hw-check]` — mục tiêu fw 2.3.0
+
+**FR-BLE-08 — Đăng ký tại chỗ: web local và CLI (BA-11, BA-12, BA-10)**
+- **Tier:** manual (không cần cảm biến thật cho bước 1–3)
+- **Preconditions:** fw ≥ 2.3.0; biết `X-API-Key` của gateway (`config show`).
+- **Stimulus / Expected:** (1) `ble status` trên gateway xuất xưởng/sau reset → 0 cảm biến đăng ký, không có `sensor_temp_01`/`sensor_hum_01`. (2) `ble reg cli_01 AA:BB:CC:DD:EE:03` → `ble status` thấy `cli_01` (origin local). (3) POST thêm cảm biến đến endpoint local **không** có `X-API-Key` → 401, danh sách không đổi; có key đúng → 200 và mục mới (origin local) xuất hiện trong `ble status` và trên trang dashboard. (4) Khi có thể: cảm biến bật nguồn → hiện trong "phát hiện" trên dashboard, bấm Thêm → chuyển sang "đã đăng ký" và rời "phát hiện". (5) Đẩy `config/devices` từ cloud → mục `cloud` xuất hiện, mục `local` vẫn còn.
+- **Operator instructions:** thực hiện từng bước, báo output `ble status`, mã HTTP của bước 3 và ảnh/ghi chú dashboard của bước 4.
+- **Trạng thái:** `[deviation]` · `[hw-check]` cho bước 4 — mục tiêu fw 2.3.0
 
 ---
 
@@ -1073,11 +1147,12 @@ void mqtt_adapter_reconnect(void);
 | `schedule/sync`, `rules/sync` | GW → cloud | 1 | Không | sửa cấu hình tại chỗ (MA-06) | `[implemented]`, gửi lại: `[deviation]` |
 | `config/ack` | GW → cloud | 1 | Không | kết quả áp cấu hình (§4.7 RE-09) | `[deviation]` (mới) |
 | `device/{did}/command` | cloud → GW | 1 | Không | `{command, command_id, ttl_seconds, issued_at}` | `[implemented]`, TTL: `[deviation]` |
-| `config/schedule` | cloud → GW | 1 | Có | gộp `{schedules, rules, timezone, ble_sensors}` | `[implemented]` |
+| `config/schedule` | cloud → GW | 1 | Có | gộp `{schedules, rules, timezone, ble_sensors}`; `ble_sensors` giữ để tương thích fw ≤ 2.2.1 (ST-07) | `[implemented]` |
+| `config/devices` | cloud → GW | 1 | Có | danh sách cảm biến BLE đã đăng ký `{"devices":[{"device_id","mac_address"}],"updated_at"}` (ST-07, BA-11, BE-19); backend xoá retained khi factory reset | `[deviation]` (mới) — mục tiêu fw 2.3.0 |
 | `system/unclaim` | cloud → GW | 1 | Không | đổi claim PIN, announce lại | `[implemented]` |
 | `system/factory_reset` | GW → cloud | 1 | Không | gateway vừa reset xưởng (WP-07, BE-17) | backend nhận: `[implemented]`; firmware gửi: `[deviation]` |
 | `device/{did}/action` | GW → cloud | 1 | Không | rule kích hoạt lệnh relay (`rule_engine.c:812–818`) | `[implemented]` — trùng nội dung với `events`; gộp vào `events` `[deviation]` 🟡 |
-| `ble/discovered` | GW → cloud | 1 | Không | cảm biến lạ (§4.5 BA-02) | `[deviation]` (mới) |
+| `ble/discovered` | GW → cloud | 1 | Không | một cảm biến lạ `{"mac_address","name","rssi","temperature","humidity"(vắng khi không đo),"format"}`; tối đa 1 lần/60 s mỗi MAC (§4.5 BA-02, §9.2) | `[deviation]` (mới) — mục tiêu fw 2.3.0; backend nhận: BE-18 |
 
 #### 4.6.5 LWT (Last Will and Testament)
 
@@ -1189,10 +1264,10 @@ Giới hạn: `MAX_RULES = 16`.
 - Lý do: hiện `rule_engine_init()` và `rule_engine_reload_rules()` gọi `load_default_rules()` khi đọc file thất bại → sau khi file hỏng hoặc SPIFFS bị format, thiết bị tự có rule "bật sưởi khi < 22 °C" mà người dùng không tạo. Cùng nguyên tắc Q6.
 - `[implemented]` — bỏ `load_default_rules()`; host test Suite 5 (Đợt 2, fw 2.2.0)
 
-**RE-02 — Rule khai báo rõ đại lượng.** Mỗi rule có `metric` bắt buộc. Rule chỉ được đánh giá với số đo từ cảm biến có `device_id` **trùng chính xác** `sensor_device_id`, dùng đúng đại lượng `metric`. Số đo không có đại lượng đó (vd `has_humidity=false`) → rule bỏ qua số đo này.
+**RE-02 — Rule khai báo rõ đại lượng.** Mỗi rule có `metric` bắt buộc, giá trị `temperature` hoặc `humidity` (khoá JSON `"metric"` trong `rules.json`, `config/schedule` `rules[]` và `rules/sync`; trường `automation_rule_t.metric`). Rule chỉ được đánh giá với số đo từ cảm biến có `device_id` **trùng chính xác** `sensor_device_id`, dùng đúng đại lượng `metric`: `temperature` → nhiệt độ; `humidity` → độ ẩm, và chỉ khi `has_humidity=true`. Số đo không có đại lượng đó → rule bỏ qua số đo này. Giá trị `metric` lạ → rule đó không được nạp (và theo RE-09 bị từ chối). Các phép đoán theo chuỗi `"temp"`, `"hum"`, `relay_3` không còn ảnh hưởng tới việc khớp cảm biến hay chọn đại lượng.
 - Lý do: hiện đại lượng được đoán từ tên (`"hum"`, `"dehum"`, `relay_3`), và rule ghép với **mọi** cảm biến có `"temp"` trong tên → ý nghĩa rule phụ thuộc vào cách đặt tên.
-- **Di trú:** rule cũ không có `metric` được suy ra **một lần** lúc nạp (target `relay_3` hoặc tên chứa `hum` → humidity, còn lại → temperature) rồi lưu lại có `metric`. Sau di trú, quy tắc đoán theo tên bị xoá khỏi code.
-- `[deviation]` — đối soát 4.7.4 (B3), Đợt 3
+- **Di trú:** rule cũ không có `metric` (file `rules.json` cũ hoặc payload cloud cũ) được suy ra **một lần** lúc nạp (target chuẩn hoá là `relay_3` hoặc `sensor_device_id` chứa `hum` → humidity, còn lại → temperature) rồi file rules được ghi lại có `metric`. Sau di trú, quy tắc đoán theo tên bị xoá khỏi code. Backend áp cùng phép suy ra cho hàng rule có `metric` null khi gửi xuống gateway (BE-19); API tạo/sửa rule từ chối thiếu `metric` bằng HTTP 400.
+- `[deviation]` — đối soát 4.7.4 (B3), Đợt 3; mục tiêu fw 2.3.0 · contract: FR-RULE-03, FR-RULE-08, FR-BE-05
 
 **RE-03 — Hysteresis, kích hoạt cạnh, cooldown.**
 - `SENSOR_GT`: BẬT khi `v ≥ threshold` và `current_state=false` và đã qua cooldown; TẮT khi `v ≤ threshold − hysteresis` và `current_state=true`.
@@ -1217,8 +1292,8 @@ Giới hạn: `MAX_RULES = 16`.
 **RE-07 — Lockout 300 s sau sự cố.** Relay tắt vì `SAFETY_CUTOFF` hoặc `SENSOR_OFFLINE` → rule cùng target không phát lệnh BẬT trong 300 s (song song với RC-05).
 - `[implemented]`
 
-**RE-08 — Phản ứng khi cảm biến offline.** Khi nhận `EVT_DEVICE_OFFLINE_ALERT` cho cảm biến X: mọi rule có `sensor_device_id = X` đang `current_state=true` → post lệnh TẮT relay của nó với lý do `SENSOR_OFFLINE`, nếu relay đó là relay 2 hoặc 3; relay 1 và 4 giữ nguyên (bảng §4.10.2).
-- `[deviation]` — handler có, nhưng không có nguồn phát sự kiện (§4.5 BA-04); đối soát 4.7.3, Đợt 3
+**RE-08 — Phản ứng khi cảm biến offline.** Khi nhận `EVT_DEVICE_OFFLINE_ALERT` cho cảm biến X: chỉ các rule có `sensor_device_id = X` (trùng chính xác), đang `current_state=true`, và có target `relay_2` hoặc `relay_3` → post lệnh TẮT relay đó với lý do `SENSOR_OFFLINE`. Rule trên `relay_1`/`relay_4`, rule không đang kích hoạt, và rule của cảm biến khác → không post gì (bảng §4.10.2). Các rule bị ảnh hưởng giữ RE-07: không phát lệnh BẬT trong 300 s sau cảnh báo, sau đó đánh giá bình thường. Phần chặn phía relay (`relay_controller.c`: RC-07, RC-08, RC-09, timeout sưởi theo cảm biến) **không** thuộc v1.3 — xem các yêu cầu đó, `[deferred]` tới Đợt R.
+- `[deviation]` — handler có, nhưng nguồn phát sự kiện chưa có ở fw 2.2.1 (§4.5 BA-04); đối soát 4.7.3, Đợt 3; mục tiêu fw 2.3.0 (phần rule) · contract: FR-RULE-05
 
 **RE-09 — Vượt giới hạn thì từ chối, không cắt âm thầm.** Cấu hình có > 16 rule, hoặc rule không hợp lệ (thiếu `metric`, target không tồn tại, ngưỡng không phải số) → **toàn bộ** cấu hình rule mới bị từ chối, giữ cấu hình cũ, báo lỗi lên cloud (`gateway/{id}/config/ack`, `success=false`, lý do).
 - Lý do: hiện rule thứ 17 trở đi bị bỏ âm thầm; người dùng tưởng rule đang chạy.
@@ -1242,8 +1317,11 @@ Giới hạn: `MAX_RULES = 16`.
 - **Stimulus / Expected:** rule A đang không kích hoạt; phát `EVT_RELAY_STATE_CHANGED(relay_1, ON, MANUAL_CMD)`; bơm 25 °C (thấp hơn ngưỡng tắt) → **không** có lệnh TẮT trong 30 phút (đồng hồ giả); tại 30 phút + 1 s bơm 25 °C → rule đánh giá lại bình thường. Phát `relay_1 OFF SAFETY_CUTOFF` trong lúc override → override bị xoá.
 
 **FR-RULE-03 — Đúng cảm biến, đúng đại lượng (RE-02)**
-- **Tier:** host — test: missing
-- **Stimulus / Expected:** rule độ ẩm cho `sensor_A`; số đo `sensor_temp_B` (tên chứa "temp") với độ ẩm 90 % → **không** lệnh; số đo `sensor_A` không có độ ẩm → không lệnh; `sensor_A` 80 % → lệnh BẬT.
+- **Tier:** host — test: missing (viết trong Đợt 3, chạy `rule_engine.c` thật)
+- **Preconditions:** rule H: `sensor_A`, `metric=humidity`, GT 70, target `relay_3` ON. Rule T: `sensor_temp_01`, `metric=temperature`, GT 30, target `relay_1` ON.
+- **Stimulus / Expected:** số đo `sensor_temp_B` (tên chứa "temp") với độ ẩm 90 % → **không** lệnh; số đo `sensor_A` có `has_humidity=false` (nhiệt độ bất kỳ) → không lệnh; `sensor_A` `has_humidity=true`, 80 % → lệnh BẬT `relay_3`; số đo `sensor_temp_01_extra` 35 °C (tên chứa tên rule nhưng không trùng chính xác) → không lệnh cho rule T; `sensor_temp_01` 35 °C → BẬT `relay_1`. JSON rule có `"metric":"pressure"` → rule không được nạp.
+- **Prohibited:** rule độ ẩm chạy theo số đo không có độ ẩm; khớp cảm biến theo chuỗi con.
+- **Trạng thái:** `[deviation]` — mục tiêu fw 2.3.0
 
 **FR-RULE-04 — Không tự sinh rule (RE-01)**
 - **Tier:** host — test: missing
@@ -1251,11 +1329,21 @@ Giới hạn: `MAX_RULES = 16`.
 
 **FR-RULE-05 — Offline (RE-08)**
 - **Tier:** host — test: missing
-- **Stimulus / Expected:** rule B đang BẬT relay 2; phát `EVT_DEVICE_OFFLINE_ALERT(sensor_temp_01)` → lệnh TẮT relay 2 lý do `SENSOR_OFFLINE`; trong 300 s bơm 18 °C → không lệnh BẬT.
+- **Preconditions:** rule B (`sensor_temp_01`, LT 22.0 → `relay_2` ON) đang BẬT; rule C (`sensor_temp_01` → `relay_1`) đang BẬT; rule D (`sensor_hum_01`, humidity → `relay_3`) đang BẬT; rule E (`sensor_other` → `relay_2`) đang BẬT.
+- **Stimulus / Expected:** phát `EVT_DEVICE_OFFLINE_ALERT(sensor_temp_01)` → đúng một lệnh TẮT `relay_2` lý do `SENSOR_OFFLINE` (rule B); không lệnh cho C (relay_1), D, E; trong 300 s bơm 18 °C → không lệnh BẬT từ B; sau 301 s bơm 18 °C → B đánh giá bình thường. Rule trên `relay_3` của chính cảm biến offline (D'): lệnh TẮT `relay_3` lý do `SENSOR_OFFLINE`.
+- **Prohibited:** lệnh TẮT cho rule không đang kích hoạt hoặc của cảm biến khác; bất kỳ kiểm tra nào phía `relay_controller.c` được tính vào contract này.
+- **Trạng thái:** `[deviation]` — mục tiêu fw 2.3.0 (phần rule)
 
 **FR-RULE-07 — Đồng bộ trạng thái, lockout, lịch (RE-06, RE-07, RE-11)**
 - **Tier:** host — một phần có trong `test_rule_engine.c`; phần còn lại test: missing
 - **Stimulus / Expected:** (a) `EVT_RELAY_STATE_CHANGED(relay_1, ON, RULE_TRIGGER)` → `current_state=true` cho mọi rule target relay_1; (b) `relay_2 OFF SAFETY_CUTOFF` → rule sưởi không phát BẬT trong 300 s, phát được ở 301 s; (c) `EVT_SCHEDULE_AUTOMATION_TRIGGERED(relay_4, ON)` → đúng một `EVT_RULE_ACTION_REQUEST(relay_4, ON)`.
+
+**FR-RULE-08 — Suy ra `metric` một lần cho rule cũ (RE-02)**
+- **Tier:** host — test: missing (Đợt 3)
+- **Preconditions:** `rules.json` kiểu cũ, không có `metric`: rule 1 `sensor_temp_01` → `relay_1`; rule 2 `sensor_hum_01` → `relay_2`; rule 3 `sensor_x` → `relay_3`; rule 4 đã có `"metric":"humidity"` với `sensor_temp_09`.
+- **Stimulus / Expected:** nạp → metric lần lượt temperature, humidity (tên chứa `hum`), humidity (target `relay_3`), humidity (giữ nguyên, không bị suy ra lại); file rules được ghi lại và **mọi** rule trong đó có `"metric"`; nạp lần hai → không suy ra lại, không ghi lại thêm (nội dung không đổi).
+- **Prohibited:** quy tắc đoán theo tên còn được gọi ở bất kỳ đường đánh giá rule nào sau khi nạp.
+- **Trạng thái:** `[deviation]` — mục tiêu fw 2.3.0
 
 **FR-RULE-06 — Từ chối cấu hình vượt giới hạn (RE-09)**
 - **Tier:** host — test: missing
@@ -1812,7 +1900,7 @@ Chịu trách nhiệm lưu trữ, quản lý và cập nhật toàn bộ tham s�
 
 Bảng đầy đủ là output của lệnh `help` (`serial_cli.c:53–101`); FSD không chép lại để tránh lệch. Các nhóm: `status`, `time [set|sync]`, `sd status|mount`, `ble status|start|stop|reg|test`, `wifi status|scan|select|connect|reset`, `mqtt status|pub`, `config show|reset-pin|import|set wifi|set mqtt <uri> [interval_s]|set apikey|set gwid`, `rule list|add|test|delete|clear`, `schedule list|add|test|clear`, `alarm dismiss|snooze`, `screen`, `relay status|on|off|emergency`, `rgb`, `cmd send`, `test freeze|burst`, `system factory-reset`, `reboot`.
 
-**CFG-01 — `ble reg` lưu bền.** `ble reg <device_id> [mac]` ghi vào bảng cảm biến **và** storage (§4.5 BA-01). `[deviation]` — hiện chỉ RAM; đối soát 4.12.6
+**CFG-01 — `ble reg` lưu bền.** `ble reg <device_id> [mac]` ghi vào bảng cảm biến với `origin = local` **và** storage (§4.5 BA-01, BA-11). `[deviation]` — hiện chỉ RAM; đối soát 4.12.6; mục tiêu fw 2.3.0 · contract: FR-BLE-04, FR-BLE-08
 
 **CFG-02 — Lệnh test được đánh dấu.** `ble test`, `rule test`, `test freeze`, `test burst` in cảnh báo `[TEST HOOK]` và mọi event/bản tin sinh ra mang `source=test`. `[deviation]` · contract: chạy `ble test 35` khi đang subscribe `gateway/+/telemetry` → bản tin có `"source":"test"`.
 
@@ -2031,8 +2119,34 @@ Backend (Node.js/Express 4, Prisma 5, PostgreSQL trên Aiven, triển khai Rende
 - Lý do: firmware và web app không gọi; endpoint cho mọi user đã đăng nhập đặt `claimCode` tuỳ ý cho gateway chưa có chủ (IMEI suy ra từ MAC công khai) rồi claim, và đổi gateway đã claim đang offline thành `unclaimed`.
 - `[implemented]` — Đợt 1. Test: `website/backend/tests/dot1_backend.test.js` › BE-08, `backend_compliance.test.js` §2
 
-**BE-09 — Thiết bị chỉ được tạo bởi người dùng.** Telemetry từ `device_id` chưa có trong DB **không** tạo `Device` mới; được lưu vào danh sách "phát hiện" (từ `ble/discovered`) để web hiển thị nút Thêm. Chỉ thiết bị người dùng thêm mới được đẩy xuống gateway trong `ble_sensors`.
-- `[deviation]` — đối soát 1.16, 10.1, Đợt 3
+**BE-09 — Thiết bị chỉ được tạo bởi người dùng.** Telemetry (đơn và batch) từ `device_id` chưa có trong DB của gateway đó **không** tạo `Device` mới (thiết bị đã biết vẫn được cập nhật). Tạo hoặc đồng bộ rule (kể cả `rules/sync` từ gateway) **không** tạo `Device` cảm biến (không còn `STANDARD_SENSOR_DEFAULTS`); thiết bị chấp hành/relay đích vẫn có thể được đảm bảo như hiện nay. Cảm biến lạ được lưu vào danh sách "phát hiện" (BE-18, từ `ble/discovered`) để web hiển thị nút Thêm. Chỉ thiết bị người dùng thêm mới được đẩy xuống gateway, trong `config/devices` (BE-19) và `ble_sensors`.
+- `[deviation]` — đối soát 1.16, 10.1, Đợt 3; mục tiêu: backend của Đợt 3 · contract: FR-BE-03
+
+**BE-18 — Danh sách cảm biến phát hiện (RAM, TTL 10 phút).** Backend subscribe `gateway/+/ble/discovered`, kiểm tra MAC hợp lệ (sai → bỏ), và giữ cảm biến phát hiện **chỉ trong RAM**, theo từng gateway (không có model Prisma, không migration): mục cũ hơn 10 phút (đo bằng `Date.now()`) bị loại; tối đa 32 mục mỗi gateway (mục cũ nhất bị đẩy ra); cảm biến đã đăng ký cho gateway đó (theo MAC) không có trong danh sách. Phục vụ bởi `GET /api/v1/gateways/{gateway_id}/devices/discovered` (§8.3) — mảng JSON các mục `{mac_address, name, rssi, temperature, humidity, last_seen}`; chỉ chủ gateway được gọi (kiểm quyền như mọi route `:gateway_id`, người khác bị từ chối, không lộ dữ liệu).
+- Lý do: danh sách chỉ phục vụ việc người dùng chọn cảm biến để thêm; mất khi backend khởi động lại là chấp nhận được và tránh đưa dữ liệu của thiết bị lạ vào DB.
+- `[deviation]` — Đợt 3 · contract: FR-BE-03
+
+**BE-19 — Đẩy danh sách thiết bị BLE xuống gateway.** Backend publish danh sách thiết bị BLE của gateway lên topic retained `gateway/{id}/config/devices` (QoS 1, §9.2) mỗi khi một thiết bị BLE được tạo, sửa hoặc xoá và mỗi khi cấu hình đầy đủ được publish lại; xoá retained topic này khi nhận factory reset (BE-17). Hàng rule có `metric` null được gửi xuống với `metric` suy ra bằng đúng quy tắc của firmware (RE-02); `metric` gửi xuống gateway và nhận lại từ `rules/sync` được lưu; API rule yêu cầu `metric` ∈ {temperature, humidity} (400 nếu khác). Backend phải tương thích gateway fw ≤ 2.2.1: `ble_sensors` vẫn nằm trong `config/schedule`. Cột `AutomationRule.metric` (nullable, VarChar 16) cần `prisma db push` trên DB trước khi backend mới được deploy.
+- `[deviation]` — Đợt 3 · contract: FR-BE-04, FR-BE-05
+
+#### Verification Contracts — Backend, mô hình cảm biến (v1.3)
+
+**FR-BE-03 — Không tự tạo thiết bị; discovered store (BE-09, BE-18)**
+- **Tier:** host (jest, Prisma và MQTT giả) — `website/backend/tests/`
+- **Stimulus / Expected:** telemetry đơn và batch từ `device_id` lạ → `prisma.device.create` không được gọi, không lỗi; từ thiết bị đã có → cập nhật bình thường; tạo/sync rule với sensor lạ → không tạo `Device` cảm biến. `handleBleDiscovered(gw, {mac_address:"AA:BB:CC:DD:EE:FF",...})` → `getDiscoveredDevices(gw)` có mục đó; MAC sai → không có; gói thứ 33 → còn 32 mục, mục cũ nhất bị loại; đồng hồ giả +10 phút +1 ms → mục bị loại; MAC của thiết bị đã đăng ký → không có trong danh sách. `GET /devices/discovered` bởi chủ → 200 mảng; bởi người khác → bị từ chối (403/404).
+- **Prohibited:** `Device` được tạo từ telemetry hoặc rule; danh sách discovered lẫn dữ liệu giữa hai gateway.
+- **Trạng thái:** `[deviation]` — Đợt 3; số test jest hiện có (117) không được giảm.
+
+**FR-BE-04 — Publish `config/devices` (BE-19)**
+- **Tier:** host (jest)
+- **Stimulus / Expected:** tạo/sửa/xoá thiết bị BLE → `publishDevicesConfig` publish topic `gateway/{id}/config/devices`, QoS 1, retain true, payload `{"devices":[{"device_id","mac_address"}],"updated_at":<epoch>}` chỉ gồm thiết bị BLE của gateway đó; publish lại cấu hình đầy đủ → có cả `config/devices`; nhận `system/factory_reset` → publish payload rỗng retained lên `config/devices` (xoá). `config/schedule` vẫn có `ble_sensors`.
+- **Tier (target):** manual — thêm cảm biến trên web cloud → `ble status` của gateway thấy mục (origin cloud) mà không `ble reg` (xem FR-BLE-08 bước 5).
+- **Trạng thái:** `[deviation]` — Đợt 3
+
+**FR-BE-05 — `metric` của rule (RE-02, BE-19)**
+- **Tier:** host (jest)
+- **Stimulus / Expected:** POST rule không có `metric` hoặc `metric:"pressure"` → 400; `temperature`/`humidity` → 201, được lưu, có trong GET và trong `config/schedule` `rules[]`; hàng DB có `metric` null → payload gửi xuống có `metric` suy ra (target `relay_3` hoặc tên chứa `hum` → humidity, còn lại temperature); `rules/sync` từ gateway có `metric` → được lưu.
+- **Trạng thái:** `[deviation]` — Đợt 3
 
 **BE-10 — Chịu được việc backend ngủ.** MQTT client của backend dùng `clientId` cố định từ env `MQTT_CLIENT_ID` và `clean: false`, subscribe QoS 1 → broker giữ bản tin QoS 1 khi Render ngủ.
 - Không đặt `MQTT_CLIENT_ID` (chạy local) → clientId ngẫu nhiên + clean session, để bản local không chiếm phiên của Render. Bản tin chỉ được giữ trong thời hạn phiên mà EMQX cho phép.
@@ -2088,7 +2202,7 @@ Giao diện duy nhất để user quản lý hệ thống (không có mobile app
 
 | Chức năng | Mô tả |
 |---|---|
-| Thêm thiết bị | Form: device_id, tên, MAC (BLE). Mục "Cảm biến phát hiện" liệt kê cảm biến lạ gateway thấy, có nút Thêm (BE-09, `[deviation]`). Thiết bị MQTT: `[deferred]` |
+| Thêm thiết bị | Form: device_id, tên, MAC (BLE). Mục "Cảm biến phát hiện" lấy từ `GET .../devices/discovered` (BE-18), liệt kê cảm biến lạ gateway thấy, nút Thêm tạo thiết bị BLE với device_id, tên, MAC điền sẵn từ mục phát hiện (BE-09, `[deviation]` — Đợt 3). Thiết bị MQTT: `[deferred]` |
 | Sửa thiết bị | Cập nhật tên, cấu hình |
 | Xóa thiết bị | Xóa khỏi hệ thống + xóa rule liên quan |
 | Xem trạng thái | Online/offline, last_seen, telemetry cuối cùng |
@@ -2110,7 +2224,7 @@ Giao diện duy nhất để user quản lý hệ thống (không có mobile app
 | Chức năng | Mô tả |
 |---|---|
 | Danh sách rule | Bảng: sensor, điều kiện, threshold, target, action |
-| Thêm rule | Form: IF [cảm biến] [nhiệt độ/độ ẩm] [>/<] [ngưỡng] THEN [relay] = [ON/OFF]. Trường đại lượng bắt buộc (§4.7 RE-02, `[deviation]`) |
+| Thêm rule | Form: IF [cảm biến] [nhiệt độ/độ ẩm] [>/<] [ngưỡng] THEN [relay] = [ON/OFF]. Trường đại lượng (`metric`: nhiệt độ/độ ẩm) bắt buộc (§4.7 RE-02, BE-19, `[deviation]` — Đợt 3) |
 | Sửa/Xóa | |
 | Bật/Tắt | Toggle enable/disable |
 
@@ -2224,7 +2338,7 @@ Giao diện duy nhất để user quản lý hệ thống (không có mobile app
 | gateway_id | VARCHAR(32) | FK → Gateway.id | |
 | sensor_device_id | VARCHAR(32) | FK → Device.device_id | Sensor trigger |
 | condition_type | ENUM | 'gt','lt' | `eq` bị bỏ: so bằng số thực không có nghĩa với cảm biến |
-| metric | ENUM | 'temperature','humidity' | **mới**, bắt buộc (§4.7 RE-02) |
+| metric | ENUM | 'temperature','humidity' | **mới**, bắt buộc ở API (§4.7 RE-02); cột nullable ở DB (VarChar 16) để hàng cũ còn đọc được, hàng null được suy ra khi gửi xuống (BE-19) |
 | threshold | FLOAT | NOT NULL | Ngưỡng so sánh |
 | hysteresis | FLOAT | DEFAULT 1.5 | Biên trễ chống dao động tiếp điểm rơ-le (mặc định 1.5) |
 | target_device_id | VARCHAR(32) | FK → Device.device_id | Actuator đích |
@@ -2283,7 +2397,7 @@ Một tài liệu JSON dùng chung cho: bản tin `config/schedule` (cloud → g
 }
 ```
 
-**CS-01 — Một cách viết cho mỗi trường.** `repeat_days`: mảng số 0 = CN … 6 = T7, hoặc `null`. `one_time_date`: `"YYYY-MM-DD"` hoặc `null`; đúng một trong hai khác `null`. `type` ∈ {`automation`, `alarm`}. Rule dùng `sensor_device_id`, `condition_type` ∈ {`gt`,`lt`}, `metric` ∈ {`temperature`,`humidity`}.
+**CS-01 — Một cách viết cho mỗi trường.** `repeat_days`: mảng số 0 = CN … 6 = T7, hoặc `null`. `one_time_date`: `"YYYY-MM-DD"` hoặc `null`; đúng một trong hai khác `null`. `type` ∈ {`automation`, `alarm`}. Rule dùng `sensor_device_id`, `condition_type` ∈ {`gt`,`lt`}, `metric` ∈ {`temperature`,`humidity`} (bắt buộc; thiếu thì chỉ được suy ra một lần theo RE-02 khi nạp dữ liệu cũ). Danh sách cảm biến đi riêng trên `config/devices` (§9.2); `ble_sensors` trong `config/schedule` chỉ còn để tương thích fw ≤ 2.2.1.
 - Lý do: hiện firmware nhận 3 cách viết cho ngày lặp (`repeat_days` chuỗi, `repeat_days_indices`, `repeat_days_mask`) và nhiều alias (`device_id`/`sensor_device_id`, `condition`/`condition_type`); backend thì gán `sensor_temp_01` khi thiếu cảm biến (`broker.js:947`). Mỗi alias là một đường dữ liệu không được test.
 - `[deviation]` — đối soát 7.7, Đợt 3
 
@@ -2461,6 +2575,19 @@ Thêm thiết bị mới.
 ```
 
 
+#### GET /gateways/{gateway_id}/devices/discovered
+
+Cảm biến BLE gateway nhìn thấy nhưng chưa đăng ký (BE-18). Chỉ chủ gateway. Danh sách chỉ ở RAM, mục sống 10 phút, tối đa 32 mục. `[deviation]` — Đợt 3.
+
+**Response 200:**
+```json
+[
+  {"mac_address": "A4:C1:38:12:34:56", "name": "ATC_123456", "rssi": -67,
+   "temperature": 24.6, "humidity": 55.0, "last_seen": "2026-12-14T08:00:00Z"}
+]
+```
+`humidity` vắng hoặc `null` khi cảm biến không đo độ ẩm.
+
 #### PUT /gateways/{gateway_id}/devices/{device_id}
 
 Cập nhật thiết bị.
@@ -2611,6 +2738,7 @@ Lấy danh sách rule.
   {
     "id": 1,
     "sensor_device_id": "sensor_01",
+    "metric": "temperature",
     "condition_type": "gt",
     "threshold": 30.0,
     "hysteresis": 1.5,
@@ -2629,6 +2757,7 @@ Tạo rule mới.
 ```json
 {
   "sensor_device_id": "sensor_01",
+  "metric": "temperature",
   "condition_type": "gt",
   "threshold": 30.0,
   "hysteresis": 1.5,
@@ -2636,6 +2765,8 @@ Tạo rule mới.
   "action_command": "ON"
 }
 ```
+
+`metric` bắt buộc, ∈ {`temperature`, `humidity`}; thiếu hoặc giá trị khác → HTTP 400 (RE-02, BE-19). `[deviation]` — Đợt 3
 
 
 #### PUT /gateways/{gateway_id}/rules/{id}
@@ -2773,6 +2904,21 @@ Tất cả payload là JSON UTF-8.
 ```
 `humidity` vắng mặt khi cảm biến không đo (§4.5 BA-05). `source` = `test` cho dữ liệu bơm từ CLI.
 
+**`config/devices`** (cloud → GW, QoS 1, **retained**; v1.3, BA-11, BE-19) — `[deviation]` mục tiêu fw 2.3.0:
+```json
+{"devices": [{"device_id": "sensor_temp_01", "mac_address": "A4:C1:38:12:34:56"},
+             {"device_id": "sensor_new_02", "mac_address": ""}],
+ "updated_at": 1765612800}
+```
+`mac_address` rỗng = chưa gán MAC (gateway ghép theo tên một lần, BA-03). Danh sách rỗng `{"devices":[]}` là hợp lệ và xoá mọi mục `origin=cloud`. Retained rỗng (xoá, factory reset) không đổi gì ở gateway.
+
+**`ble/discovered`** (GW → cloud, QoS 1, không retain; v1.3, BA-02) — `[deviation]` mục tiêu fw 2.3.0:
+```json
+{"mac_address": "A4:C1:38:12:34:56", "name": "ATC_123456", "rssi": -67,
+ "temperature": 24.6, "humidity": 55.0, "format": "bthome"}
+```
+Một đối tượng cho mỗi bản tin; `humidity` vắng khi gói không có độ ẩm (BA-05); tối đa 1 bản tin mỗi 60 s cho mỗi MAC.
+
 **`health`** (GW → cloud, QoS 0, mỗi `publish_interval_s`):
 ```json
 {"uptime_s": 86400, "free_heap": 123456, "largest_free_block": 65536,
@@ -2829,11 +2975,11 @@ Tất cả payload là JSON UTF-8.
 |---|---|
 | **Actor** | User |
 | **Precondition** | Gateway đã online |
-| **Main Flow** | 1. Cảm biến mới bật nguồn; gateway thấy nó, ghi vào bảng discovered, publish `ble/discovered` (§4.5 BA-02). Số đo của nó **chưa** vào rule |
-| | 2. User mở Web App → Thiết bị → mục "Cảm biến phát hiện" → Thêm (hoặc nhập tay device_id, tên, MAC) |
-| | 3. Backend lưu DB → publish `config/schedule` có `ble_sensors` mới |
-| | 4. Gateway lưu danh sách vào storage (BA-01) → số đo bắt đầu vào rule engine |
-| **Trạng thái** | `[deviation]` — hiện backend tự tạo Device từ mọi telemetry lạ (đối soát 10.1) |
+| **Main Flow** | 1. Cảm biến mới bật nguồn; gateway thấy nó, ghi vào bảng discovered, publish `ble/discovered` (§4.5 BA-02). Số đo của nó **chưa** vào rule. Backend giữ nó trong danh sách discovered (RAM, 10 phút, BE-18) |
+| | 2. User mở Web App → Thiết bị → mục "Cảm biến phát hiện" → Thêm (hoặc nhập tay device_id, tên, MAC). Cách khác, không cần cloud: bấm Thêm trên dashboard local của gateway (cần X-API-Key) hoặc CLI `ble reg <id> [mac]` (BA-11, BA-12) |
+| | 3. Cloud: backend lưu DB → publish retained `config/devices` (và `config/schedule` có `ble_sensors` cho gateway cũ) |
+| | 4. Gateway lưu danh sách vào storage (BA-01; origin `cloud` hoặc `local`) → số đo bắt đầu vào rule engine |
+| **Trạng thái** | `[deviation]` — hiện backend tự tạo Device từ mọi telemetry lạ (đối soát 10.1); mục tiêu: Đợt 3, fw 2.3.0 |
 | **Postcondition** | Thiết bị xuất hiện trên Gateway, bắt đầu đọc telemetry |
 
 ### UC-03: Tạo automation rule
@@ -2919,7 +3065,7 @@ Tất cả payload là JSON UTF-8.
 
 | Lỗi | Phát hiện bởi | Xử lý | Hậu quả |
 |---|---|---|---|
-| Cảm biến BLE im > 60 s | `ble_adapter` (BA-04) | Post `EVT_DEVICE_OFFLINE_ALERT` | Sưởi và máy hút ẩm của nó TẮT (§4.10 RC-08/09). `[deviation]` |
+| Cảm biến BLE im > 60 s | `ble_adapter` (BA-04) | Post `EVT_DEVICE_OFFLINE_ALERT` đúng một lần cho cảm biến đó | Phía rule (RE-08): rule của cảm biến đó trên relay 2/3 đang BẬT → TẮT, lockout 300 s (RE-07) — `[deviation]`, mục tiêu fw 2.3.0. Phía relay (§4.10 RC-07/08/09: sưởi và máy hút ẩm TẮT độc lập với rule): `[deferred]` tới Đợt R |
 | MQTT broker mất kết nối | esp-mqtt stack | Post `EVT_MQTT_DISCONNECTED`, thử lại ~10 s | Mất điều khiển từ cloud; mọi chức năng tại chỗ vẫn chạy |
 | Wi-Fi mất | esp_wifi stack | Post `EVT_WIFI_LOST` | Chuyển sang offline mode, telemetry vào SD queue |
 | Event queue đầy | `event_bus_post()` | Log WARN, trả pdFALSE, tự do giải phóng payload | Không rò rỉ RAM; cần rà soát non-blocking handler |
@@ -3186,7 +3332,7 @@ Bảng tiêu chí nghiệm thu dưới đây map từng tính năng Must-have (M
 | ID | Tính năng | UC liên quan | Tiêu chí Pass | Tiêu chí Fail |
 |---|---|---|---|---|
 | M01 | Hiển thị giờ, ngày, nhiệt độ trên OLED | UC-01 | OLED hiển thị đúng giờ hiện tại (± 5s so với NTP), ngày, nhiệt độ đọc từ sensor. Tự cập nhật mỗi giây | Giờ sai > 1 phút, hoặc OLED trống/không phản hồi sau boot |
-| M02 | Quét & Đọc Telemetry BLE Sensor | UC-02, UC-03 | Gateway quét thụ động (Passive Advertisement Scan), bóc tách nhiệt ẩm từ ≥ 1 BLE sensor **đã đăng ký**; cảm biến chưa đăng ký không ảnh hưởng rule (BA-02). Hiển thị lên OLED & Web App | Không nhận được beacon sau 60 s; `valid` luôn false; **cảm biến lạ điều khiển được relay**; độ ẩm hiển thị khi cảm biến không đo độ ẩm |
+| M02 | Quét & Đọc Telemetry BLE Sensor | UC-02, UC-03 | Gateway quét thụ động (Passive Advertisement Scan), bóc tách nhiệt ẩm từ ≥ 1 BLE sensor **đã đăng ký**; cảm biến chưa đăng ký không ảnh hưởng rule (BA-02). Hiển thị lên OLED & Web App | Không nhận được beacon sau 60 s; `valid` luôn false; **cảm biến lạ điều khiển được relay**; độ ẩm hiển thị (hoặc có giá trị 60 %) khi cảm biến không đo độ ẩm (BA-05) |
 | M03 | Điều khiển cơ cấu chấp hành Relay nội bộ & Phản hồi ACK | UC-02, UC-03 | Gateway nhận lệnh từ Web App/MQTT hoặc Rule Engine, điều khiển bật/tắt đúng kênh Relay vật lý (GPIO 15..18), tuân thủ khóa liên động an toàn và gửi phản hồi ACK thành công | Lệnh điều khiển không làm đổi trạng thái Relay, hoặc vi phạm khóa liên động giữa Quạt và Sưởi |
 | M04 | Rule Engine: IF condition THEN action | UC-03 | Tạo rule "IF sensor_01 > 30 THEN fan_01 = ON" trên Web. Khi sensor báo 31°C → quạt bật trong < 5s. Khi sensor báo 29°C → quạt không bật (hoặc tắt nếu có rule ngược) | Rule không trigger khi điều kiện thỏa, hoặc trigger sai (false positive) |
 | M05 | Local Scheduler: automation/alarm theo giờ | UC-04 | Tạo schedule "17:30 bật đèn" trên Web. Đến 17:30 → đèn bật tự động (± 5s). Tạo alarm "06:30" → đến 06:30 buzzer kêu | Schedule không trigger đúng giờ (sai > 10s), hoặc trigger trùng (bắn 2 lần cùng phút) |
@@ -3210,10 +3356,10 @@ Bảng tiêu chí nghiệm thu dưới đây map từng tính năng Must-have (M
 | S01 | MQTT over TLS | Gateway kết nối broker qua `mqtts://` port 8883. Wireshark xác nhận traffic encrypted | Cần broker hỗ trợ TLS |
 | S02 | (chuyển lên Must, §12.4) | — | Xem FR-SEC-03 |
 | S03 | OTA firmware update | Upload qua **web local** (API key) → ghi phân vùng OTA → reboot; image lỗi khi boot → tự quay về bản cũ (rollback, `[deviation]` Đợt 4). OTA từ cloud: `[deferred]` | |
-| S04 | BLE discovery | Như UC-02 v1.1 (BA-02, BE-09) | `[deviation]` |
+| S04 | BLE discovery | Như UC-02 (BA-02, BA-11, BE-09, BE-18): cảm biến lạ hiện trên web cloud và web local, thêm được; số đo của nó không điều khiển relay | `[deviation]` — mục tiêu fw 2.3.0; contract FR-BLE-02/07/08, FR-BE-03 |
 | S05 | Event logging + lịch sử | Web App hiển thị timeline event, lọc theo loại, phân trang hoạt động | |
 | S06 | Trang OLED | 4 trang, chuyển bằng nút GPIO 4 (không tự chuyển) | `[implemented]` |
-| **S07** | **BLE Sensor Dynamic Registration qua Serial CLI & Web** | **Lệnh `ble reg <id> [mac]` đăng ký và gán ID thành công thiết bị cảm biến mới mà không cần biên dịch lại firmware.** | |
+| **S07** | **BLE Sensor Dynamic Registration qua Serial CLI, web local & web cloud** | **Lệnh `ble reg <id> [mac]` đăng ký và gán ID thành công thiết bị cảm biến mới mà không cần biên dịch lại firmware; mục còn sau reboot (BA-01).** | `[deviation]` — mục tiêu fw 2.3.0; contract FR-BLE-04, FR-BLE-08 |
 | **S08** | **Mất cảm biến → fail-safe + cảnh báo** | **Như FR-BLE-03 và FR-RELAY-01 case 9–10; OLED hiện cảnh báo, buzzer kêu ngắn một lần** | **Nâng lên Must** vì là điều kiện an toàn của máy sưởi. `[deviation]` |
 
 ### 14.4 Quy trình nghiệm thu

@@ -41,6 +41,7 @@ static char s_mqtt_password[64] = {0};
 static char s_status_topic[64] = {0};
 static char s_cmd_sub_topic[64] = {0};
 static char s_sched_sub_topic[64] = {0};
+static char s_devices_sub_topic[64] = {0};
 static char s_unclaim_sub_topic[80] = {0};
 static char s_announce_topic[80] = {0};
 static mqtt_adapter_puback_cb_t s_puback_cb = NULL;
@@ -215,6 +216,22 @@ static void process_mqtt_message(const char *topic, const char *data)
         } else {
             ESP_LOGW(TAG, "Failed to parse schedule config JSON from %s", topic);
         }
+    } else if (strstr(topic, "/config/devices") != NULL) {
+        if (s_ignore_retained_config && s_rx_retain) {
+            ESP_LOGW(TAG, "Ignoring stale retained config/devices after factory reset");
+            return;
+        }
+        // Cloud sensor list (authoritative for fw >= 2.3.0). Invalid JSON is ignored; zero-length
+        // payloads never reach here (no buffer is allocated for them).
+        cJSON *json = cJSON_Parse(data);
+        if (json != NULL) {
+            if (ble_adapter_apply_cloud_devices(json) < 0) {
+                ESP_LOGW(TAG, "config/devices payload is not a valid device list, ignored");
+            }
+            cJSON_Delete(json);
+        } else {
+            ESP_LOGW(TAG, "Failed to parse config/devices JSON from %s", topic);
+        }
     } else if ((s_unclaim_sub_topic[0] != '\0' && strcmp(topic, s_unclaim_sub_topic) == 0) ||
                strstr(topic, "/system/unclaim") != NULL) {
         ESP_LOGW(TAG, "Received cloud unclaim on '%s': rotating Claim PIN and re-announcing", topic);
@@ -259,6 +276,11 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
             }
         }
 
+        if (s_ignore_retained_config && s_devices_sub_topic[0] != '\0') {
+            // the backend clears it too; drop the previous owner's sensor list from the broker
+            esp_mqtt_client_enqueue(s_client, s_devices_sub_topic, "", 0, 1, 1, true);
+        }
+
         if (s_clear_retained_sched_on_connect && s_sched_sub_topic[0] != '\0') {
             esp_mqtt_client_enqueue(s_client, s_sched_sub_topic, "", 0, 1, 1, true);
             s_clear_retained_sched_on_connect = false;
@@ -267,9 +289,10 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
         // Subscribe topic lenh, schedule va system/unclaim (FSD §4.6.4 & PA2)
         esp_mqtt_client_subscribe(s_client, s_cmd_sub_topic, 1);
         esp_mqtt_client_subscribe(s_client, s_sched_sub_topic, 1);
+        esp_mqtt_client_subscribe(s_client, s_devices_sub_topic, 1);
         esp_mqtt_client_subscribe(s_client, s_unclaim_sub_topic, 1);
-        ESP_LOGI(TAG, "Subscribed to '%s', '%s', and '%s'",
-                 s_cmd_sub_topic, s_sched_sub_topic, s_unclaim_sub_topic);
+        ESP_LOGI(TAG, "Subscribed to '%s', '%s', '%s' and '%s'",
+                 s_cmd_sub_topic, s_sched_sub_topic, s_devices_sub_topic, s_unclaim_sub_topic);
 
         publish_gateway_announce();
 
@@ -437,6 +460,7 @@ void mqtt_adapter_init(const char *broker_uri, const char *gateway_id, const cha
     snprintf(s_status_topic, sizeof(s_status_topic), "gateway/%s/status", s_gateway_id);
     snprintf(s_cmd_sub_topic, sizeof(s_cmd_sub_topic), "gateway/%s/device/+/command", s_gateway_id);
     snprintf(s_sched_sub_topic, sizeof(s_sched_sub_topic), "gateway/%s/config/schedule", s_gateway_id);
+    snprintf(s_devices_sub_topic, sizeof(s_devices_sub_topic), "gateway/%s/config/devices", s_gateway_id);
     snprintf(s_unclaim_sub_topic, sizeof(s_unclaim_sub_topic), "gateway/%s/system/unclaim", s_gateway_id);
     snprintf(s_announce_topic, sizeof(s_announce_topic), "gateway/%s/announce", s_gateway_id);
 
@@ -522,6 +546,12 @@ bool mqtt_adapter_publish(const char *topic_suffix, const char *payload_json)
 {
     // FSD MA-03: events, ACKs, alarms, sync → QoS 1
     return mqtt_adapter_publish_ex(topic_suffix, payload_json, 1, false) >= 0;
+}
+
+bool mqtt_adapter_publish_discovered(const char *payload_json)
+{
+    // BA-02: QoS 1, not retained
+    return mqtt_adapter_publish_ex("ble/discovered", payload_json, 1, false) >= 0;
 }
 
 void mqtt_adapter_set_puback_cb(mqtt_adapter_puback_cb_t cb)

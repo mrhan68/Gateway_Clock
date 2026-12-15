@@ -81,6 +81,7 @@ bool display_is_alarm_active(void);
  * @brief Doc gia tri nhiet do, do am hien tai da luu tren man hinh
  */
 float display_get_latest_temp(void);
+/** @return latest humidity, or NAN when the latest reading carried no humidity (has_humidity=false) */
 float display_get_latest_hum(void);
 bool  display_get_latest_valid(void);
 

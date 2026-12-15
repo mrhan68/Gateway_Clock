@@ -7,11 +7,6 @@ const { GATEWAY_LIMITS, assertBelowLimit } = require('./limits');
 const broker = require('../mqtt/broker');
 const { DEFAULT_ACTUATOR_NAMES } = require('../mqtt/relayAliases');
 
-const STANDARD_SENSOR_DEFAULTS = {
-  sensor_temp_01: { name: 'Cảm biến Nhiệt độ (BTHome)', deviceType: 'sensor', protocol: 'ble' },
-  sensor_hum_01: { name: 'Cảm biến Độ ẩm (BTHome)', deviceType: 'sensor', protocol: 'ble' }
-};
-
 const STANDARD_ACTUATOR_IDS = new Set([
   'fan_01',
   'heater_01',
@@ -23,21 +18,15 @@ const STANDARD_ACTUATOR_IDS = new Set([
   'relay_4'
 ]);
 
-async function ensureKnownDevice(gatewayId, deviceId, role) {
+async function ensureTargetDevice(gatewayId, deviceId) {
+  const role = 'target';
   const existing = await prisma.device.findFirst({
     where: { gatewayId, deviceId }
   });
   if (existing) return existing;
 
   let deviceData = null;
-  if (role === 'sensor' && STANDARD_SENSOR_DEFAULTS[deviceId]) {
-    deviceData = {
-      gatewayId,
-      deviceId,
-      ...STANDARD_SENSOR_DEFAULTS[deviceId],
-      status: 'online'
-    };
-  } else if (role === 'target' && STANDARD_ACTUATOR_IDS.has(deviceId)) {
+  if (STANDARD_ACTUATOR_IDS.has(deviceId)) {
     deviceData = {
       gatewayId,
       deviceId,
@@ -51,7 +40,7 @@ async function ensureKnownDevice(gatewayId, deviceId, role) {
   if (!deviceData) {
     throw createError(
       'DEVICE_NOT_FOUND',
-      `${role === 'sensor' ? 'Sensor' : 'Target'} device '${deviceId}' not found in gateway '${gatewayId}'`
+      `Target device '${deviceId}' not found in gateway '${gatewayId}'`
     );
   }
 
@@ -64,6 +53,8 @@ async function ensureKnownDevice(gatewayId, deviceId, role) {
     throw err;
   }
 }
+
+const inferMetric = (sensorId, targetId) => broker.inferMetricFromSensorId(sensorId, targetId);
 
 function defaultHysteresisForSensor(sensorDeviceId) {
   return String(sensorDeviceId || '').toLowerCase().includes('hum') ? 2.0 : 1.5;
@@ -120,6 +111,7 @@ async function listRules(req, res, next) {
       cooldown_s: r.cooldownS ?? 60,
       target_device_id: r.targetDeviceId,
       action_command: r.actionCommand,
+      metric: r.metric || inferMetric(r.sensorDeviceId, r.targetDeviceId),
       enabled: r.enabled,
       created_at: r.createdAt
     }));
@@ -138,7 +130,7 @@ async function createRule(req, res, next) {
     const { gateway_id } = req.params;
     const {
       sensor_device_id, condition_type, threshold,
-      hysteresis, cooldown_s,
+      hysteresis, cooldown_s, metric,
       target_device_id, action_command, enabled = true
     } = req.body;
 
@@ -160,9 +152,9 @@ async function createRule(req, res, next) {
     );
     const resolvedCooldown = parseNonNegativeInt(cooldown_s, 60);
 
-    // Verify or auto-create standard sensor & target devices
-    await ensureKnownDevice(gateway_id, sensor_device_id, 'sensor');
-    await ensureKnownDevice(gateway_id, target_device_id, 'target');
+    // GOAL-011: sensors are registered explicitly, never created by a rule. Only the
+    // actuator/relay target may still be ensured.
+    await ensureTargetDevice(gateway_id, target_device_id);
 
     const rule = await prisma.automationRule.create({
       data: {
@@ -174,6 +166,7 @@ async function createRule(req, res, next) {
         cooldownS: resolvedCooldown,
         targetDeviceId: target_device_id,
         actionCommand: action_command,
+        metric,
         enabled
       }
     });
@@ -185,6 +178,7 @@ async function createRule(req, res, next) {
 
     res.status(201).json({
       id: rule.id,
+      metric: rule.metric ?? metric,
       hysteresis: rule.hysteresis ?? resolvedHysteresis,
       cooldown_s: rule.cooldownS ?? resolvedCooldown,
       message: 'Automation rule created successfully'
@@ -202,7 +196,7 @@ async function updateRule(req, res, next) {
     const { gateway_id, id } = req.params;
     const {
       sensor_device_id, condition_type, threshold,
-      hysteresis, cooldown_s,
+      hysteresis, cooldown_s, metric,
       target_device_id, action_command, enabled
     } = req.body;
 
@@ -225,6 +219,7 @@ async function updateRule(req, res, next) {
         cooldownS: parsedCooldown,
         targetDeviceId: target_device_id ?? undefined,
         actionCommand: action_command ?? undefined,
+        metric: metric ?? undefined,
         enabled: enabled ?? undefined
       }
     });
@@ -236,6 +231,7 @@ async function updateRule(req, res, next) {
 
     res.json({
       id: rule.id,
+      metric: rule.metric ?? metric,
       hysteresis: rule.hysteresis ?? parsedHysteresis,
       cooldown_s: rule.cooldownS ?? parsedCooldown,
       message: 'Rule updated successfully'

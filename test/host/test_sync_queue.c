@@ -8,11 +8,13 @@
 #include <unistd.h>
 #include <sys/stat.h>
 
-static char s_path[64];
+static char s_path[256];
 
 static FILE *fresh_file(void)
 {
-    snprintf(s_path, sizeof(s_path), "/tmp/scg_sq_%d.bin", (int)getpid());
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp) tmp = "/tmp";
+    snprintf(s_path, sizeof(s_path), "%s/scg_sq_%d.bin", tmp, (int)getpid());
     unlink(s_path);
     FILE *f = fopen(s_path, "w+b");
     return f;

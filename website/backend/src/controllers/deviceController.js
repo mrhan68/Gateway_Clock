@@ -32,6 +32,31 @@ function formatCapabilitiesForDb(caps) {
   return JSON.stringify(caps);
 }
 
+// BLE list changed: retained config/devices (new firmware) + schedule config with ble_sensors
+// (firmware <= 2.2.1). Fire and forget, failures are logged only.
+function publishBleConfig(gatewayId) {
+  const log = (err) => console.error('[DEVICE] Failed to publish BLE config to gateway:', err.message);
+  if (typeof broker.publishDevicesConfig === 'function') {
+    Promise.resolve(broker.publishDevicesConfig(gatewayId)).catch(log);
+  }
+  if (typeof broker.publishScheduleConfig === 'function') {
+    Promise.resolve(broker.publishScheduleConfig(gatewayId, { skipDevices: true })).catch(log);
+  }
+}
+
+/**
+ * GET /gateways/{gateway_id}/devices/discovered — in-memory list (GOAL-012).
+ * Owner check is done by router.param('gateway_id').
+ */
+async function listDiscoveredDevices(req, res, next) {
+  try {
+    const list = await broker.getDiscoveredDevices(req.params.gateway_id);
+    res.json(Array.isArray(list) ? list : []);
+  } catch (err) {
+    next(err);
+  }
+}
+
 /**
  * GET /gateways/{gateway_id}/devices
  */
@@ -155,9 +180,7 @@ async function createDevice(req, res, next) {
     });
 
     if (protocol === 'ble' && typeof broker.publishScheduleConfig === 'function') {
-      broker.publishScheduleConfig(gateway_id).catch((err) => {
-        console.error('[DEVICE] Failed to publish BLE config to gateway:', err.message);
-      });
+      publishBleConfig(gateway_id);
     }
 
     res.status(201).json({
@@ -201,9 +224,7 @@ async function updateDevice(req, res, next) {
     }
 
     if ((device.protocol === 'ble' || protocol === 'ble') && typeof broker.publishScheduleConfig === 'function') {
-      broker.publishScheduleConfig(gateway_id).catch((err) => {
-        console.error('[DEVICE] Failed to publish BLE config to gateway:', err.message);
-      });
+      publishBleConfig(gateway_id);
     }
 
     res.json({ id: device.id, device_id: device.deviceId });
@@ -252,9 +273,7 @@ async function deleteDevice(req, res, next) {
     });
 
     if (deleted?.protocol === 'ble' && typeof broker.publishScheduleConfig === 'function') {
-      broker.publishScheduleConfig(gateway_id).catch((err) => {
-        console.error('[DEVICE] Failed to publish BLE config to gateway:', err.message);
-      });
+      publishBleConfig(gateway_id);
     }
 
     res.status(204).send();
@@ -326,6 +345,7 @@ async function sendDeviceCommand(req, res, next) {
 
 module.exports = {
   listDevices,
+  listDiscoveredDevices,
   createDevice,
   updateDevice,
   deleteDevice,

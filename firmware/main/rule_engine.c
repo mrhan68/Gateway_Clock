@@ -118,6 +118,14 @@ static void normalize_rule_target(const char *target, char *out, size_t out_sz)
     out[out_sz - 1] = '\0';
 }
 
+static const char *metric_to_string(rule_metric_t m)
+{
+    return (m == RULE_METRIC_HUMIDITY) ? "humidity" : "temperature";
+}
+
+/* Set by parse_rule_item() when a rule had no "metric" and one was inferred. */
+static bool s_metric_inferred = false;
+
 static cJSON *build_rules_json_array_locked(void)
 {
     cJSON *arr = cJSON_CreateArray();
@@ -128,6 +136,7 @@ static cJSON *build_rules_json_array_locked(void)
         if (!item) continue;
         cJSON_AddNumberToObject(item, "id", s_rules[i].id);
         cJSON_AddStringToObject(item, "sensor_device_id", s_rules[i].device_id);
+        cJSON_AddStringToObject(item, "metric", metric_to_string(s_rules[i].metric));
         cJSON_AddStringToObject(item, "condition_type",
             (s_rules[i].condition_type == RULE_CONDITION_SENSOR_GT) ? "gt" : "lt");
         cJSON_AddNumberToObject(item, "threshold", s_rules[i].threshold);
@@ -205,12 +214,31 @@ static bool parse_rule_item(const cJSON *item, automation_rule_t *r)
         r->condition_type = (rule_condition_type_t)cond->valueint;
     }
 
+    normalize_rule_target(target->valuestring, r->target_device_id, sizeof(r->target_device_id));
+
+    // RE-02: explicit metric; an unknown value rejects the rule. A missing metric is inferred once
+    // (legacy rules) and the caller rewrites the stored file.
+    const cJSON *metric = cJSON_GetObjectItem(item, "metric");
+    if (metric != NULL) {
+        if (cJSON_IsString(metric) && strcmp(metric->valuestring, "temperature") == 0) {
+            r->metric = RULE_METRIC_TEMPERATURE;
+        } else if (cJSON_IsString(metric) && strcmp(metric->valuestring, "humidity") == 0) {
+            r->metric = RULE_METRIC_HUMIDITY;
+        } else {
+            return false;
+        }
+    } else {
+        r->metric = (strstr(r->device_id, "hum") != NULL ||
+                     strcmp(r->target_device_id, "relay_3") == 0)
+                    ? RULE_METRIC_HUMIDITY : RULE_METRIC_TEMPERATURE;
+        s_metric_inferred = true;
+    }
+
     r->threshold = (float)thresh->valuedouble;
-    float default_hyst = (strstr(r->device_id, "hum") != NULL) ? 2.0f : 1.5f;
+    float default_hyst = (r->metric == RULE_METRIC_HUMIDITY) ? 2.0f : 1.5f;
     r->hysteresis = (hyst && cJSON_IsNumber(hyst) && hyst->valuedouble > 0) ? (float)hyst->valuedouble : default_hyst;
     r->cooldown_s = (cool && cJSON_IsNumber(cool) && cool->valueint > 0) ? (uint32_t)cool->valueint : 60;
 
-    normalize_rule_target(target->valuestring, r->target_device_id, sizeof(r->target_device_id));
     strncpy(r->action_command, act->valuestring, sizeof(r->action_command) - 1);
     r->is_active = (en != NULL) ? cJSON_IsTrue(en) : true;
     return true;
@@ -235,6 +263,7 @@ static bool parse_rules_buffer(const char *buf)
 
     int count = cJSON_GetArraySize(arr);
     s_rule_count = 0;
+    s_metric_inferred = false;
     for (int i = 0; i < count && s_rule_count < MAX_RULES; i++) {
         cJSON *item = cJSON_GetArrayItem(arr, i);
         automation_rule_t r;
@@ -269,6 +298,11 @@ static void load_rules_from_storage(void)
         s_rule_count = 0;
     }
     free(buf);
+    if (s_metric_inferred && s_rule_count > 0) {
+        // One-time legacy migration: persist the inferred metric.
+        save_rules_to_storage();
+        ESP_LOGI(TAG, "Legacy rules migrated: metric inferred and rewritten");
+    }
     ESP_LOGI(TAG, "Loaded %d rules from storage", s_rule_count);
 }
 
@@ -322,7 +356,8 @@ bool rule_engine_apply_cloud_json(const cJSON *rules_arr)
                 }
                 if (strcmp(prev_rules[p].device_id, r.device_id) == 0 &&
                     strcmp(prev_rules[p].target_device_id, r.target_device_id) == 0 &&
-                    prev_rules[p].condition_type == r.condition_type) {
+                    prev_rules[p].condition_type == r.condition_type &&
+                    prev_rules[p].metric == r.metric) {
                     r.current_state = prev_rules[p].current_state;
                     r.last_triggered_mono_us = prev_rules[p].last_triggered_mono_us;
                     r.lockout_until_mono_us = prev_rules[p].lockout_until_mono_us;
@@ -385,7 +420,7 @@ bool rule_engine_add_rule(const automation_rule_t *rule)
     automation_rule_t norm = *rule;
     normalize_rule_target(rule->target_device_id, norm.target_device_id, sizeof(norm.target_device_id));
     if (norm.hysteresis <= 0.0f) {
-        norm.hysteresis = (strstr(norm.device_id, "hum") != NULL) ? 2.0f : 1.5f;
+        norm.hysteresis = (norm.metric == RULE_METRIC_HUMIDITY) ? 2.0f : 1.5f;
     }
     if (norm.cooldown_s == 0) {
         norm.cooldown_s = 60;
@@ -528,11 +563,11 @@ int rule_engine_evaluate_telemetry(const sensor_telemetry_t *telem)
         automation_rule_t *r = &s_rules[i];
         if (!r->is_active) continue;
 
-        bool device_match = (strcmp(r->device_id, telem->device_id) == 0) ||
-                            (strstr(r->device_id, "hum") != NULL &&
-                             telem->humidity > 0.0f &&
-                             strstr(telem->device_id, "temp") != NULL);
-        if (!device_match) {
+        // RE-02: exact device match; humidity rules need a real humidity reading.
+        if (strcmp(r->device_id, telem->device_id) != 0) {
+            continue;
+        }
+        if (r->metric == RULE_METRIC_HUMIDITY && !telem->has_humidity) {
             continue;
         }
 
@@ -550,12 +585,7 @@ int rule_engine_evaluate_telemetry(const sensor_telemetry_t *telem)
             continue;
         }
 
-        float val = telem->value;
-        if ((strstr(r->device_id, "hum") != NULL ||
-             strstr(r->target_device_id, "relay_3") != NULL ||
-             strstr(r->target_device_id, "dehum") != NULL) && telem->humidity > 0.0f) {
-            val = telem->humidity;
-        }
+        float val = (r->metric == RULE_METRIC_HUMIDITY) ? telem->humidity : telem->temperature;
 
         float hyst = (r->hysteresis > 0.0f) ? r->hysteresis : 1.5f;
         int64_t cooldown_us = (r->cooldown_s > 0) ? ((int64_t)r->cooldown_s * 1000000ULL) : 60000000ULL;
@@ -792,8 +822,12 @@ static void on_device_offline_alert(const gateway_event_t *evt)
         lock_rules();
         for (int i = 0; i < s_rule_count; i++) {
             automation_rule_t *r = &s_rules[i];
-            if (strcmp(r->device_id, alert->device_id) == 0) {
-                // If sensor offline or corrupted: engage 300s lockout, mark current_state false
+            // RE-08: only active rules of this sensor that are ON and drive relay_2/relay_3
+            int t_idx = target_to_relay_index(r->target_device_id);
+            if (r->is_active && r->current_state &&
+                (t_idx == 1 || t_idx == 2) &&
+                strcmp(r->device_id, alert->device_id) == 0) {
+                // Engage 300s lockout, mark current_state false
                 r->current_state = false;
                 r->lockout_until_mono_us = esp_timer_get_time() + 300000000ULL;
                 r->lockout_until_ts = get_current_epoch() + 300;

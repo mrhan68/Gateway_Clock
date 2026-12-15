@@ -18,6 +18,9 @@ const validate = (req, res, next) => {
 // GET /gateways/{gateway_id}/devices
 router.get('/:gateway_id/devices', gatewayIdRules, validate, deviceController.listDevices);
 
+// GET /gateways/{gateway_id}/devices/discovered (in-memory, owner-checked via router.param)
+router.get('/:gateway_id/devices/discovered', gatewayIdRules, validate, deviceController.listDiscoveredDevices);
+
 // POST /gateways/{gateway_id}/devices
 router.post('/:gateway_id/devices', [...gatewayIdRules, ...deviceRules], validate, deviceController.createDevice);
 

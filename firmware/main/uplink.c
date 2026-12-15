@@ -1,6 +1,7 @@
 #include "uplink.h"
 #include <stdio.h>
 #include <string.h>
+#include <math.h>
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -30,9 +31,16 @@ static void on_ble_device_data(const gateway_event_t *evt)
         if (mqtt_adapter_is_connected()) {
             char payload[160];
             uint64_t uptime_s = esp_timer_get_time() / 1000000ULL;
-            snprintf(payload, sizeof(payload),
-                     "{\"device_id\":\"%s\",\"temperature\":%.2f,\"humidity\":%.2f,\"uptime_s\":%llu,\"valid\":%s}",
-                     t->device_id, t->temperature, t->humidity, uptime_s, t->valid ? "true" : "false");
+            if (t->has_humidity) {
+                snprintf(payload, sizeof(payload),
+                         "{\"device_id\":\"%s\",\"temperature\":%.2f,\"humidity\":%.2f,\"uptime_s\":%llu,\"valid\":%s}",
+                         t->device_id, t->temperature, t->humidity, uptime_s, t->valid ? "true" : "false");
+            } else {
+                // TASK-006: no humidity in the packet -> omit the key (never a substituted value)
+                snprintf(payload, sizeof(payload),
+                         "{\"device_id\":\"%s\",\"temperature\":%.2f,\"uptime_s\":%llu,\"valid\":%s}",
+                         t->device_id, t->temperature, uptime_s, t->valid ? "true" : "false");
+            }
             mqtt_adapter_publish_ex("telemetry", payload, 0, false);   // MA-03: periodic readings QoS 0
             ESP_LOGI(TAG, "Sensor telemetry forwarded to MQTT: %s", payload);
         }
@@ -63,10 +71,16 @@ static void uplink_task(void *pvParameters)
                 char payload[224];
                 if (display_get_latest_valid()) {
                     float cur_temp = display_get_latest_temp();
-                    float cur_hum = display_get_latest_hum();
-                    snprintf(payload, sizeof(payload),
-                             "{\"uptime_s\":%llu,\"free_heap\":%lu,\"ip\":\"%s\",\"rtc_time\":\"%s\",\"temperature\":%.1f,\"humidity\":%.1f}",
-                             uptime_s, (unsigned long)free_heap, ip, rtc_time, cur_temp, cur_hum);
+                    float cur_hum = display_get_latest_hum();   // NAN when the latest reading has no humidity
+                    if (isnan(cur_hum)) {
+                        snprintf(payload, sizeof(payload),
+                                 "{\"uptime_s\":%llu,\"free_heap\":%lu,\"ip\":\"%s\",\"rtc_time\":\"%s\",\"temperature\":%.1f}",
+                                 uptime_s, (unsigned long)free_heap, ip, rtc_time, cur_temp);
+                    } else {
+                        snprintf(payload, sizeof(payload),
+                                 "{\"uptime_s\":%llu,\"free_heap\":%lu,\"ip\":\"%s\",\"rtc_time\":\"%s\",\"temperature\":%.1f,\"humidity\":%.1f}",
+                                 uptime_s, (unsigned long)free_heap, ip, rtc_time, cur_temp, cur_hum);
+                    }
                 } else {
                     snprintf(payload, sizeof(payload),
                              "{\"uptime_s\":%llu,\"free_heap\":%lu,\"ip\":\"%s\",\"rtc_time\":\"%s\"}",

@@ -7,19 +7,21 @@
 #include <unistd.h>
 #include <sys/stat.h>
 
-static char s_dir[64];
+static char s_dir[256];
 
 static void fresh_dir(void)
 {
-    snprintf(s_dir, sizeof(s_dir), "/tmp/scg_ab_%d", (int)getpid());
-    char cmd[128];
-    snprintf(cmd, sizeof(cmd), "rm -rf %s && mkdir -p %s", s_dir, s_dir);
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp) tmp = "/tmp";
+    snprintf(s_dir, sizeof(s_dir), "%s/scg_ab_%d", tmp, (int)getpid());
+    char cmd[640];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s' && mkdir -p '%s'", s_dir, s_dir);
     (void)system(cmd);
 }
 
 static void corrupt_byte(const char *name, char which, long offset)
 {
-    char p[128];
+    char p[320];
     snprintf(p, sizeof(p), "%s/%s.%c", s_dir, name, which);
     FILE *f = fopen(p, "r+b");
     if (!f) return;
@@ -32,7 +34,7 @@ static void corrupt_byte(const char *name, char which, long offset)
 
 static bool exists(const char *name, char which)
 {
-    char p[128];
+    char p[320];
     struct stat st;
     snprintf(p, sizeof(p), "%s/%s.%c", s_dir, name, which);
     return stat(p, &st) == 0;
@@ -142,7 +144,7 @@ void run_storage_ab_tests(void)
     RUN_TEST(test_write_after_corruption_targets_bad_copy);
     RUN_TEST(test_empty_payload_is_valid);
     RUN_TEST(test_remove_deletes_both);
-    char cmd[96];
+    char cmd[320];
     snprintf(cmd, sizeof(cmd), "rm -rf %s", s_dir);
     (void)system(cmd);
 }

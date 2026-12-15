@@ -84,14 +84,16 @@ static void test_multi_metric_ble_packet_triggers_humidity_rule(void) {
     hum_rule.cooldown_s = 60;
     strncpy(hum_rule.target_device_id, "relay_3", sizeof(hum_rule.target_device_id) - 1);
     strncpy(hum_rule.action_command, "ON", sizeof(hum_rule.action_command) - 1);
+    hum_rule.metric = RULE_METRIC_HUMIDITY;
     hum_rule.is_active = true;
     TEST_ASSERT_TRUE(rule_engine_add_rule(&hum_rule));
 
-    // Combined temp+hum packet arriving under device_id="sensor_temp_01"
+    // Combined temp+hum packet from the rule's own sensor (exact device match)
     sensor_telemetry_t telem = {0};
-    strncpy(telem.device_id, "sensor_temp_01", sizeof(telem.device_id) - 1);
+    strncpy(telem.device_id, "sensor_hum_01", sizeof(telem.device_id) - 1);
     telem.temperature = 26.0f;
     telem.humidity = 80.0f;
+    telem.has_humidity = true;
     telem.valid = true;
 
     TEST_ASSERT_EQUAL_INT(1, rule_engine_evaluate_telemetry(&telem));
@@ -320,6 +322,184 @@ static void test_sup05_safe_mode_skips_stored_rules(void) {
     mock_storage_set_rules(NULL);
 }
 
+
+// ── TASK-003: metric, exact match, has_humidity, JSON, legacy inference, RE-08 ──
+static void add_rule_full(int id, const char *dev, rule_metric_t m, rule_condition_type_t c,
+                          float thr, const char *target) {
+    automation_rule_t r = {0};
+    r.id = id;
+    strncpy(r.device_id, dev, sizeof(r.device_id) - 1);
+    r.metric = m;
+    r.condition_type = c;
+    r.threshold = thr;
+    r.hysteresis = 1.5f;
+    r.cooldown_s = 60;
+    strncpy(r.target_device_id, target, sizeof(r.target_device_id) - 1);
+    strncpy(r.action_command, "ON", sizeof(r.action_command) - 1);
+    r.is_active = true;
+    TEST_ASSERT_TRUE(rule_engine_add_rule(&r));
+}
+
+static sensor_telemetry_t make_telem(const char *dev, float t, bool has_h, float h) {
+    sensor_telemetry_t tl = {0};
+    strncpy(tl.device_id, dev, sizeof(tl.device_id) - 1);
+    tl.temperature = t;
+    tl.has_humidity = has_h;
+    tl.humidity = h;
+    tl.valid = true;
+    return tl;
+}
+
+static void test_metric_selects_value(void) {
+    reset_rule_test_env();
+    // Temperature rule on a device whose id contains "hum" must still use temperature.
+    add_rule_full(1, "sensor_hum_01", RULE_METRIC_TEMPERATURE, RULE_CONDITION_SENSOR_GT, 30.0f, "relay_1");
+    sensor_telemetry_t tl = make_telem("sensor_hum_01", 20.0f, true, 90.0f);
+    TEST_ASSERT_EQUAL_INT(0, rule_engine_evaluate_telemetry(&tl));
+    tl = make_telem("sensor_hum_01", 31.0f, true, 10.0f);
+    TEST_ASSERT_EQUAL_INT(1, rule_engine_evaluate_telemetry(&tl));
+    TEST_ASSERT_EQUAL_INT(1, g_mock_rule_action_count);
+
+    // Humidity rule targeting relay_1 uses humidity, not temperature.
+    reset_rule_test_env();
+    add_rule_full(2, "sensor_temp_01", RULE_METRIC_HUMIDITY, RULE_CONDITION_SENSOR_GT, 70.0f, "relay_1");
+    tl = make_telem("sensor_temp_01", 40.0f, true, 50.0f);
+    TEST_ASSERT_EQUAL_INT(0, rule_engine_evaluate_telemetry(&tl));
+    tl = make_telem("sensor_temp_01", 10.0f, true, 75.0f);
+    TEST_ASSERT_EQUAL_INT(1, rule_engine_evaluate_telemetry(&tl));
+}
+
+static void test_humidity_rule_skipped_without_has_humidity(void) {
+    reset_rule_test_env();
+    add_rule_full(1, "sensor_temp_01", RULE_METRIC_HUMIDITY, RULE_CONDITION_SENSOR_GT, 70.0f, "relay_3");
+    sensor_telemetry_t tl = make_telem("sensor_temp_01", 25.0f, false, 95.0f);
+    TEST_ASSERT_EQUAL_INT(0, rule_engine_evaluate_telemetry(&tl));
+    TEST_ASSERT_EQUAL_INT(0, g_mock_rule_action_count);
+    tl.has_humidity = true;
+    TEST_ASSERT_EQUAL_INT(1, rule_engine_evaluate_telemetry(&tl));
+}
+
+static void test_exact_device_match_only(void) {
+    reset_rule_test_env();
+    add_rule_full(1, "sensor_hum_01", RULE_METRIC_HUMIDITY, RULE_CONDITION_SENSOR_GT, 70.0f, "relay_3");
+    add_rule_full(2, "sensor_temp_01", RULE_METRIC_TEMPERATURE, RULE_CONDITION_SENSOR_GT, 30.0f, "relay_1");
+    // Packet from another device id: neither the old "hum rule on temp device" fallback nor prefix matches.
+    sensor_telemetry_t tl = make_telem("sensor_temp_02", 35.0f, true, 95.0f);
+    TEST_ASSERT_EQUAL_INT(0, rule_engine_evaluate_telemetry(&tl));
+    tl = make_telem("sensor_temp_01", 20.0f, true, 95.0f);   // humidity rule must not borrow temp device
+    TEST_ASSERT_EQUAL_INT(0, rule_engine_evaluate_telemetry(&tl));
+    TEST_ASSERT_EQUAL_INT(0, g_mock_rule_action_count);
+}
+
+static void test_json_round_trip_with_metric(void) {
+    mock_storage_set_rules(NULL);
+    reset_rule_test_env();
+    add_rule_full(1, "sensor_a", RULE_METRIC_HUMIDITY, RULE_CONDITION_SENSOR_GT, 70.0f, "relay_3");
+    add_rule_full(2, "sensor_b", RULE_METRIC_TEMPERATURE, RULE_CONDITION_SENSOR_LT, 18.0f, "relay_2");
+    rule_engine_init();   // reload from the stored JSON
+    TEST_ASSERT_EQUAL_INT(2, rule_engine_get_rule_count());
+    automation_rule_t out[MAX_RULES];
+    TEST_ASSERT_EQUAL_INT(2, rule_engine_get_rules(out, MAX_RULES));
+    TEST_ASSERT_EQUAL_INT(RULE_METRIC_HUMIDITY, out[0].metric);
+    TEST_ASSERT_EQUAL_INT(RULE_METRIC_TEMPERATURE, out[1].metric);
+    mock_storage_set_rules(NULL);
+}
+
+static void test_invalid_metric_not_loaded(void) {
+    mock_storage_set_rules("[{\"id\":1,\"sensor_device_id\":\"s1\",\"metric\":\"pressure\",\"condition_type\":\"gt\","
+                           "\"threshold\":30,\"target_device_id\":\"relay_1\",\"action_command\":\"ON\"},"
+                           "{\"id\":2,\"sensor_device_id\":\"s1\",\"metric\":5,\"condition_type\":\"gt\","
+                           "\"threshold\":30,\"target_device_id\":\"relay_1\",\"action_command\":\"ON\"},"
+                           "{\"id\":3,\"sensor_device_id\":\"s1\",\"metric\":\"humidity\",\"condition_type\":\"gt\","
+                           "\"threshold\":30,\"target_device_id\":\"relay_1\",\"action_command\":\"ON\"}]");
+    rule_engine_init();
+    TEST_ASSERT_EQUAL_INT(1, rule_engine_get_rule_count());
+    automation_rule_t out[2];
+    rule_engine_get_rules(out, 2);
+    TEST_ASSERT_EQUAL_INT(3, out[0].id);
+    TEST_ASSERT_EQUAL_INT(RULE_METRIC_HUMIDITY, out[0].metric);
+    mock_storage_set_rules(NULL);
+}
+
+static void test_legacy_metric_inferred_and_persisted(void) {
+    mock_storage_set_rules("[{\"id\":1,\"sensor_device_id\":\"sensor_hum_01\",\"condition_type\":\"gt\",\"threshold\":70,"
+                           "\"target_device_id\":\"relay_1\",\"action_command\":\"ON\"},"
+                           "{\"id\":2,\"sensor_device_id\":\"sensor_x\",\"condition_type\":\"gt\",\"threshold\":70,"
+                           "\"target_device_id\":\"dehumidifier_01\",\"action_command\":\"ON\"},"
+                           "{\"id\":3,\"sensor_device_id\":\"sensor_temp_01\",\"condition_type\":\"gt\",\"threshold\":30,"
+                           "\"target_device_id\":\"relay_1\",\"action_command\":\"ON\"}]");
+    g_mock_storage_save_count = 0;
+    rule_engine_init();
+    TEST_ASSERT_EQUAL_INT(3, rule_engine_get_rule_count());
+    automation_rule_t out[4];
+    rule_engine_get_rules(out, 4);
+    TEST_ASSERT_EQUAL_INT(RULE_METRIC_HUMIDITY, out[0].metric);
+    TEST_ASSERT_EQUAL_INT(RULE_METRIC_HUMIDITY, out[1].metric);
+    TEST_ASSERT_EQUAL_INT(RULE_METRIC_TEMPERATURE, out[2].metric);
+    TEST_ASSERT_EQUAL_INT(1, g_mock_storage_save_count);   // rewritten once
+    // The rewritten file carries the metric: reloading it infers nothing and does not rewrite again.
+    rule_engine_init();
+    TEST_ASSERT_EQUAL_INT(3, rule_engine_get_rule_count());
+    TEST_ASSERT_EQUAL_INT(1, g_mock_storage_save_count);
+    rule_engine_get_rules(out, 4);
+    TEST_ASSERT_EQUAL_INT(RULE_METRIC_HUMIDITY, out[1].metric);
+    mock_storage_set_rules(NULL);
+}
+
+static void simulate_offline_alert(const char *dev) {
+    device_alert_t *al = (device_alert_t *)malloc(sizeof(device_alert_t));
+    memset(al, 0, sizeof(device_alert_t));
+    strncpy(al->device_id, dev, sizeof(al->device_id) - 1);
+    al->alert_type = ALERT_SENSOR_OFFLINE;
+    event_bus_post(EVT_DEVICE_OFFLINE_ALERT, al, sizeof(device_alert_t), false);
+}
+
+static void test_re08_offline_reaction_per_sensor(void) {
+    reset_rule_test_env();
+    // relay_1 rule first so its cooling-override side effect (clears relay_2 rules) happens before they turn ON
+    add_rule_full(3, "sensor_a", RULE_METRIC_HUMIDITY,    RULE_CONDITION_SENSOR_GT, 70.0f, "relay_1");  // relay_1: nothing
+    add_rule_full(1, "sensor_a", RULE_METRIC_TEMPERATURE, RULE_CONDITION_SENSOR_LT, 20.0f, "relay_2");  // affected
+    add_rule_full(2, "sensor_a", RULE_METRIC_HUMIDITY,    RULE_CONDITION_SENSOR_GT, 70.0f, "relay_3");  // affected
+    add_rule_full(4, "sensor_a", RULE_METRIC_TEMPERATURE, RULE_CONDITION_SENSOR_LT, 20.0f, "relay_4");  // relay_4: nothing
+    add_rule_full(5, "sensor_b", RULE_METRIC_TEMPERATURE, RULE_CONDITION_SENSOR_LT, 20.0f, "relay_2");  // other sensor
+    // inactive rule on relay_2 of sensor_a
+    automation_rule_t ri = {0};
+    ri.id = 6; strncpy(ri.device_id, "sensor_a", 31); ri.metric = RULE_METRIC_TEMPERATURE;
+    ri.condition_type = RULE_CONDITION_SENSOR_LT; ri.threshold = 20.0f; ri.hysteresis = 1.5f; ri.cooldown_s = 60;
+    strncpy(ri.target_device_id, "relay_2", 31); strncpy(ri.action_command, "ON", 31); ri.is_active = false;
+    TEST_ASSERT_TRUE(rule_engine_add_rule(&ri));
+
+    // Make rules 1-5 active (ON) via telemetry.
+    sensor_telemetry_t ta = make_telem("sensor_a", 10.0f, true, 90.0f);
+    TEST_ASSERT_EQUAL_INT(4, rule_engine_evaluate_telemetry(&ta));   // rules 1, 2, 3, 4
+    sensor_telemetry_t tb = make_telem("sensor_b", 10.0f, false, 0.0f);
+    TEST_ASSERT_EQUAL_INT(1, rule_engine_evaluate_telemetry(&tb));   // rule 5
+    int before = g_mock_rule_action_count;
+
+    simulate_offline_alert("sensor_a");
+    // Only rules 1 and 2 -> two OFF posts with reason SENSOR_OFFLINE
+    TEST_ASSERT_EQUAL_INT(before + 2, g_mock_rule_action_count);
+    TEST_ASSERT_TRUE(strcmp(g_mock_last_rule_action.action_command, "OFF") == 0);
+    TEST_ASSERT_TRUE(strcmp(g_mock_last_rule_action.reason, "SENSOR_OFFLINE") == 0);
+    TEST_ASSERT_TRUE(strcmp(g_mock_last_rule_action.target_device_id, "relay_3") == 0);
+
+    // A second alert posts nothing (rules are no longer active).
+    before = g_mock_rule_action_count;
+    simulate_offline_alert("sensor_a");
+    TEST_ASSERT_EQUAL_INT(before, g_mock_rule_action_count);
+
+    // Lockout: no ON from rules 1/2 for 300 s, even with trigger values.
+    g_mock_esp_timer_us += 100LL * 1000000LL;
+    ta = make_telem("sensor_a", 10.0f, true, 90.0f);
+    before = g_mock_rule_action_count;
+    rule_engine_evaluate_telemetry(&ta);
+    // rule 1 and 2 locked out; rule 4 (relay_4) is already ON so nothing new either
+    TEST_ASSERT_EQUAL_INT(before, g_mock_rule_action_count);
+    g_mock_esp_timer_us += 250LL * 1000000LL;   // now > 300 s after alert
+    rule_engine_evaluate_telemetry(&ta);
+    TEST_ASSERT_EQUAL_INT(before + 2, g_mock_rule_action_count);
+}
+
 void run_rule_engine_tests(void) {
     RUN_TEST(test_re01_no_storage_means_empty_and_no_write);
     RUN_TEST(test_re01_unreadable_storage_means_empty);
@@ -330,4 +510,11 @@ void run_rule_engine_tests(void) {
     RUN_TEST(test_manual_override_priority);
     RUN_TEST(test_cooling_override_spike_no_duplicate_heater_off);
     RUN_TEST(test_cooling_override_arms_300s_heater_lockout);
+    RUN_TEST(test_metric_selects_value);
+    RUN_TEST(test_humidity_rule_skipped_without_has_humidity);
+    RUN_TEST(test_exact_device_match_only);
+    RUN_TEST(test_json_round_trip_with_metric);
+    RUN_TEST(test_invalid_metric_not_loaded);
+    RUN_TEST(test_legacy_metric_inferred_and_persisted);
+    RUN_TEST(test_re08_offline_reaction_per_sensor);
 }

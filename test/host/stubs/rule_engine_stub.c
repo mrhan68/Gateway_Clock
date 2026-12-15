@@ -71,7 +71,7 @@ uint32_t esp_random(void) {
     s_mock_prng = x;
     return x;
 }
-void ble_adapter_sync_devices_from_json(const cJSON *devices_arr) { (void)devices_arr; }
+bool ble_adapter_register_local(const char *device_id, const char *mac) { (void)device_id; (void)mac; return true; }
 
 // Mock Event Bus
 BaseType_t event_bus_post(gateway_event_code_t code, void *data, size_t len, bool from_isr) {
@@ -120,19 +120,40 @@ bool mqtt_adapter_publish(const char *topic, const char *payload) { (void)topic;
 bool sd_logger_is_mounted(void) { return false; }
 
 // ── FSD ST-05 storage + SUP-05 safe mode stubs (in-memory, for rule_engine.c) ──
-static char *s_mock_store_rules = NULL;
+#define MOCK_STORE_SLOTS 8
+static struct { char name[16]; char *json; } s_mock_store[MOCK_STORE_SLOTS];
+static int mock_store_find(const char *name, bool create)
+{
+    if (!name) return -1;
+    for (int i = 0; i < MOCK_STORE_SLOTS; i++)
+        if (s_mock_store[i].name[0] && strcmp(s_mock_store[i].name, name) == 0) return i;
+    if (!create) return -1;
+    for (int i = 0; i < MOCK_STORE_SLOTS; i++)
+        if (!s_mock_store[i].name[0]) {
+            strncpy(s_mock_store[i].name, name, sizeof(s_mock_store[i].name) - 1);
+            s_mock_store[i].json = NULL;
+            return i;
+        }
+    return -1;
+}
+static void mock_store_set(const char *name, const char *json)
+{
+    int i = mock_store_find(name, true);
+    if (i < 0) return;
+    free(s_mock_store[i].json);
+    s_mock_store[i].json = json ? strdup(json) : NULL;
+}
 int g_mock_storage_save_count = 0;
 bool g_mock_safe_mode = false;
 bool storage_save(const char *name, const char *json) {
-    (void)name;
-    free(s_mock_store_rules);
-    s_mock_store_rules = json ? strdup(json) : NULL;
+    mock_store_set(name, json);
     g_mock_storage_save_count++;
     return true;
 }
 char *storage_load(const char *name, const char *const legacy_paths[], int legacy_count) {
-    (void)name; (void)legacy_paths; (void)legacy_count;
-    return s_mock_store_rules ? strdup(s_mock_store_rules) : NULL;
+    (void)legacy_paths; (void)legacy_count;
+    int i = mock_store_find(name, false);
+    return (i >= 0 && s_mock_store[i].json) ? strdup(s_mock_store[i].json) : NULL;
 }
 char g_mock_storage_removed[8][16];
 int g_mock_storage_remove_count = 0;
@@ -142,7 +163,8 @@ void storage_remove(const char *name) {
         g_mock_storage_removed[g_mock_storage_remove_count][15] = '\0';
     }
     g_mock_storage_remove_count++;
-    free(s_mock_store_rules); s_mock_store_rules = NULL;
+    int i = mock_store_find(name, false);
+    if (i >= 0) { free(s_mock_store[i].json); s_mock_store[i].json = NULL; }
 }
-void mock_storage_set_rules(const char *json) { free(s_mock_store_rules); s_mock_store_rules = json ? strdup(json) : NULL; }
+void mock_storage_set_rules(const char *json) { mock_store_set("rules", json); }
 bool supervisor_is_safe_mode(void) { return g_mock_safe_mode; }

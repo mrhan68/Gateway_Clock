@@ -8,6 +8,7 @@
 #include "nvs.h"
 #include "cJSON.h"
 #include "ble_adapter.h"
+#include "sensor_registry.h"
 #include "esp_random.h"
 #include "esp_mac.h"
 #include "storage.h"
@@ -290,10 +291,22 @@ esp_err_t config_manager_load_from_file(const char *filepath)
         }
     }
 
-    // ble_sensors dynamic registration
+    // ble_sensors from a local config file: operator-provided, so they are LOCAL-origin
+    // registrations (added/updated, never pruned, never overwritten by a cloud list).
     cJSON *sensors = cJSON_GetObjectItem(root, "ble_sensors");
     if (sensors && cJSON_IsArray(sensors)) {
-        ble_adapter_sync_devices_from_json(sensors);
+        const cJSON *sens;
+        cJSON_ArrayForEach(sens, sensors) {
+            if (!cJSON_IsObject(sens)) continue;
+            const cJSON *sid = cJSON_GetObjectItem(sens, "device_id");
+            if (!sid) sid = cJSON_GetObjectItem(sens, "id");
+            const cJSON *smac = cJSON_GetObjectItem(sens, "mac_address");
+            if (!smac) smac = cJSON_GetObjectItem(sens, "mac");
+            if (cJSON_IsString(sid) && sid->valuestring[0] != '\0') {
+                ble_adapter_register_local(sid->valuestring,
+                                           cJSON_IsString(smac) ? smac->valuestring : NULL);
+            }
+        }
     }
 
     cJSON_Delete(root);
@@ -588,6 +601,7 @@ esp_err_t config_manager_factory_reset(void)
     storage_remove(STORAGE_NAME_RULES);
     storage_remove(STORAGE_NAME_SCHEDULE);
     storage_remove(STORAGE_NAME_DEVICES);
+    sensor_registry_init();   // drop the in-RAM registered/discovered tables too (consistent until reboot)
     static const char *const files[] = {
         "/sdcard/data/sync_queue.bin", "/sdcard/config.json", "/sdcard/config.json.bak",
         "/sdcard/rules.json", "/sdcard/schedule.json", "/spiffs/rules.json", "/spiffs/schedule.json",

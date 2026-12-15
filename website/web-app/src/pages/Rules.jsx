@@ -20,15 +20,14 @@ const CONDITION_SYMBOLS = {
   eq: { symbol: '=', label: 'Bằng (Equal to)' },
 }
 
-const getDefaultHysteresis = (sensorId) =>
-  String(sensorId || '').toLowerCase().includes('hum') ? 2.0 : 1.5
-
-const getSensorUnit = (sensorId) => {
-  const id = String(sensorId || '').toLowerCase()
-  if (id.includes('hum')) return '%'
-  if (id.includes('temp')) return '°C'
-  return ''
+const METRICS = {
+  temperature: { label: 'Nhiệt độ (temperature)', short: 'Nhiệt độ', unit: '°C', hysteresis: 1.5 },
+  humidity: { label: 'Độ ẩm (humidity)', short: 'Độ ẩm', unit: '%', hysteresis: 2.0 },
 }
+
+const getDefaultHysteresis = (metric) => (METRICS[metric]?.hysteresis ?? 1.5)
+
+const getSensorUnit = (metric) => METRICS[metric]?.unit || ''
 
 const formatProtectionSummary = (conditionType, threshold, hysteresis, unit) => {
   const t = Number(threshold)
@@ -56,6 +55,7 @@ function Rules() {
   const [notification, setNotification] = useState(null)
   const [formState, setFormState] = useState({
     sensor_device_id: '',
+    metric: '',
     condition_type: 'gt',
     threshold: '',
     hysteresis: '1.5',
@@ -98,16 +98,21 @@ function Rules() {
 
   const handleSubmit = async (e) => {
     e.preventDefault()
+    if (!METRICS[formState.metric]) {
+      setNotification({ type: 'error', message: 'Vui lòng chọn đại lượng đo (nhiệt độ hoặc độ ẩm)' })
+      return
+    }
     const sensorId = formState.sensor_device_id.trim()
     const parsedHysteresis = parseFloat(formState.hysteresis)
     const parsedCooldown = parseInt(formState.cooldown_s, 10)
     const payload = {
       sensor_device_id: sensorId,
+      metric: formState.metric,
       condition_type: formState.condition_type,
       threshold: parseFloat(formState.threshold),
       hysteresis: Number.isFinite(parsedHysteresis) && parsedHysteresis >= 0
         ? parsedHysteresis
-        : getDefaultHysteresis(sensorId),
+        : getDefaultHysteresis(formState.metric),
       cooldown_s: Number.isInteger(parsedCooldown) && parsedCooldown >= 0
         ? parsedCooldown
         : 60,
@@ -136,7 +141,7 @@ function Rules() {
     try {
       await rulesAPI.update(gatewayId, rule.id, {
         ...rule,
-        hysteresis: rule.hysteresis ?? getDefaultHysteresis(rule.sensor_device_id),
+        hysteresis: rule.hysteresis ?? getDefaultHysteresis(rule.metric),
         cooldown_s: rule.cooldown_s ?? 60,
         enabled,
       })
@@ -168,9 +173,10 @@ function Rules() {
     setEditRule(rule)
     setFormState({
       sensor_device_id: rule.sensor_device_id || '',
+      metric: METRICS[rule.metric] ? rule.metric : '',
       condition_type: rule.condition_type || 'gt',
       threshold: rule.threshold !== undefined && rule.threshold !== null ? String(rule.threshold) : '',
-      hysteresis: String(rule.hysteresis ?? getDefaultHysteresis(rule.sensor_device_id)),
+      hysteresis: String(rule.hysteresis ?? getDefaultHysteresis(rule.metric)),
       cooldown_s: String(rule.cooldown_s ?? 60),
       target_device_id: rule.target_device_id || '',
       action_command: rule.action_command || 'ON',
@@ -183,9 +189,10 @@ function Rules() {
     const defaultSensor = sensorDevices[0]?.device_id || 'sensor_temp_01'
     setFormState({
       sensor_device_id: defaultSensor,
+      metric: 'temperature',
       condition_type: 'gt',
       threshold: '',
-      hysteresis: String(getDefaultHysteresis(defaultSensor)),
+      hysteresis: String(getDefaultHysteresis('temperature')),
       cooldown_s: '60',
       target_device_id: actuatorDevices[0]?.device_id || '',
       action_command: 'ON',
@@ -312,6 +319,11 @@ function Rules() {
                       <span className="font-mono">{sensorObj?.name || rule.sensor_device_id}</span>
                     </div>
 
+                    {/* Metric */}
+                    <span className="inline-flex items-center px-2 py-1 rounded-lg bg-sky-950/40 border border-sky-800/40 text-sky-300 text-[11px] font-medium">
+                      {METRICS[rule.metric]?.short || rule.metric || 'Chưa rõ'}
+                    </span>
+
                     {/* Condition & Threshold */}
                     <div className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-950/40 border border-amber-800/40 text-amber-300 text-xs font-mono font-semibold">
                       <span className="text-amber-400 text-sm font-bold">{cond.symbol}</span>
@@ -337,9 +349,9 @@ function Rules() {
 
                   {/* Equipment Protection / Hysteresis Badge */}
                   {(() => {
-                    const hyst = rule.hysteresis ?? getDefaultHysteresis(rule.sensor_device_id)
+                    const hyst = rule.hysteresis ?? getDefaultHysteresis(rule.metric)
                     const cooldown = rule.cooldown_s ?? 60
-                    const unit = getSensorUnit(rule.sensor_device_id)
+                    const unit = getSensorUnit(rule.metric)
                     const summary = formatProtectionSummary(rule.condition_type, rule.threshold, hyst, unit)
                     return (
                       <div className="mt-2.5 flex flex-wrap items-center gap-2">
@@ -452,7 +464,6 @@ function Rules() {
                       setFormState((prev) => ({
                         ...prev,
                         sensor_device_id: nextSensor,
-                        hysteresis: editRule ? prev.hysteresis : String(getDefaultHysteresis(nextSensor)),
                       }))
                     }}
                     className="w-full px-3 py-2 text-xs bg-zinc-900 border border-zinc-750 rounded-lg text-zinc-100 focus:outline-none focus:border-emerald-500"
@@ -471,6 +482,30 @@ function Rules() {
                         <option value="sensor_hum_01">sensor_hum_01 (Độ ẩm)</option>
                       </>
                     )}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-zinc-300 mb-1">
+                    Đại lượng đo (Metric) *
+                  </label>
+                  <select
+                    name="metric"
+                    value={formState.metric}
+                    onChange={(e) => {
+                      const nextMetric = e.target.value
+                      setFormState((prev) => ({
+                        ...prev,
+                        metric: nextMetric,
+                        hysteresis: editRule ? prev.hysteresis : String(getDefaultHysteresis(nextMetric)),
+                      }))
+                    }}
+                    className="w-full px-3 py-2 text-xs bg-zinc-900 border border-zinc-750 rounded-lg text-zinc-100 focus:outline-none focus:border-emerald-500"
+                    required
+                  >
+                    <option value="">-- Chọn đại lượng --</option>
+                    <option value="temperature">{METRICS.temperature.label}</option>
+                    <option value="humidity">{METRICS.humidity.label}</option>
                   </select>
                 </div>
 
@@ -547,8 +582,8 @@ function Rules() {
                     {formatProtectionSummary(
                       formState.condition_type,
                       formState.threshold,
-                      formState.hysteresis || getDefaultHysteresis(formState.sensor_device_id),
-                      getSensorUnit(formState.sensor_device_id)
+                      formState.hysteresis || getDefaultHysteresis(formState.metric),
+                      getSensorUnit(formState.metric)
                     )}
                   </p>
                 )}

@@ -94,6 +94,7 @@ model AutomationRule {
   cooldownS      Int           @default(60) @map("cooldown_s")
   targetDeviceId String        @db.VarChar(32)
   actionCommand  String        @db.VarChar(32)
+  metric         String?       @db.VarChar(16)
   enabled        Boolean       @default(true)
   createdAt      DateTime      @default(now()) @db.Timestamp(6)
   gateway        Gateway       @relation(fields: [gatewayId], references: [id], onDelete: Cascade)

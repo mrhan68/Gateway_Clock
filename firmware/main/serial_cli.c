@@ -60,8 +60,8 @@ static void print_help(void)
     printf("  ble status                           - Show BLE scanner status and discovered devices\n");
     printf("  ble start                            - Start BLE GAP scanner\n");
     printf("  ble stop                             - Stop BLE GAP scanner\n");
-    printf("  ble reg <device_id> [mac]            - Register a BLE sensor mapping\n");
-    printf("  ble test [val]                       - Inject synthetic BLE telemetry (default 32.5 C)\n");
+    printf("  ble reg <device_id> [mac]            - Register a BLE sensor (local origin, persisted)\n");
+    printf("  ble test <device_id> <temp> [hum]    - Inject telemetry for a registered sensor (humidity optional)\n");
     printf("  wifi status                          - Show current Wi-Fi status and IP address\n");
     printf("  wifi scan                            - Scan and list nearby Wi-Fi networks\n");
     printf("  wifi select <index> [password]       - Connect to a scanned Wi-Fi by list number\n");
@@ -77,7 +77,7 @@ static void print_help(void)
     printf("  config set apikey <key>              - Set REST API key (8..32 characters)\n");
     printf("  config set gwid <id>                 - Save Gateway ID to NVS (reboot to apply)\n");
     printf("  rule list                            - List active automation rules\n");
-    printf("  rule add <id> <sensor> <GT|LT> <thr> <target> <cmd> - Add or update rule\n");
+    printf("  rule add <id> <sensor> <GT|LT> <thr> <target> <cmd> [temperature|humidity] - Add or update rule\n");
     printf("  rule test <sensor_id> <val> [valid]  - Test telemetry against rules (valid=1/0)\n");
     printf("  rule delete <id>                     - Delete a rule by ID\n");
     printf("  rule clear                           - Clear all active rules\n");
@@ -150,36 +150,25 @@ static void handle_command(char *cmd_line)
         char dev_id[32] = {0}, mac[32] = {0};
         int parsed = sscanf(cmd_line + 7, "%31s %31s", dev_id, mac);
         if (parsed >= 1) {
-            ble_adapter_register_device(dev_id, parsed >= 2 ? mac : NULL);
-            printf("OK: Registered BLE device '%s' (MAC: %s)\n", dev_id, parsed >= 2 ? mac : "Auto");
+            if (ble_adapter_register_local(dev_id, parsed >= 2 ? mac : NULL)) {
+                printf("OK: Registered BLE device '%s' (origin: local, MAC: %s)\n", dev_id, parsed >= 2 ? mac : "Auto");
+            } else {
+                printf("Error: could not register '%s' (invalid id/MAC or registry full)\n", dev_id);
+            }
         } else {
             printf("Usage: ble reg <device_id> [mac_address]\n");
         }
     } else if (strncmp(cmd_line, "ble test", 8) == 0) {
-        char arg1[32] = {0}, arg2[32] = {0};
-        float temp = 32.50f;
-        float hum = 65.00f;
-        char dev[32] = "sensor_temp_01";
-        int parsed = sscanf(cmd_line + 8, "%31s %31s %f", arg1, arg2, &hum);
-        if (parsed == 1) {
-            if ((arg1[0] >= '0' && arg1[0] <= '9') || arg1[0] == '-') {
-                temp = strtof(arg1, NULL);
-            } else {
-                strncpy(dev, arg1, sizeof(dev) - 1);
-            }
-        } else if (parsed == 2) {
-            if ((arg1[0] >= '0' && arg1[0] <= '9') || arg1[0] == '-') {
-                temp = strtof(arg1, NULL);
-                hum = strtof(arg2, NULL);
-            } else {
-                strncpy(dev, arg1, sizeof(dev) - 1);
-                temp = strtof(arg2, NULL);
-            }
-        } else if (parsed >= 3) {
-            strncpy(dev, arg1, sizeof(dev) - 1);
-            temp = strtof(arg2, NULL);
+        char dev[32] = {0}, tbuf[24] = {0}, hbuf[24] = {0};
+        int parsed = sscanf(cmd_line + 8, "%31s %23s %23s", dev, tbuf, hbuf);
+        char *tend = NULL, *hend = NULL;
+        float temp = (parsed >= 2) ? strtof(tbuf, &tend) : 0.0f;
+        float hum = (parsed >= 3) ? strtof(hbuf, &hend) : 0.0f;
+        if (parsed < 2 || tend == tbuf || *tend != '\0' || (parsed >= 3 && (hend == hbuf || *hend != '\0'))) {
+            printf("Usage: ble test <device_id> <temp> [humidity]  (device must be registered; omit humidity for temperature-only)\n");
+        } else {
+            ble_adapter_inject_test_packet(dev, temp, parsed >= 3, hum);
         }
-        ble_adapter_inject_test_packet(dev, temp, hum);
     } else if (strcmp(cmd_line, "wifi status") == 0) {
         bool connected = wifi_provisioning_is_connected();
         printf("Wi-Fi Status: %s\n", connected ? "CONNECTED" : "DISCONNECTED / SOFTAP");
@@ -345,8 +334,9 @@ static void handle_command(char *cmd_line)
         if (rules != NULL) {
             int n = rule_engine_get_rules(rules, MAX_RULES);
             for (int i = 0; i < n; i++) {
-                printf("  [#%d] Sensor: '%s' %s %.1f -> Target: '%s' CMD: '%s' (Status: %s)\n",
+                printf("  [#%d] Sensor: '%s' [%s] %s %.1f -> Target: '%s' CMD: '%s' (Status: %s)\n",
                        rules[i].id, rules[i].device_id,
+                       (rules[i].metric == RULE_METRIC_HUMIDITY) ? "humidity" : "temperature",
                        (rules[i].condition_type == RULE_CONDITION_SENSOR_GT) ? ">" : "<",
                        rules[i].threshold, rules[i].target_device_id, rules[i].action_command,
                        rules[i].enabled ? "ENABLED" : "DISABLED");
@@ -356,14 +346,17 @@ static void handle_command(char *cmd_line)
         printf("===================================\n\n");
     } else if (strncmp(cmd_line, "rule add", 8) == 0) {
         int id = 0;
-        char sensor[32] = {0}, cond[8] = {0}, target[32] = {0}, cmd[32] = {0};
+        char sensor[32] = {0}, cond[8] = {0}, target[32] = {0}, cmd[32] = {0}, metric[16] = "temperature";
         float thresh = 0.0f;
-        int parsed = sscanf(cmd_line + 8, "%d %31s %7s %f %31s %31s",
-                            &id, sensor, cond, &thresh, target, cmd);
-        if (parsed >= 6) {
+        int parsed = sscanf(cmd_line + 8, "%d %31s %7s %f %31s %31s %15s",
+                            &id, sensor, cond, &thresh, target, cmd, metric);
+        if (parsed >= 6 && strcmp(metric, "temperature") != 0 && strcmp(metric, "humidity") != 0) {
+            printf("Error: metric must be 'temperature' or 'humidity'\n");
+        } else if (parsed >= 6) {
             automation_rule_t r = {
                 .id = id,
                 .condition_type = (strcmp(cond, "LT") == 0 || strcmp(cond, "<") == 0) ? RULE_CONDITION_SENSOR_LT : RULE_CONDITION_SENSOR_GT,
+                .metric = (strcmp(metric, "humidity") == 0) ? RULE_METRIC_HUMIDITY : RULE_METRIC_TEMPERATURE,
                 .threshold = thresh,
                 .enabled = true,
             };
@@ -373,7 +366,7 @@ static void handle_command(char *cmd_line)
             rule_engine_add_rule(&r);
             printf("OK: Rule #%d added.\n", id);
         } else {
-            printf("Usage: rule add <id> <sensor_id> <GT|LT> <threshold> <target_id> <action_cmd>\n");
+            printf("Usage: rule add <id> <sensor_id> <GT|LT> <threshold> <target_id> <action_cmd> [temperature|humidity]\n");
         }
     } else if (strncmp(cmd_line, "rule test", 9) == 0) {
         char sensor[32] = {0};

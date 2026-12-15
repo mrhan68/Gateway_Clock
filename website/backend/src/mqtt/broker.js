@@ -19,6 +19,124 @@ function defaultHysteresisForSensor(sensorDeviceId) {
   return String(sensorDeviceId || '').toLowerCase().includes('hum') ? 2.0 : 1.5;
 }
 
+const VALID_METRICS = ['temperature', 'humidity'];
+
+// Same inference the firmware applies to rules without a metric: humidity when the sensor id
+// contains "hum" or the normalized target is relay_3 (dehumidifier), otherwise temperature.
+function inferMetricFromSensorId(sensorDeviceId, targetDeviceId) {
+  if (String(sensorDeviceId || '').toLowerCase().includes('hum')) return 'humidity';
+  const t = String(targetDeviceId || '').trim().toLowerCase();
+  const normalized = ALIAS_TO_RELAY[t] || (t.includes('dehum') ? 'relay_3' : t);
+  return normalized === 'relay_3' ? 'humidity' : 'temperature';
+}
+
+function resolveRuleMetric(metric, sensorDeviceId, targetDeviceId) {
+  const m = typeof metric === 'string' ? metric.trim().toLowerCase() : '';
+  return VALID_METRICS.includes(m) ? m : inferMetricFromSensorId(sensorDeviceId, targetDeviceId);
+}
+
+// ---- Discovered BLE sensors: RAM only, per gateway (GOAL-012) ----
+const DISCOVERED_TTL_MS = 10 * 60 * 1000;
+const DISCOVERED_MAX_PER_GATEWAY = 32;
+const MAC_RE = /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/;
+const discoveredStore = new Map(); // gatewayId -> Map(MAC -> entry)
+
+function normalizeMac(mac) {
+  if (typeof mac !== 'string') return null;
+  const m = mac.trim().toUpperCase();
+  return MAC_RE.test(m) ? m : null;
+}
+
+function purgeExpired(gatewayId) {
+  const bucket = discoveredStore.get(gatewayId);
+  if (!bucket) return null;
+  const cutoff = Date.now() - DISCOVERED_TTL_MS;
+  for (const [mac, e] of bucket) {
+    if (e.lastSeenMs <= cutoff) bucket.delete(mac);
+  }
+  if (bucket.size === 0) {
+    discoveredStore.delete(gatewayId);
+    return null;
+  }
+  return bucket;
+}
+
+function handleBleDiscovered(gatewayId, payload) {
+  try {
+    if (!gatewayId) return false;
+    let data = payload;
+    if (Buffer.isBuffer(data)) data = data.toString();
+    if (typeof data === 'string') data = JSON.parse(data);
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+    const mac = normalizeMac(data.mac_address);
+    if (!mac) return false;
+
+    const num = (v) => {
+      if (v === undefined || v === null || v === '') return null;
+      const n = typeof v === 'number' ? v : parseFloat(v);
+      return Number.isFinite(n) ? n : null;
+    };
+
+    let bucket = purgeExpired(gatewayId);
+    if (!bucket) {
+      bucket = new Map();
+      discoveredStore.set(gatewayId, bucket);
+    }
+    // re-insert so Map order == age order (oldest first)
+    bucket.delete(mac);
+    bucket.set(mac, {
+      mac_address: mac,
+      name: typeof data.name === 'string' ? data.name.slice(0, 32) : '',
+      rssi: num(data.rssi),
+      temperature: num(data.temperature),
+      humidity: num(data.humidity),
+      lastSeenMs: Date.now()
+    });
+    while (bucket.size > DISCOVERED_MAX_PER_GATEWAY) {
+      bucket.delete(bucket.keys().next().value);
+    }
+    return true;
+  } catch (_err) {
+    return false;
+  }
+}
+
+// Fresh (<10 min) discovered sensors of one gateway, minus MACs already registered for it.
+async function getDiscoveredDevices(gatewayId) {
+  const bucket = purgeExpired(gatewayId);
+  if (!bucket) return [];
+  const registered = new Set();
+  try {
+    if (prisma.device && typeof prisma.device.findMany === 'function') {
+      const rows = await prisma.device.findMany({
+        where: { gatewayId, protocol: 'ble' },
+        select: { macAddress: true }
+      });
+      if (Array.isArray(rows)) {
+        for (const r of rows) {
+          const m = normalizeMac(r && r.macAddress);
+          if (m) registered.add(m);
+        }
+      }
+    }
+  } catch (err) {
+    console.error('[MQTT] Failed to load registered BLE devices:', err.message);
+  }
+  const out = [];
+  for (const e of bucket.values()) {
+    if (registered.has(e.mac_address)) continue;
+    out.push({
+      mac_address: e.mac_address,
+      name: e.name,
+      rssi: e.rssi,
+      temperature: e.temperature,
+      humidity: e.humidity,
+      last_seen: new Date(e.lastSeenMs).toISOString()
+    });
+  }
+  return out;
+}
+
 function isValidImei(imei) {
   if (typeof imei !== 'string' || !/^\d{15}$/.test(imei)) return false;
   let sum = 0;
@@ -241,6 +359,7 @@ async function startBroker() {
     mqttClient.subscribe('gateway/+/rules/sync', { qos: 1 });
     mqttClient.subscribe('gateway/+/announce', { qos: 1 });
     mqttClient.subscribe('gateway/+/system/factory_reset', { qos: 1 });
+    mqttClient.subscribe('gateway/+/ble/discovered', { qos: 1 });
   });
 
   let mqttMsgQueue = Promise.resolve();
@@ -270,6 +389,8 @@ async function startBroker() {
             await handleGatewayAnnounce(gatewayId, payload);
           } else if (action === 'system' && parts[3] === 'factory_reset') {
             await handleGatewayFactoryReset(gatewayId, payload);
+          } else if (action === 'ble' && parts.length === 4 && parts[3] === 'discovered') {
+            handleBleDiscovered(gatewayId, payload);
           } else if (action === 'device' && parts.length >= 5) {
             const deviceId = parts[3];
             if (parts[4] === 'command_ack') {
@@ -320,22 +441,8 @@ async function handleTelemetry(gatewayId, payload) {
       const existing = await prisma.device.findFirst({
         where: { gatewayId, deviceId: devId }
       });
-      if (!existing) {
-        return prisma.device.create({
-          data: {
-            deviceId: devId,
-            gatewayId,
-            name: data.device_name || 'Cảm Biến BTHome Môi Trường',
-            deviceType: 'sensor',
-            protocol: 'ble',
-            macAddress: data.mac_address || null,
-            capabilities: JSON.stringify(['temperature', 'humidity']),
-            status: 'online',
-            lastSeen: now,
-            lastValue: primaryVal
-          }
-        });
-      }
+      // GOAL-011: a device_id unknown for this gateway is never auto-created.
+      if (!existing) return null;
       return prisma.device.update({
         where: { id: existing.id },
         data: {
@@ -583,26 +690,8 @@ async function handleTelemetryBatch(gatewayId, payload) {
         const existingDev = await prisma.device.findFirst({
           where: { gatewayId, deviceId: devId }
         });
-        if (!existingDev && typeof prisma.device.create === 'function') {
-          try {
-            await prisma.device.create({
-              data: {
-                deviceId: devId,
-                gatewayId,
-                name: rec.device_name || 'Cảm Biến BTHome Môi Trường',
-                deviceType: 'sensor',
-                protocol: 'ble',
-                macAddress: rec.mac_address || null,
-                capabilities: JSON.stringify(['temperature', 'humidity']),
-                status: 'online',
-                lastSeen: recordedAt,
-                lastValue: primaryVal
-              }
-            });
-          } catch (err) {
-            if (!err || err.code !== 'P2002') throw err;
-          }
-        } else if (
+        // GOAL-011: unknown device_id -> telemetry log only, no Device row.
+        if (
           existingDev &&
           typeof prisma.device.update === 'function' &&
           (!existingDev.lastSeen || recordedAt >= new Date(existingDev.lastSeen))
@@ -797,6 +886,7 @@ async function handleGatewayFactoryReset(gatewayId, payload) {
         }
       });
     });
+    discoveredStore.delete(gatewayId);
     await clearRetainedConfig(gatewayId);
     console.log(`[MQTT] Gateway '${gatewayId}' factory reset: unclaimed, rules/schedules/devices removed`);
   } catch (err) {
@@ -807,7 +897,15 @@ async function handleGatewayFactoryReset(gatewayId, payload) {
 function clearRetainedConfig(gatewayId) {
   return new Promise((resolve) => {
     if (!mqttClient || !mqttClient.connected) return resolve(false);
-    mqttClient.publish(`gateway/${gatewayId}/config/schedule`, '', { qos: 1, retain: true }, (err) => resolve(!err));
+    let pending = 2;
+    let ok = true;
+    const done = (err) => {
+      if (err) ok = false;
+      if (--pending === 0) resolve(ok);
+    };
+    mqttClient.publish(`gateway/${gatewayId}/config/schedule`, '', { qos: 1, retain: true }, done);
+    // GOAL-013: the retained BLE device list goes too.
+    mqttClient.publish(`gateway/${gatewayId}/config/devices`, '', { qos: 1, retain: true }, done);
   });
 }
 
@@ -957,6 +1055,7 @@ async function handleRulesSyncFromGateway(gatewayId, payload) {
               cooldownS: cooldownParsed !== undefined && cooldownParsed >= 0 ? Math.trunc(cooldownParsed) : 60,
               targetDeviceId,
               actionCommand: String(item.action_command || item.action || 'ON').trim().toUpperCase(),
+              metric: resolveRuleMetric(item.metric, sensorDeviceId, item.target_device_id),
               enabled: item.enabled !== undefined ? Boolean(item.enabled) : true
             }
           });
@@ -971,7 +1070,7 @@ async function handleRulesSyncFromGateway(gatewayId, payload) {
 }
 
 // FSD BE-07 (Q6): publishes exactly what the user created — nothing is added by the backend.
-async function publishScheduleConfig(gatewayId) {
+async function publishScheduleConfig(gatewayId, options = {}) {
   let schedules = [];
   let rules = [];
   let gateway = null;
@@ -1029,6 +1128,7 @@ async function publishScheduleConfig(gatewayId) {
     threshold: r.threshold,
     hysteresis: r.hysteresis ?? defaultHysteresisForSensor(r.sensorDeviceId),
     cooldown_s: r.cooldownS ?? r.cooldown_s ?? 60,
+    metric: resolveRuleMetric(r.metric, r.sensorDeviceId, r.targetDeviceId),
     target_device_id: ALIAS_TO_RELAY[r.targetDeviceId] || r.targetDeviceId,
     action_command: r.actionCommand,
     enabled: Boolean(r.enabled)
@@ -1050,10 +1150,50 @@ async function publishScheduleConfig(gatewayId) {
     updated_at: Math.floor(Date.now() / 1000)
   });
 
-  return new Promise((resolve) => {
+  const scheduleOk = await new Promise((resolve) => {
     mqttClient.publish(topic, payload, { qos: 1, retain: true }, (err) => {
       if (err) {
         console.error('[MQTT] Failed to publish schedule config:', err.message);
+        resolve(false);
+      } else {
+        resolve(true);
+      }
+    });
+  });
+
+  // GOAL-013: the full config also carries the retained BLE device list.
+  if (!options.skipDevices) await publishDevicesConfig(gatewayId);
+  return scheduleOk;
+}
+
+/**
+ * GOAL-013 — retained gateway/<id>/config/devices, QoS 1:
+ * {devices:[{device_id, mac_address|""}], updated_at}. Source of truth is the BLE Device table.
+ */
+async function publishDevicesConfig(gatewayId) {
+  let bleDevices = [];
+  try {
+    if (prisma.device && typeof prisma.device.findMany === 'function') {
+      const found = await prisma.device.findMany({
+        where: { gatewayId, protocol: 'ble' },
+        orderBy: { id: 'asc' }
+      });
+      if (Array.isArray(found)) bleDevices = found;
+    }
+  } catch (err) {
+    console.error('[MQTT] Failed to query BLE devices:', err.message);
+    return false;
+  }
+  if (!mqttClient || !mqttClient.connected) return false;
+
+  const payload = JSON.stringify({
+    devices: bleDevices.map((d) => ({ device_id: d.deviceId, mac_address: d.macAddress || '' })),
+    updated_at: Math.floor(Date.now() / 1000)
+  });
+  return new Promise((resolve) => {
+    mqttClient.publish(`gateway/${gatewayId}/config/devices`, payload, { qos: 1, retain: true }, (err) => {
+      if (err) {
+        console.error('[MQTT] Failed to publish devices config:', err.message);
         resolve(false);
       } else {
         resolve(true);
@@ -1088,6 +1228,10 @@ module.exports = {
   stopBroker,
   publishDeviceCommand,
   publishScheduleConfig,
+  publishDevicesConfig,
+  handleBleDiscovered,
+  getDiscoveredDevices,
+  inferMetricFromSensorId,
   handleGatewayFactoryReset,
   isGatewayOnline,
   handleTelemetry,

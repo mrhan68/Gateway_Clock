@@ -33,12 +33,21 @@ typedef enum {
 } rule_condition_type_t;
 
 /**
+ * @brief Metric a rule evaluates (JSON key "metric": "temperature" | "humidity")
+ */
+typedef enum {
+    RULE_METRIC_TEMPERATURE = 0,
+    RULE_METRIC_HUMIDITY = 1,
+} rule_metric_t;
+
+/**
  * @brief Automation Rule Data Model (FSD §4.7.4)
  */
 typedef struct {
     int id;
     char device_id[32];              // Cảm biến phát sinh dữ liệu (vd: "sensor_temp_01")
     rule_condition_type_t condition_type;
+    rule_metric_t metric;            // Đại lượng được đánh giá (nhiệt độ / độ ẩm)
     float threshold;                 // Ngưỡng nhiệt độ / độ ẩm kích hoạt
     float hysteresis;                // Biên trễ chống dao động tiếp điểm (mặc định 1.5°C)
     uint32_t cooldown_s;             // Thời gian làm nguội tối thiểu cho chiều BẬT (mặc định 60s)

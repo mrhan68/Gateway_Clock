@@ -153,15 +153,20 @@ static void append_sync_queue_record(const sd_log_item_t *item)
     rec.record_type = item->record_type;
     rec.flags = item->flags | SYNC_FLAG_QOS1;
     strncpy(rec.device_id, item->device_id, sizeof(rec.device_id) - 1);
+    // TASK-006: humidity key only when the reading actually carried it
+    char hum_json[24] = "";
+    if (item->has_humidity) {
+        snprintf(hum_json, sizeof(hum_json), ",\"humidity\":%.2f", item->humidity);
+    }
     if (item->flags & SYNC_FLAG_UPTIME_TS) {
         // SD-07: clock not trusted → uptime seconds, explicitly marked, no "ts" for the backend to misread
         snprintf(rec.payload, sizeof(rec.payload),
-                 "{\"device_id\":\"%s\",\"temperature\":%.2f,\"humidity\":%.2f,\"uptime_s\":%lu,\"uptime\":true}",
-                 item->device_id, item->value, item->humidity, (unsigned long)item->timestamp);
+                 "{\"device_id\":\"%s\",\"temperature\":%.2f%s,\"uptime_s\":%lu,\"uptime\":true}",
+                 item->device_id, item->value, hum_json, (unsigned long)item->timestamp);
     } else {
         snprintf(rec.payload, sizeof(rec.payload),
-                 "{\"device_id\":\"%s\",\"temperature\":%.2f,\"humidity\":%.2f,\"ts\":%lu}",
-                 item->device_id, item->value, item->humidity, (unsigned long)item->timestamp);
+                 "{\"device_id\":\"%s\",\"temperature\":%.2f%s,\"ts\":%lu}",
+                 item->device_id, item->value, hum_json, (unsigned long)item->timestamp);
     }
 
     if (!sync_queue_append(f, &hdr, &rec)) {
@@ -228,9 +233,16 @@ static void append_telemetry_csv(const sd_log_item_t *item)
 
     FILE *f = fopen(filepath, "a");
     if (f) {
-        fprintf(f, "%lu,%s,%.2f,%.2f,%s\n",
-                (unsigned long)item->timestamp, item->device_id,
-                item->value, item->humidity, item->valid ? "OK" : "ERR");
+        // TASK-006: absent humidity is an empty CSV field (column kept, no value invented)
+        if (item->has_humidity) {
+            fprintf(f, "%lu,%s,%.2f,%.2f,%s\n",
+                    (unsigned long)item->timestamp, item->device_id,
+                    item->value, item->humidity, item->valid ? "OK" : "ERR");
+        } else {
+            fprintf(f, "%lu,%s,%.2f,,%s\n",
+                    (unsigned long)item->timestamp, item->device_id,
+                    item->value, item->valid ? "OK" : "ERR");
+        }
         fflush(f);
         fsync(fileno(f));   // SD-06
         fclose(f);
@@ -509,7 +521,7 @@ static void on_ble_device_data(const gateway_event_t *evt)
 {
     if (evt != NULL && evt->data != NULL && evt->len >= sizeof(ble_telemetry_t)) {
         const ble_telemetry_t *t = (const ble_telemetry_t *)evt->data;
-        sd_logger_enqueue_env_telemetry(t->device_id, t->temperature, t->humidity, (t->humidity > 0.0f), t->timestamp);
+        sd_logger_enqueue_env_telemetry(t->device_id, t->temperature, t->humidity, t->has_humidity, t->timestamp);
     }
 }
 

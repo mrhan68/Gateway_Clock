@@ -305,6 +305,14 @@ static const char DASHBOARD_HTML[] =
 "</div>"
 "</div>"
 "<div id='tab-dash' class='tab-content'>"
+"<div class='card' style='margin-bottom:16px;'>"
+"<div class='card-title'><span>📡 Cảm Biến BLE Đã Đăng Ký</span></div>"
+"<div style='overflow-x:auto;'><table><thead><tr><th>Device ID</th><th>MAC</th><th>Nguồn</th><th>Trạng Thái</th><th>Nhiệt độ</th><th>Độ ẩm</th><th></th></tr></thead>"
+"<tbody id='sensors-reg-body'><tr><td colspan='7' style='text-align:center;'>Đang tải...</td></tr></tbody></table></div>"
+"<div class='card-title' style='margin-top:14px;'><span>🔍 Cảm Biến Phát Hiện (chưa đăng ký)</span></div>"
+"<div style='overflow-x:auto;'><table><thead><tr><th>Tên</th><th>MAC</th><th>RSSI</th><th>Nhiệt độ</th><th>Độ ẩm</th><th></th></tr></thead>"
+"<tbody id='sensors-disc-body'><tr><td colspan='6' style='text-align:center;'>Đang tải...</td></tr></tbody></table></div>"
+"</div>"
 "<div class='grid'>"
 "<div class='card'>"
 "<div class='card-title'><span>🌡️ Cảm Biến BLE Nhiệt Độ</span><span id='temp-status' class='badge green'>OK</span></div>"
@@ -338,8 +346,8 @@ static const char DASHBOARD_HTML[] =
 "<div class='card' style='margin-bottom:16px;'>"
 "<div class='card-title'><span>Danh Sách Quy Tắc Tự Động Hóa (Rule Engine)</span><button class='btn btn-danger' style='padding:4px 10px;' onclick='clearAllRules()'>Xóa Hết</button></div>"
 "<div style='overflow-x:auto;'>"
-"<table><thead><tr><th>ID</th><th>Cảm Biến</th><th>Điều Kiện</th><th>Ngưỡng</th><th>Độ Trễ (Hyst)</th><th>Thiết Bị Đích</th><th>Lệnh</th><th>Trạng Thái</th><th>Thao Tác</th></tr></thead>"
-"<tbody id='rules-table-body'><tr><td colspan='9' style='text-align:center;'>Đang tải quy tắc...</td></tr></tbody></table>"
+"<table><thead><tr><th>ID</th><th>Cảm Biến</th><th>Đại Lượng</th><th>Điều Kiện</th><th>Ngưỡng</th><th>Độ Trễ (Hyst)</th><th>Thiết Bị Đích</th><th>Lệnh</th><th>Trạng Thái</th><th>Thao Tác</th></tr></thead>"
+"<tbody id='rules-table-body'><tr><td colspan='10' style='text-align:center;'>Đang tải quy tắc...</td></tr></tbody></table>"
 "</div>"
 "</div>"
 "<div class='card'>"
@@ -347,7 +355,8 @@ static const char DASHBOARD_HTML[] =
 "<form id='add-rule-form' onsubmit='submitNewRule(event)'>"
 "<div class='row-inputs'>"
 "<div><label>ID Quy Tắc</label><input type='number' id='new-rule-id' required min='1' max='100' placeholder='VD: 4'></div>"
-"<div><label>Nguồn Cảm Biến</label><select id='new-rule-sensor' onchange='onRuleSensorChange(this.value)'><option value='sensor_temp_01'>sensor_temp_01 (Nhiệt độ)</option><option value='sensor_hum_01'>sensor_hum_01 (Độ ẩm)</option></select></div>"
+"<div><label>Nguồn Cảm Biến</label><select id='new-rule-sensor'><option value=''>(chưa đăng ký cảm biến)</option></select></div>"
+"<div><label>Đại Lượng</label><select id='new-rule-metric' onchange='onRuleMetricChange(this.value)'><option value='temperature'>Nhiệt độ (temperature)</option><option value='humidity'>Độ ẩm (humidity)</option></select></div>"
 "<div><label>Toán Tử So Sánh</label><select id='new-rule-cond'><option value='>'>Lớn hơn (&gt;)</option><option value='<'>Nhỏ hơn (&lt;)</option></select></div>"
 "<div><label>Ngưỡng Kích Hoạt</label><input type='number' step='0.1' id='new-rule-thresh' required placeholder='VD: 30.0'></div>"
 "<div><label>Độ Trễ Bảo Vệ (Hysteresis)</label><input type='number' step='0.1' min='0.1' id='new-rule-hyst' value='1.5' required placeholder='VD: 1.5'></div>"
@@ -421,13 +430,51 @@ static const char DASHBOARD_HTML[] =
 "  document.querySelectorAll('.tab-btn').forEach(el => el.classList.remove('active'));"
 "  document.getElementById(id).classList.add('active');"
 "  btn.classList.add('active');"
-"  if (id === 'tab-rules') fetchRules();"
+"  if (id === 'tab-rules') { fetchSensors(); fetchRules(); }"
 "  if (id === 'tab-schedules') fetchSchedules();"
 "  if (id === 'tab-wifi') loadSavedWifi();"
 "}"
-"function onRuleSensorChange(val) {"
+"function onRuleMetricChange(val) {"
 "  var h = document.getElementById('new-rule-hyst');"
-"  if (h) h.value = (val.indexOf('hum') !== -1) ? '2.0' : '1.5';"
+"  if (h) h.value = (val === 'humidity') ? '2.0' : '1.5';"
+"}"
+"function mkTd(tr, txt) { var td = document.createElement('td'); td.textContent = txt; tr.appendChild(td); return td; }"
+"function fmtV(v) { return (typeof v === 'number' && isFinite(v)) ? v.toFixed(1) : '--'; }"
+"function fetchSensors() {"
+"  fetch('/api/sensors').then(r => r.json()).then(d => {"
+"    var rb = document.getElementById('sensors-reg-body');"
+"    var db = document.getElementById('sensors-disc-body');"
+"    var sel = document.getElementById('new-rule-sensor');"
+"    rb.innerHTML = ''; db.innerHTML = '';"
+"    var reg = d.registered || [], disc = d.discovered || [];"
+"    if (sel) { var cur = sel.value; sel.innerHTML = ''; reg.forEach(s => { var o = document.createElement('option'); o.value = s.device_id; o.textContent = s.device_id; sel.appendChild(o); }); if (reg.length === 0) { var o0 = document.createElement('option'); o0.value = ''; o0.textContent = '(chưa đăng ký cảm biến)'; sel.appendChild(o0); } else if (cur) sel.value = cur; }"
+"    if (reg.length === 0) { rb.innerHTML = '<tr><td colspan=\"7\" style=\"text-align:center;color:#8b949e;\">Chưa đăng ký cảm biến nào</td></tr>'; }"
+"    reg.forEach(s => {"
+"      var tr = document.createElement('tr');"
+"      mkTd(tr, s.device_id); mkTd(tr, s.mac_address || '(auto)'); mkTd(tr, s.origin || 'local');"
+"      mkTd(tr, s.online ? 'ONLINE' : 'OFFLINE'); mkTd(tr, fmtV(s.last_value)); mkTd(tr, fmtV(s.last_humidity));"
+"      var td = document.createElement('td'); var b = document.createElement('button'); b.className = 'btn btn-danger'; b.style.cssText = 'padding:2px 8px;font-size:11px;'; b.textContent = 'Xóa';"
+"      b.onclick = function() { removeSensor(s.device_id); }; td.appendChild(b); tr.appendChild(td); rb.appendChild(tr);"
+"    });"
+"    if (disc.length === 0) { db.innerHTML = '<tr><td colspan=\"6\" style=\"text-align:center;color:#8b949e;\">Chưa phát hiện cảm biến mới</td></tr>'; }"
+"    disc.forEach(s => {"
+"      var tr = document.createElement('tr');"
+"      mkTd(tr, s.name || ''); mkTd(tr, s.mac_address || ''); mkTd(tr, String(s.rssi !== undefined ? s.rssi : '--'));"
+"      mkTd(tr, fmtV(s.temperature)); mkTd(tr, fmtV(s.humidity));"
+"      var td = document.createElement('td'); var b = document.createElement('button'); b.className = 'btn btn-primary'; b.style.cssText = 'padding:2px 8px;font-size:11px;'; b.textContent = 'Thêm';"
+"      b.onclick = function() { addSensor(s); }; td.appendChild(b); tr.appendChild(td); db.appendChild(tr);"
+"    });"
+"  }).catch(e => console.error(e));"
+"}"
+"function addSensor(s) {"
+"  var id = prompt('Device ID cho cảm biến này:', s.name || '');"
+"  if (!id) return;"
+"  api('/api/sensors/register', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ device_id: id, mac_address: s.mac_address || '' }) })"
+"    .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); fetchSensors(); }).catch(e => alert('Lỗi đăng ký: ' + e));"
+"}"
+"function removeSensor(id) {"
+"  if (!confirm('Gỡ cảm biến ' + id + '?')) return;"
+"  api('/api/sensors?id=' + encodeURIComponent(id), { method: 'DELETE' }).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); fetchSensors(); }).catch(e => alert('Lỗi: ' + e));"
 "}"
 "function onSchedTypeChange(val) {"
 "  var isAuto = (val === 'automation');"
@@ -462,7 +509,7 @@ static const char DASHBOARD_HTML[] =
 "function fetchTelemetry() {"
 "  fetch('/api/telemetry').then(r => r.json()).then(d => {"
 "    if (d.temp !== undefined) document.getElementById('temp-val').innerText = d.temp.toFixed(1);"
-"    if (d.hum !== undefined) document.getElementById('hum-val').innerText = d.hum.toFixed(1);"
+"    document.getElementById('hum-val').innerText = fmtV(d.hum);"
 "    var tSt = document.getElementById('temp-status');"
 "    var hSt = document.getElementById('hum-status');"
 "    if (d.valid) { tSt.innerText = 'OK'; tSt.className = 'badge green'; hSt.innerText = 'OK'; hSt.className = 'badge green'; }"
@@ -498,7 +545,7 @@ static const char DASHBOARD_HTML[] =
 "    var tbody = document.getElementById('rules-table-body');"
 "    tbody.innerHTML = '';"
 "    if (!rules || rules.length === 0) {"
-"      tbody.innerHTML = '<tr><td colspan=\"9\" style=\"text-align:center;color:#8b949e;\">Chưa có quy tắc nào</td></tr>';"
+"      tbody.innerHTML = '<tr><td colspan=\"10\" style=\"text-align:center;color:#8b949e;\">Chưa có quy tắc nào</td></tr>';"
 "      return;"
 "    }"
 "    rules.forEach(r => {"
@@ -507,7 +554,7 @@ static const char DASHBOARD_HTML[] =
 "      var relVal = (r.condition === '<') ? (Number(r.threshold) + Number(hystVal)).toFixed(1) : (Number(r.threshold) - Number(hystVal)).toFixed(1);"
 "      var relOp = (r.condition === '<') ? '>=' : '<=';"
 "      tr.innerHTML = '<td><strong>#' + r.id + '</strong></td>' +"
-"        '<td>' + r.device_id + '</td>' +"
+"        '<td></td><td>' + (r.metric === 'humidity' ? 'Độ ẩm' : 'Nhiệt độ') + '</td>' +"
 "        '<td>' + r.condition + '</td>' +"
 "        '<td>' + r.threshold + '</td>' +"
 "        '<td><span class=\"badge blue\">' + hystVal + ' (Tắt ' + relOp + ' ' + relVal + ')</span></td>' +"
@@ -515,6 +562,7 @@ static const char DASHBOARD_HTML[] =
 "        '<td><code>' + r.action + '</code></td>' +"
 "        '<td>' + (r.enabled ? '<span class=\"badge green\">Bật</span>' : '<span class=\"badge\">Tắt</span>') + '</td>' +"
 "        '<td><button class=\"btn btn-danger\" style=\"padding:2px 8px;font-size:11px;\" onclick=\"deleteRule(' + r.id + ')\">Xóa</button></td>';"
+"      tr.children[1].textContent = r.device_id;"
 "      tbody.appendChild(tr);"
 "    });"
 "  }).catch(e => console.error(e));"
@@ -524,6 +572,7 @@ static const char DASHBOARD_HTML[] =
 "  var payload = {"
 "    id: parseInt(document.getElementById('new-rule-id').value),"
 "    device_id: document.getElementById('new-rule-sensor').value,"
+"    metric: document.getElementById('new-rule-metric').value,"
 "    condition: document.getElementById('new-rule-cond').value,"
 "    threshold: parseFloat(document.getElementById('new-rule-thresh').value),"
 "    hysteresis: parseFloat(document.getElementById('new-rule-hyst').value) || 1.5,"
@@ -767,9 +816,10 @@ static const char DASHBOARD_HTML[] =
 "function onSsidChange(val) {"
 "  document.getElementById('wifi-manual-box').style.display = (val === '__manual__') ? 'block' : 'none';"
 "}"
-"loadSavedWifi(); fetchStatus(); fetchTelemetry(); fetchRules(); fetchSchedules(); fetchWifiScan(false);"
+"loadSavedWifi(); fetchStatus(); fetchSensors(); fetchTelemetry(); fetchRules(); fetchSchedules(); fetchWifiScan(false);"
 "setInterval(fetchStatus, 5000);"
 "setInterval(fetchTelemetry, 4000);"
+"setInterval(fetchSensors, 5000);"
 "</script></body></html>";
 
 // ==========================================
@@ -886,7 +936,11 @@ static esp_err_t get_telemetry_handler(httpd_req_t *req)
         return ESP_FAIL;
     }
     add_rounded_number(root, "temp", temp);
-    add_rounded_number(root, "hum", hum);
+    if (isfinite(hum)) {
+        add_rounded_number(root, "hum", hum);
+    } else {
+        cJSON_AddNullToObject(root, "hum");   // no humidity in latest reading (never report 0)
+    }
     cJSON_AddBoolToObject(root, "valid", valid);
 
     cJSON *relays = cJSON_CreateArray();
@@ -959,6 +1013,7 @@ static esp_err_t get_rules_handler(httpd_req_t *req)
         cJSON *r = cJSON_CreateObject();
         cJSON_AddNumberToObject(r, "id", rules[i].id);
         cJSON_AddStringToObject(r, "device_id", rules[i].device_id);
+        cJSON_AddStringToObject(r, "metric", (rules[i].metric == RULE_METRIC_HUMIDITY) ? "humidity" : "temperature");
         cJSON_AddStringToObject(r, "condition", (rules[i].condition_type == RULE_CONDITION_SENSOR_GT) ? ">" : "<");
         cJSON_AddNumberToObject(r, "threshold", rules[i].threshold);
         cJSON_AddNumberToObject(r, "hysteresis", rules[i].hysteresis);
@@ -1008,10 +1063,25 @@ static esp_err_t post_rules_handler(httpd_req_t *req)
     cJSON *target = cJSON_GetObjectItem(json, "target");
     cJSON *act = cJSON_GetObjectItem(json, "action");
     cJSON *en = cJSON_GetObjectItem(json, "enabled");
+    cJSON *metric = cJSON_GetObjectItem(json, "metric");
 
-    if (!id || !dev || !cond || !thresh || !target || !act) {
+    if (!id || !dev || !cond || !thresh || !target || !act ||
+        !cJSON_IsNumber(id) || !cJSON_IsString(dev) || !cJSON_IsString(cond) || !cJSON_IsNumber(thresh) ||
+        !cJSON_IsString(target) || !cJSON_IsString(act)) {
         cJSON_Delete(json);
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing required rule fields");
+        return ESP_FAIL;
+    }
+
+    if (metric == NULL) {
+        rule.metric = RULE_METRIC_TEMPERATURE;
+    } else if (cJSON_IsString(metric) && strcmp(metric->valuestring, "temperature") == 0) {
+        rule.metric = RULE_METRIC_TEMPERATURE;
+    } else if (cJSON_IsString(metric) && strcmp(metric->valuestring, "humidity") == 0) {
+        rule.metric = RULE_METRIC_HUMIDITY;
+    } else {
+        cJSON_Delete(json);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "metric must be 'temperature' or 'humidity'");
         return ESP_FAIL;
     }
 
@@ -1019,7 +1089,7 @@ static esp_err_t post_rules_handler(httpd_req_t *req)
     strncpy(rule.device_id, dev->valuestring, sizeof(rule.device_id) - 1);
     rule.condition_type = (strcmp(cond->valuestring, "<") == 0) ? RULE_CONDITION_SENSOR_LT : RULE_CONDITION_SENSOR_GT;
     rule.threshold = (float)thresh->valuedouble;
-    float default_hyst = (strstr(rule.device_id, "hum") != NULL) ? 2.0f : 1.5f;
+    float default_hyst = (rule.metric == RULE_METRIC_HUMIDITY) ? 2.0f : 1.5f;
     rule.hysteresis = (hyst && cJSON_IsNumber(hyst) && hyst->valuedouble > 0) ? (float)hyst->valuedouble : default_hyst;
     rule.cooldown_s = (cool && cJSON_IsNumber(cool) && cool->valueint > 0) ? (uint32_t)cool->valueint : 60;
     strncpy(rule.target_device_id, target->valuestring, sizeof(rule.target_device_id) - 1);
@@ -1123,6 +1193,59 @@ static esp_err_t send_cjson_response(httpd_req_t *req, cJSON *root)
 static esp_err_t get_devices_handler(httpd_req_t *req)
 {
     return send_cjson_response(req, ble_adapter_get_devices_json());
+}
+
+static esp_err_t get_sensors_handler(httpd_req_t *req)
+{
+    cJSON *root = cJSON_CreateObject();
+    if (!root) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    cJSON *reg = ble_adapter_get_devices_json();
+    cJSON *disc = ble_adapter_get_discovered_json();
+    cJSON_AddItemToObject(root, "registered", reg ? reg : cJSON_CreateArray());
+    cJSON_AddItemToObject(root, "discovered", disc ? disc : cJSON_CreateArray());
+    return send_cjson_response(req, root);
+}
+
+static esp_err_t post_sensors_register_handler(httpd_req_t *req)
+{
+    if (!check_api_auth(req)) return ESP_OK;
+    cJSON *json = recv_json_body(req, 256);
+    if (!json) return ESP_FAIL;
+    cJSON *j_id = cJSON_GetObjectItem(json, "device_id");
+    cJSON *j_mac = cJSON_GetObjectItem(json, "mac_address");
+    if (!cJSON_IsString(j_id) || j_id->valuestring[0] == '\0' || strlen(j_id->valuestring) >= 32 ||
+        (j_mac != NULL && !cJSON_IsString(j_mac))) {
+        cJSON_Delete(json);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "device_id (and optional mac_address) required");
+        return ESP_FAIL;
+    }
+    const char *mac = (j_mac && j_mac->valuestring[0] != '\0') ? j_mac->valuestring : NULL;
+    bool ok = ble_adapter_register_local(j_id->valuestring, mac);
+    cJSON_Delete(json);
+    if (!ok) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Register failed (invalid id/MAC or registry full)");
+        return ESP_FAIL;
+    }
+    set_common_headers(req, "application/json");
+    return httpd_resp_send(req, "{\"status\":\"ok\",\"origin\":\"local\"}", HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t delete_sensors_handler(httpd_req_t *req)
+{
+    if (!check_api_auth(req)) return ESP_OK;
+    char query[96], id[40];
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
+        httpd_query_key_value(query, "id", id, sizeof(id)) != ESP_OK || id[0] == '\0') {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing id");
+        return ESP_FAIL;
+    }
+    bool ok = ble_adapter_remove_device(id);
+    set_common_headers(req, "application/json");
+    if (!ok) return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "Sensor not registered");
+    return httpd_resp_send(req, "{\"status\":\"ok\"}", HTTPD_RESP_USE_STRLEN);
 }
 
 static const char *s_sched_day_names[7] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
@@ -1351,6 +1474,7 @@ static esp_err_t post_rules_test_handler(httpd_req_t *req)
     cJSON *j_hum = cJSON_GetObjectItem(json, "humidity");
     if (j_hum && cJSON_IsNumber(j_hum)) {
         telem.humidity = (float)j_hum->valuedouble;
+        telem.has_humidity = true;
     }
 
     cJSON *j_valid = cJSON_GetObjectItem(json, "valid");
@@ -2068,7 +2192,7 @@ esp_err_t web_server_start(void)
     }
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.max_uri_handlers = 32;
+    config.max_uri_handlers = 40;
     config.max_open_sockets = 5;
     config.stack_size = 6144;
     config.lru_purge_enable = true;
@@ -2111,6 +2235,13 @@ esp_err_t web_server_start(void)
 
     httpd_uri_t uri_devices = { .uri = "/api/devices", .method = HTTP_GET, .handler = get_devices_handler };
     httpd_register_uri_handler(s_server, &uri_devices);
+
+    httpd_uri_t uri_sensors_get = { .uri = "/api/sensors", .method = HTTP_GET, .handler = get_sensors_handler };
+    httpd_register_uri_handler(s_server, &uri_sensors_get);
+    httpd_uri_t uri_sensors_reg = { .uri = "/api/sensors/register", .method = HTTP_POST, .handler = post_sensors_register_handler };
+    httpd_register_uri_handler(s_server, &uri_sensors_reg);
+    httpd_uri_t uri_sensors_del = { .uri = "/api/sensors", .method = HTTP_DELETE, .handler = delete_sensors_handler };
+    httpd_register_uri_handler(s_server, &uri_sensors_del);
 
     httpd_uri_t uri_relay = { .uri = "/api/relay", .method = HTTP_POST, .handler = post_relay_handler };
     httpd_register_uri_handler(s_server, &uri_relay);

@@ -88,6 +88,7 @@ export const devicesAPI = {
   create: (gatewayId, payload) => api.post(`/api/v1/gateways/${gatewayId}/devices`, payload),
   update: (gatewayId, deviceId, payload) => api.put(`/api/v1/gateways/${gatewayId}/devices/${deviceId}`, payload),
   delete: (gatewayId, deviceId) => api.delete(`/api/v1/gateways/${gatewayId}/devices/${deviceId}`),
+  listDiscovered: (gatewayId) => api.get(`/api/v1/gateways/${gatewayId}/devices/discovered`),
   sendCommand: (gatewayId, deviceId, command) =>
     api.post(`/api/v1/gateways/${gatewayId}/devices/${deviceId}/command`, { command }),
 }

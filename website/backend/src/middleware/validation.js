@@ -120,6 +120,9 @@ const ruleRules = [
     .optional({ nullable: true })
     .isInt({ min: 0 })
     .withMessage('cooldown_s must be a non-negative integer'),
+  body('metric')
+    .isIn(['temperature', 'humidity'])
+    .withMessage('metric is required and must be temperature or humidity'),
   body('target_device_id')
     .trim()
     .isLength({ min: 1, max: 32 })

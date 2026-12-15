@@ -51,5 +51,6 @@ void run_storage_ab_tests(void);
 void run_rtc_tz_tests(void);
 void run_sync_queue_tests(void);
 void run_config_reset_tests(void);
+void run_sensor_registry_tests(void);
 
 #endif // TEST_HARNESS_H

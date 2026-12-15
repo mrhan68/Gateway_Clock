@@ -90,8 +90,8 @@ const GATEWAY_ROUTES = [
   ['delete', `/api/v1/gateways/${GW}/schedules/1`],
   ['patch', `/api/v1/gateways/${GW}/schedules/1/toggle`, { enabled: false }],
   ['get', `/api/v1/gateways/${GW}/rules`],
-  ['post', `/api/v1/gateways/${GW}/rules`, { sensor_device_id: 's1', condition_type: 'gt', threshold: 30, target_device_id: 'fan_01', action_command: 'ON' }],
-  ['put', `/api/v1/gateways/${GW}/rules/1`, { sensor_device_id: 's1', condition_type: 'gt', threshold: 30, target_device_id: 'fan_01', action_command: 'ON' }],
+  ['post', `/api/v1/gateways/${GW}/rules`, { sensor_device_id: 's1', condition_type: 'gt', threshold: 30, target_device_id: 'fan_01', action_command: 'ON', metric: 'temperature' }],
+  ['put', `/api/v1/gateways/${GW}/rules/1`, { sensor_device_id: 's1', condition_type: 'gt', threshold: 30, target_device_id: 'fan_01', action_command: 'ON', metric: 'temperature' }],
   ['delete', `/api/v1/gateways/${GW}/rules/1`],
   ['get', `/api/v1/gateways/${GW}/events`]
 ];
@@ -318,7 +318,7 @@ describe('Đợt 1 backend', () => {
     test('17th rule → 400, not created', async () => {
       mockPrisma.automationRule.count.mockResolvedValue(16);
       const res = await request(app).post(`/api/v1/gateways/${GW}/rules`).set(auth())
-        .send({ sensor_device_id: 's1', condition_type: 'gt', threshold: 30, target_device_id: 'fan_01', action_command: 'ON' });
+        .send({ sensor_device_id: 's1', condition_type: 'gt', threshold: 30, target_device_id: 'fan_01', action_command: 'ON', metric: 'temperature' });
       expect(res.statusCode).toBe(400);
       expect(res.body.error.code).toBe('VALIDATION_ERROR');
       expect(mockPrisma.automationRule.create).not.toHaveBeenCalled();
@@ -346,7 +346,7 @@ describe('Đợt 1 backend', () => {
       mockPrisma.automationRule.count.mockResolvedValue(15);
       mockPrisma.automationRule.create.mockResolvedValue({ id: 16, gatewayId: GW, sensorDeviceId: 's1', conditionType: 'gt', threshold: 30, targetDeviceId: 'fan_01', actionCommand: 'ON', enabled: true, hysteresis: 1.5, cooldownS: 60 });
       const res = await request(app).post(`/api/v1/gateways/${GW}/rules`).set(auth())
-        .send({ sensor_device_id: 's1', condition_type: 'gt', threshold: 30, target_device_id: 'fan_01', action_command: 'ON' });
+        .send({ sensor_device_id: 's1', condition_type: 'gt', threshold: 30, target_device_id: 'fan_01', action_command: 'ON', metric: 'temperature' });
       expect(res.statusCode).toBe(201);
     });
   });

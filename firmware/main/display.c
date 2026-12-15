@@ -3,6 +3,7 @@
 #include <string.h>
 #include <time.h>
 #include <sys/time.h>
+#include <math.h>
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "driver/gpio.h"
@@ -51,7 +52,8 @@ static uint32_t s_snooze_until_epoch = 0;
 
 // Trạng thái Telemetry lưu tạm để hiển thị
 static float s_latest_temp = 25.0f;
-static float s_latest_hum = 60.0f;
+static float s_latest_hum = 0.0f;          // chi dung khi s_latest_has_hum == true
+static bool s_latest_has_hum = false;      // TASK-006: no fake humidity; false until a packet carries it
 static bool s_temp_valid = false;
 
 // =========================================================================
@@ -412,7 +414,11 @@ void display_render(void)
                         char env_buf[32];
                         snprintf(env_buf, sizeof(env_buf), "Temp: %.1f C", s_latest_temp);
                         ssd1327_draw_string(8, 56, env_buf, 0xE, 1);
-                        snprintf(env_buf, sizeof(env_buf), "Humi: %.1f %%", s_latest_hum);
+                        if (s_latest_has_hum) {
+                            snprintf(env_buf, sizeof(env_buf), "Humi: %.1f %%", s_latest_hum);
+                        } else {
+                            snprintf(env_buf, sizeof(env_buf), "Humi: -- %%");
+                        }
                         ssd1327_draw_string(8, 72, env_buf, 0xE, 1);
                     } else {
                         ssd1327_draw_string(8, 56, "Temp: --.- C", 0x7, 1);
@@ -564,7 +570,11 @@ void display_render(void)
             printf("│ Giờ & Ngày : %02d:%02d:%02d  (%s, %02d/%02d/%04d) │\n",
                    ti.tm_hour, ti.tm_min, ti.tm_sec, wday, ti.tm_mday, ti.tm_mon + 1, ti.tm_year + 1900);
             if (s_temp_valid) {
-                printf("│ Nhiệt & Ẩm : %.1f °C  |  %.1f %%RH              │\n", s_latest_temp, s_latest_hum);
+                if (s_latest_has_hum) {
+                    printf("│ Nhiệt & Ẩm : %.1f °C  |  %.1f %%RH              │\n", s_latest_temp, s_latest_hum);
+                } else {
+                    printf("│ Nhiệt & Ẩm : %.1f °C  |  -- %%RH              │\n", s_latest_temp);
+                }
             } else {
                 printf("│ Nhiệt & Ẩm : --.- °C  |  --.- %%RH              │\n");
             }
@@ -819,7 +829,8 @@ static void on_ble_device_data(const gateway_event_t *evt)
     if (evt != NULL && evt->data != NULL && evt->len >= sizeof(ble_telemetry_t)) {
         const ble_telemetry_t *telem = (const ble_telemetry_t *)evt->data;
         s_latest_temp = telem->temperature;
-        s_latest_hum = telem->humidity;
+        s_latest_has_hum = telem->has_humidity;
+        s_latest_hum = telem->has_humidity ? telem->humidity : 0.0f;
         s_temp_valid = telem->valid;
     }
 }
@@ -967,9 +978,10 @@ float display_get_latest_temp(void)
     return s_latest_temp;
 }
 
+/* Returns NAN when the latest reading carried no humidity (TASK-006). */
 float display_get_latest_hum(void)
 {
-    return s_latest_hum;
+    return s_latest_has_hum ? s_latest_hum : NAN;
 }
 
 bool display_get_latest_valid(void)

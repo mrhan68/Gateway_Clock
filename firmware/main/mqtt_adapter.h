@@ -5,7 +5,7 @@
 #include "esp_err.h"
 
 #ifdef __cplusplus
-extern C {
+extern "C" {
 #endif
 
 /**
@@ -28,6 +28,12 @@ bool mqtt_adapter_publish(const char *topic_suffix, const char *payload_json);
  * @return msg_id (> 0 for QoS 1, 0 for QoS 0), or < 0 when offline / on error.
  */
 int mqtt_adapter_publish_ex(const char *topic_suffix, const char *payload_json, int qos, bool retain);
+
+/**
+ * @brief Publish one discovered-sensor object on gateway/<id>/ble/discovered (QoS 1, not retained).
+ * @return false when offline or enqueue failed (caller may retry later)
+ */
+bool mqtt_adapter_publish_discovered(const char *payload_json);
 
 /** Called from the MQTT task with the msg_id of every PUBACK (FSD SD-04). */
 typedef void (*mqtt_adapter_puback_cb_t)(int msg_id);
