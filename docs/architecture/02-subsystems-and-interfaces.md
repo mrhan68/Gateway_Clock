@@ -93,7 +93,7 @@ flowchart LR
   - **Trang 1 (Upcoming Events):** Lịch biểu hoặc báo thức kế tiếp được nạp từ `schedule.json`.
   - **Trang 2 (Environmental Telemetry):** Nhiệt độ, độ ẩm môi trường từ cảm biến BLE mới nhất, điện áp pin và cảnh báo.
 - **Phản ứng nút bấm ngắt còi trực tiếp (Direct-to-Task ISR):**
-  - Khi báo thức kêu (Buzzer PWM trên GPIO 1 hoạt động), nút bấm trên **GPIO 4** kích hoạt ngắt cạnh xuống (`GPIO_INTR_NEGEDGE`).
+  - Khi báo thức kêu (còi trên GPIO 5 hoạt động), module chạm TTP223 trên **GPIO 4** kích hoạt ngắt cạnh lên (`GPIO_INTR_POSEDGE`, active-HIGH).
   - Hàm ISR sử dụng `vTaskNotifyGiveFromISR()` gửi tín hiệu thẳng tới `display_task`. Ngay trong chu kỳ ngắt hoặc trong vòng **< 50ms**, chuỗi xung PWM của còi chip bị ngắt cưỡng bức, hoàn toàn thỏa mãn tiêu chuẩn **< 500ms** của `FR-DISP-01`. Sau đó một sự kiện `EVT_BUTTON_ALARM_STOP` được gửi lên Event Bus để ghi log.
 - `/* ponytail: Tối giản hóa bộ đệm màn hình: Sử dụng duy nhất 1 mảng tĩnh static uint8_t s_framebuffer[8192] trong Internal SRAM, không double-buffering tốn RAM, không cấp phát động. ISR ngắt còi dùng vTaskNotifyGiveFromISR() gọi thẳng vào display_task, phản hồi < 50ms mà không cần queue hay mutex phụ. */`
 

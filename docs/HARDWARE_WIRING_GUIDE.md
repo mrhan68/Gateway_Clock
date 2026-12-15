@@ -12,7 +12,7 @@ Hệ thống sử dụng vi điều khiển **ESP32-S3** (Dual-Core Xtensa LX7 @
 |:---:|:---:|---|---|:---:|---|
 | **GPIO 0** | IN | `BTN_BOOT` | Nút BOOT / Snooze (+9m) / Reset SoftAP | LOW | Pull-up 10kΩ lên 3.3V, Tụ lọc dội 100nF xuống GND, Trở bảo vệ 220Ω |
 | **GPIO 1** | OUT | `BUZZER` | Còi báo thức (Active/Passive Buzzer) | HIGH | Transistor NPN (S8050), Trở Base 1kΩ, Trở xả Base 10kΩ, Diode 1N4148 |
-| **GPIO 4** | IN | `BTN_SCREEN` | Nút Next Screen / Dismiss Alarm (<500ms) | LOW | Pull-up 10kΩ lên 3.3V, Tụ lọc dội 100nF xuống GND, Trở bảo vệ 220Ω |
+| **GPIO 4** | IN | `BTN_SCREEN` | Module chạm TTP223 (SIG): Next Screen / Dismiss Alarm (<500ms) | HIGH | Không cần trở/tụ ngoài (pull-down nội trong firmware). **Không** gắn pull-up. Tùy chọn: tụ 100nF giữa VCC–GND của module nếu bị chạm nhầm |
 | **GPIO 8** | BIDIR | `I2C0_SDA` | Bus I2C0: OLED SSD1327 + RTC DS3231 | — | Pull-up 3.3kΩ – 4.7kΩ lên 3.3V (nếu module chưa tích hợp) |
 | **GPIO 9** | OUT | `I2C0_SCL` | Bus I2C0: OLED SSD1327 + RTC DS3231 | — | Pull-up 3.3kΩ – 4.7kΩ lên 3.3V (nếu module chưa tích hợp) |
 | **GPIO 10** | OUT | `SD_CS` | MicroSD SPI Chip Select | LOW | Pull-up 10kΩ – 47kΩ lên 3.3V, Trở đệm nối tiếp 22Ω – 33Ω |
@@ -36,7 +36,7 @@ Hệ thống sử dụng vi điều khiển **ESP32-S3** (Dual-Core Xtensa LX7 @
 1. **Nút 1 — `BTN_BOOT` (Nối vào GPIO 0)**:
    - *Công dụng*: Nhấn nhả khi chuông reo để hoãn báo thức (`Snooze +9 phút`). Nhấn giữ $> 5\text{s}$ để xóa Wi-Fi và phát lại mạng SoftAP `SmartClock-Setup`.
    - *Lưu ý kỹ thuật*: **GPIO 0 là chân Strapping Pin** của ESP32-S3 (nếu bị kéo LOW khi vừa cấp nguồn hoặc bấm EN/RESET, chip sẽ vào chế độ nạp ROM bootloader thay vì chạy firmware). Vì vậy: **BẮT BUỘC dùng cấu hình kéo lên 3.3V (Pull-up)**, không được đấu kéo xuống GND thường trực!
-2. **Nút 2 — `BTN_SCREEN` (Nối vào GPIO 4)**:
+2. **Nút 2 — `BTN_SCREEN` (Nối vào GPIO 4) — module chạm TTP223, xem §2.4**:
    - *Công dụng*: Nhấn nhả $< 500\text{ms}$ khi báo thức đang reo để dập tắt chuông tức thì (`Dismiss Alarm`). Ở chế độ bình thường: Chuyển đổi qua lại giữa Màn hình 0 (Đồng hồ & Cảm biến), Màn hình 1 (Lịch trình sắp tới), và Màn hình 2 (Trạng thái mạng & Gateway).
 
 ### 2.2. Sơ Đồ Nguyên Lý Mạch Lọc Dội (RC Debounce Circuit)
@@ -59,6 +59,8 @@ Nút bấm cơ khí luôn sinh ra hiện tượng dội tiếp điểm (contact 
          GND            GND
 ```
 
+> Mạch RC dưới đây chỉ còn áp dụng cho **GPIO 0** (nút cơ). GPIO 4 dùng module chạm TTP223 (§2.4).
+
 ### 2.3. Hướng Dẫn Chọn Trở & Tụ Cho Nút Bấm
 * **Điện trở kéo lên ($R_{\text{pull}}$)**:
   - **Dải giá trị**: **$4.7\text{k}\Omega - 10\text{k}\Omega$** (Chuẩn tốt nhất: **$10\text{k}\Omega$**).
@@ -69,6 +71,21 @@ Nút bấm cơ khí luôn sinh ra hiện tượng dội tiếp điểm (contact 
 * **Điện trở bảo vệ nối tiếp ($R_{\text{protect}}$)**:
   - **Dải giá trị**: **$100\Omega - 330\Omega$** (Chuẩn: **$220\Omega$**).
   - *Lý do*: Khi bấm nút, tụ $C$ xả điện cực nhanh về GND. Trở này hạn chế xung dòng phóng điện bảo vệ tiếp điểm nút bấm và bảo vệ cổng bảo vệ ESD bên trong chip ESP32-S3.
+
+### 2.4. Module Chạm Điện Dung TTP223 (GPIO 4)
+
+Module 3 chân (in `catalex.taobao.com`), chip TTP223:
+
+| Chân module | Nối tới | Ghi chú |
+|---|---|---|
+| **VCC** | 3.3V | Module chạy 2.0–5.5 V; dùng 3.3 V để mức SIG khớp GPIO. **Cắm ngược VCC/GND làm hỏng module.** |
+| **GND** | GND | |
+| **SIG** | GPIO 4 | Ngõ ra đẩy-kéo: HIGH khi chạm, LOW khi thả. Nối thẳng, **không** thêm pull-up/RC |
+
+- **Pad A/B mặt sau: để hở cả hai** (chế độ mặc định: active-HIGH, tức thời). Nối A → đảo thành active-LOW; nối B → chế độ toggle. Cả hai đều sai với firmware.
+- Thời gian phản hồi ~60 ms (chạm và nhả), vẫn nằm trong tiêu chí ≤ 500 ms để tắt chuông.
+- Module tự hiệu chuẩn ~0.5 s sau khi cấp nguồn: **không chạm** lúc khởi động.
+- Firmware (`display.c`): `GPIO_PULLDOWN_ENABLE`, `GPIO_INTR_POSEDGE`, đọc lại mức sau 25 ms. Pull-down nội giữ GPIO ở LOW nếu module bị rút ra.
 
 ---
 
@@ -209,14 +226,15 @@ Chân `GPIO 1` chỉ có thể cấp dòng tối đa $20\text{mA} - 40\text{mA}$
 | **Điện trở** | **$10\text{k}\Omega$** (1/4W) | **7 con** | $4.7\text{k}\Omega - 10\text{k}\Omega$ | Pull-up Button (2), Pull-down Relay (4), Trở xả Buzzer (1) |
 | **Điện trở** | **$3.3\text{k}\Omega$** (1/4W) | **2 con** | $2.2\text{k}\Omega - 4.7\text{k}\Omega$ | Pull-up I2C0 SDA & SCL (GPIO 8, 9) |
 | **Điện trở** | **$1\text{k}\Omega$** (1/4W) | **1 con** | $1\text{k}\Omega - 2.2\text{k}\Omega$ | Phân cực cực Base Transistor còi (GPIO 1) |
-| **Điện trở** | **$220\Omega$** (1/4W) | **2 con** | $100\Omega - 330\Omega$ | Bảo vệ hạn dòng phóng tụ nút nhấn (GPIO 0, 4) |
+| **Điện trở** | **$220\Omega$** (1/4W) | **1 con** | $100\Omega - 330\Omega$ | Bảo vệ hạn dòng phóng tụ nút nhấn (GPIO 0) |
 | **Điện trở** | **$33\Omega$** (1/4W) | **3 con** | $22\Omega - 47\Omega$ | Trở đệm nối tiếp đường SPI SD (CS, MOSI, CLK) |
-| **Tụ gốm MLCC** | **$100\text{nF}$** ($0.1\mu\text{F}$ / 104) | **6 con** | $10\text{nF} - 100\text{nF}$ | Lọc dội nút nhấn (2), Lọc nhiễu cao tần VCC OLED (1), RTC (1), SD (1), Nguồn ESP32 (1) |
+| **Tụ gốm MLCC** | **$100\text{nF}$** ($0.1\mu\text{F}$ / 104) | **6 con** | $10\text{nF} - 100\text{nF}$ | Lọc dội nút GPIO 0 (1), Lọc nguồn module chạm TTP223 (1, tùy chọn), Lọc nhiễu cao tần VCC OLED (1), RTC (1), SD (1), Nguồn ESP32 (1) |
 | **Tụ hóa / Tantalum** | **$22\mu\text{F} - 47\mu\text{F}$** ($\ge 10\text{V}$) | **1 con** | $10\mu\text{F} - 100\mu\text{F}$ | Bù sụt áp tức thời ngay sát chân VDD khe thẻ nhớ MicroSD |
 | **Tụ hóa Bulk** | **$220\mu\text{F} - 470\mu\text{F}$** ($\ge 16\text{V}$) | **1 con** | $100\mu\text{F} - 1000\mu\text{F}$ | Lọc nguồn chính 5V đầu vào adapter, gánh dòng đỉnh Wi-Fi/Relay |
 | **Transistor NPN** | **S8050** hoặc **2N2222** | **1 con** | — | Kích công suất còi báo thức buzzer |
 | **Diode** | **1N4148** hoặc **1N4007** | **1 con** | — | Dập xung ngược cảm ứng cho còi buzzer |
-| **Nút bấm** | **Tactile Switch 6x6mm** | **2 cái** | 2 chân hoặc 4 chân | Nút BOOT (GPIO 0) và Nút SCREEN (GPIO 4) |
+| **Nút bấm** | **Tactile Switch 6x6mm** | **1 cái** | 2 chân hoặc 4 chân | Nút BOOT (GPIO 0) |
+| **Module chạm** | **TTP223** (3 chân GND/VCC/SIG) | **1 cái** | — | Nút SCREEN (GPIO 4), pad A/B để hở |
 
 ---
 
