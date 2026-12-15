@@ -3,6 +3,7 @@
 
   python3 scripts/serial-bridge/ask.py "status"
   python3 scripts/serial-bridge/ask.py --tail 40      # last lines of serial.log
+  python3 scripts/serial-bridge/ask.py --profile sim "adv start"   # simulator board
 """
 import argparse
 import os
@@ -11,8 +12,13 @@ import time
 import uuid
 from pathlib import Path
 
-BASE = Path(__file__).resolve().parents[2] / ".serial-bridge"   # requests (writable)
-OUT = Path.home() / ".serial-bridge-out"                          # responses + log (read-only from the sandbox)
+REPO = Path(__file__).resolve().parents[2]
+# profile -> (requests dir, writable; responses + log dir, read-only from the sandbox)
+DIRS = {
+    "gateway": (REPO / ".serial-bridge", Path.home() / ".serial-bridge-out"),
+    "sim": (REPO / ".serial-bridge-sim", Path.home() / ".serial-bridge-sim-out"),
+}
+BASE, OUT = DIRS["gateway"]
 
 
 def main():
@@ -20,7 +26,11 @@ def main():
     ap.add_argument("cmd", nargs="?")
     ap.add_argument("--timeout", type=float, default=15)
     ap.add_argument("--tail", type=int)
+    ap.add_argument("--profile", choices=sorted(DIRS), default="gateway")
     a = ap.parse_args()
+    global BASE, OUT
+    if a.profile != "gateway":
+        BASE, OUT = DIRS[a.profile]
 
     if a.tail:
         log = OUT / "serial.log"

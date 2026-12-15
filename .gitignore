@@ -62,3 +62,4 @@ boot_log.txt
 
 
 /.serial-bridge/
+/.serial-bridge-sim/
