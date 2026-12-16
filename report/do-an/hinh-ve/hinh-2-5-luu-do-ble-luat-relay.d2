@@ -1,0 +1,40 @@
+# Hình 2.5 — Lưu đồ quy trình thu thập BLE, đánh giá luật và bảo vệ Relay
+# (giữ nguyên nội dung Relay như Chương 2 — chờ Đợt R)
+direction: down
+
+a: "Nhận gói quảng bá BLE\n(0x181A / BTHome V2 / 0xFF)"
+b: "Đúng MAC đăng ký và qua bộ lọc\n2s hoặc |ΔT| ≥ 0,2°C / |ΔH| ≥ 0,5%RH?" {shape: diamond}
+z1: "Bỏ qua gói tin"
+c: "Đẩy sự kiện vào\ntrục điều phối (64 ngăn)"
+m: "Kênh đang khóa\nƯu tiên thủ công 30 phút?" {shape: diamond}
+z3: "Bỏ qua luật tự động,\ngiữ trạng thái thao tác tay"
+d: "Đánh giá ngưỡng + Vùng trễ\nvà Thời gian nghỉ 60s"
+e: "Có lệnh thay đổi\ntrạng thái?" {shape: diamond}
+z2: "Giữ nguyên trạng thái\nvà ghi nhật ký đo"
+f: "Bộ điều khiển Relay\nkiểm tra bảo vệ" {style.fill: "#FFF4E5"}
+g: "Kênh 3 đang khóa Dwell 180s hoặc\nvi phạm khóa liên động Quạt–Sưởi?" {shape: diamond}
+h: "Từ chối lệnh kèm mã lỗi bảo vệ,\ngửi phản hồi xác nhận lỗi" {style.fill: "#FCE8E6"}
+i: "Cưỡng bức ưu tiên làm mát:\nNgắt Sưởi 0ms + khóa 300s, bật Quạt" {style.fill: "#FFF4E5"}
+j: "Đóng/ngắt GPIO 15..18 và phát\nphản hồi xác nhận / thông báo hành động" {style.fill: "#E6F4EA"}
+
+a -> b
+b -> z1: "Không"
+b -> c: "Có"
+c -> m
+m -> z3: "Có"
+m -> d: "Không"
+d -> e
+e -> z2: "Không"
+e -> f: "Có"
+f -> g
+g -> h: "Có (Bật Sưởi khi Quạt bật / Dwell)"
+g -> i: "Bật Quạt khi Sưởi bật"
+g -> j: "Hợp lệ"
+
+safe: "Bộ định thời an toàn (độc lập, chu kỳ 1s)" {
+  style.stroke-dash: 3
+  direction: down
+  t: "Mất BLE > 60s hoặc\nquá giới hạn thời gian bật"
+  js: "Tự ngắt Máy sưởi / Relay quá hạn\nvà phát thông báo trạng thái" {style.fill: "#FCE8E6"}
+  t -> js
+}

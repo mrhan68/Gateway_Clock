@@ -1,0 +1,26 @@
+# Hình bổ sung 5 — Sơ đồ trạng thái giờ tin cậy
+direction: down
+
+start: "" {shape: circle; width: 24; height: 24; style.fill: "#1f2937"}
+boot: "Khởi động: đọc DS3231\n(giờ UTC, bit thế kỷ đánh dấu)" {shape: diamond}
+
+untrusted: "Giờ CHƯA tin cậy" {
+  style.fill: "#FCE8E6"
+  direction: down
+  a: "OLED hiển thị --:--"
+  b: "Không gán ngày giả;\nlịch biểu và báo thức không chạy"
+  c: "Bản ghi sync queue gắn cờ\nmốc uptime (SYNC_FLAG_UPTIME_TS)"
+}
+
+trusted: "Giờ TIN CẬY" {
+  style.fill: "#E6F4EA"
+  direction: down
+  x: "OLED hiển thị giờ địa phương\n(múi giờ chỉ để hiển thị)"
+  y: "Bộ lập lịch, báo thức hoạt động;\nbản ghi mang epoch thật"
+}
+
+start -> boot
+boot -> trusted: "DS3231 hợp lệ"
+boot -> untrusted: "DS3231 mất giờ\n(hết pin CR2032)"
+untrusted -> trusted: "Đồng bộ NTP thành công\nhoặc đặt giờ tay"
+trusted -> trusted: "NTP định kỳ 24 giờ ± 10 phút\n(pool.ntp.org, time.google.com)\n→ ghi UTC xuống DS3231"

@@ -1,0 +1,29 @@
+# Hình 2.3 — Biểu đồ Use Case phân rã — Nhóm Tự động hóa và Điều khiển biên
+direction: right
+
+user: "Người dùng /\nVận hành" {shape: person}
+ble: "Cảm biến BLE\n(0x181A / BTHome V2 / 0xFF)" {shape: person}
+edge: "Bộ đánh giá luật và\nĐiều khiển Relay" {shape: person}
+
+g2: "Nhóm Tự động hóa và Điều khiển biên" {
+  direction: down
+  uc3: "UC-03: Tạo và đồng bộ\nluật tự động hóa" {shape: oval}
+  man: "Điều khiển Relay thủ công\n(Web / LAN X-API-Key)" {shape: oval}
+  eval: "Đánh giá ngưỡng + Vùng trễ\nvà Thời gian nghỉ 60s" {shape: oval}
+  prot: "Kiểm tra bảo vệ (Dwell 180s, Khóa liên động,\nƯu tiên tay 30p, Timer an toàn 1s)" {shape: oval}
+
+  eval -> prot: "«include»" {style.stroke-dash: 3}
+  man -> prot: "«include»" {style.stroke-dash: 3}
+}
+
+user -- g2.uc3
+user -- g2.man
+ble -- g2.eval
+edge -- g2.eval
+
+# Đồng nhất kích thước tác nhân
+*: {
+  &shape: person
+  width: 90
+  height: 110
+}

@@ -1,0 +1,31 @@
+# Hình bổ sung 4 — Sơ đồ trạng thái nút GPIO 0 / GPIO 4 và báo thức
+direction: down
+
+start: "" {shape: circle; width: 24; height: 24; style.fill: "#1f2937"}
+
+normal: "Bình thường — 4 trang OLED xoay vòng\n(nhấn GPIO 0 < 5s hoặc GPIO 4: 1/4 → 2/4 → 3/4 → 4/4 → 1/4)" {
+  grid-columns: 4
+  grid-gap: 24
+  p1: "1/4\nĐồng hồ"
+  p2: "2/4\nLịch sắp tới"
+  p3: "3/4\nRelay R1..R4"
+  p4: "4/4\nCloud Pairing"
+}
+
+wifi: "WI-FI SETUP\n(ngoài chu kỳ xoay)"
+ring: "Báo thức đang kêu\n(Buzzer GPIO 5)" {style.fill: "#FFF4E5"}
+snooze: "Hoãn (Snooze)\nchờ 9 phút" {style.fill: "#E8F0FE"}
+reset: "Factory Reset hợp nhất\n(bíp 400 ms)" {style.fill: "#FCE8E6"}
+
+start -> normal: "khởi động"
+wifi -> normal: "nhấn GPIO 4 → về 1/4"
+normal -> reset: "giữ GPIO 0 ≥ 5s"
+normal -> ring: "tới giờ báo thức\n(giờ tin cậy)"
+ring -> snooze: "nhấn GPIO 0 < 2s"
+snooze -> ring: "hết 9 phút"
+ring -> normal: "giữ GPIO 0 ≥ 2s · nhấn GPIO 4\n· tự tắt sau 60s"
+
+chu_thich: |md
+  - GPIO 0: Active-Low, ngắt cạnh xuống
+  - GPIO 4: Active-High, chống dội 25 ms + chặn lặp 200 ms
+| {near: bottom-center}

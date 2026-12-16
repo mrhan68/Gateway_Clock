@@ -1,0 +1,49 @@
+# Hình 4.1 — Sơ đồ kiến trúc tổng quan hệ thống 3 khối và thiết bị kiểm thử HIL
+direction: down
+
+nguoi_dung: "Người dùng" {shape: person}
+
+web: "2. Khối Ứng dụng Web Quản trị (GitHub Pages)" {
+  direction: right
+  spa: "Web App SPA\n(React 18 / Vite / Tailwind)" {style.fill: "#E8F0FE"}
+  trang: "7 trang: Đăng nhập, Tổng quan,\nThiết bị, Lịch biểu, Luật,\nSự kiện, Cài đặt"
+  spa -> trang: "React Router"
+}
+
+cloud: "3. Khối Server Backend và Cơ sở dữ liệu" {
+  direction: right
+  be: "Backend API\n(Node.js 20 / Express 4.21)\nJWT, kiểm tra chủ sở hữu" {style.fill: "#FFF4E5"}
+  q: "Hàng đợi xử lý MQTT\ntuần tự (mqttMsgQueue)" {shape: queue}
+  db: "PostgreSQL 16\n(Aiven, 7 bảng)" {shape: cylinder; style.fill: "#E6F4EA"}
+  broker: "EMQX Cloud\n(MQTTS TLS 8883)" {shape: queue}
+  be -> db: "Prisma ORM 5.15"
+  broker -> q: "gateway/+/..."
+  q -> be
+  be -> broker: "config/*, cmd (retained, QoS 1)"
+}
+
+edge: "1. Khối Phần cứng và Firmware thiết bị biên" {
+  direction: down
+  gw: "ESP32-S3 Gateway (fw 2.3.0)\nNhân 0: BLE, luật, lịch, OLED\nNhân 1: Wi-Fi, MQTT, MicroSD, CLI" {style.fill: "#FFF4E5"}
+  ngoai_vi: "OLED SSD1327 · RTC DS3231\nMicroSD FAT32 · Buzzer\nNút GPIO 0 / 4 / 5 / 7"
+  relay: "Mô-đun Relay 4 kênh\n(chưa lắp - hướng phát triển)" {style.stroke-dash: 3}
+  lan: "Local Web UI + Serial CLI\n(X-API-Key)"
+  gw -> ngoai_vi: "I2C0 / SPI2 / GPIO"
+  gw -> relay: "GPIO 15..18"
+  gw -> lan
+}
+
+hil: "Thiết bị kiểm thử HIL (ESP32-S3 thứ hai)" {
+  style.stroke-dash: 3
+  direction: right
+  ble_tx: "Phát BLE đa chuẩn\n0x181A / BTHome V2 / 0xFF\n(chu kỳ 60 ms)"
+  act: "Đọc mức logic GPIO 15..18\nmô phỏng 4 tải relay_1..4"
+}
+
+nguoi_dung -> web.spa: "HTTPS"
+web.spa <-> cloud.be: "REST API + JWT\nHTTP Polling 15–30s"
+cloud.broker <-> edge.gw: "MQTTS TLS 8883\n(telemetry, announce,\nconfig, cmd, ack)"
+hil.ble_tx -> edge.gw: "quét BLE thụ động"
+edge.gw -> hil.act: "nối dây trực tiếp\nGPIO 15..18"
+cloud.broker -> hil.act: "theo dõi action /\ncommand_ack" {style.stroke-dash: 3}
+nguoi_dung -> edge.lan: "LAN" {style.stroke-dash: 3}

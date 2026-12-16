@@ -1,0 +1,108 @@
+# Hình 4.4 — Sơ đồ quan hệ thực thể (ERD) cơ sở dữ liệu PostgreSQL (7 bảng)
+# Nguồn: website/backend/prisma/schema.prisma (fw 2.3.0 / Đợt 3)
+direction: right
+
+User: {
+  shape: sql_table
+  id: Int {constraint: primary_key}
+  username: "VarChar(64)" {constraint: unique}
+  email: "VarChar(128)?" {constraint: unique}
+  passwordHash: "VarChar(256)"
+  createdAt: Timestamp
+}
+
+Gateway: {
+  shape: sql_table
+  id: "VarChar(32)" {constraint: primary_key}
+  userId: "Int?" {constraint: foreign_key}
+  name: "VarChar(64)"
+  status: "GatewayStatus"
+  lastSeen: "Timestamp?"
+  firmwareVersion: "VarChar(16)?"
+  timezone: "VarChar(64)?"
+  claimCode: "VarChar(16)?"
+  claimExpiresAt: "Timestamp?"
+  imei: "VarChar(20)?" {constraint: unique}
+  macAddress: "VarChar(18)?"
+  createdAt: Timestamp
+  updatedAt: Timestamp
+}
+
+Device: {
+  shape: sql_table
+  id: Int {constraint: primary_key}
+  deviceId: "VarChar(32)" {constraint: "UNQ(gw,dev)"}
+  gatewayId: "VarChar(32)" {constraint: [foreign_key; "UNQ(gw,dev)"]}
+  name: "VarChar(64)"
+  deviceType: "DeviceType"
+  protocol: "Protocol"
+  macAddress: "VarChar(18)?"
+  mqttTopic: "VarChar(128)?"
+  capabilities: "Text?"
+  status: "DeviceStatus"
+  lastSeen: "Timestamp?"
+  lastValue: "Float?"
+  createdAt: Timestamp
+}
+
+Schedule: {
+  shape: sql_table
+  id: Int {constraint: primary_key}
+  gatewayId: "VarChar(32)" {constraint: foreign_key}
+  type: "ScheduleType"
+  hour: SmallInt
+  minute: SmallInt
+  repeatDays: "VarChar(32)?"
+  oneTimeDate: "Date?"
+  enabled: Boolean
+  targetDeviceId: "VarChar(32)?"
+  actionCommand: "VarChar(32)?"
+  title: "VarChar(64)?"
+  buzzer: Boolean
+  createdAt: Timestamp
+  updatedAt: Timestamp
+}
+
+AutomationRule: {
+  shape: sql_table
+  id: Int {constraint: primary_key}
+  gatewayId: "VarChar(32)" {constraint: foreign_key}
+  sensorDeviceId: "VarChar(32)"
+  conditionType: "ConditionType"
+  threshold: Float
+  hysteresis: "Float = 1.5"
+  cooldown_s: "Int = 60"
+  targetDeviceId: "VarChar(32)"
+  actionCommand: "VarChar(32)"
+  metric: "VarChar(16)?"
+  enabled: Boolean
+  createdAt: Timestamp
+}
+
+EventLog: {
+  shape: sql_table
+  id: Int {constraint: primary_key}
+  gatewayId: "VarChar(32)" {constraint: foreign_key}
+  eventType: "VarChar(32)"
+  deviceId: "VarChar(32)?"
+  payload: "Text?"
+  occurredAt: Timestamp
+  syncedAt: "Timestamp?"
+}
+
+TelemetryLog: {
+  shape: sql_table
+  id: Int {constraint: primary_key}
+  deviceId: "VarChar(32)"
+  gatewayId: "VarChar(32)" {constraint: foreign_key}
+  value: Float
+  unit: "VarChar(16)?"
+  recordedAt: Timestamp
+}
+
+Gateway.userId -> User.id: "N : 0..1"
+Device.gatewayId -> Gateway.id: "N : 1 (cascade)"
+Schedule.gatewayId -> Gateway.id: "N : 1 (cascade)"
+AutomationRule.gatewayId -> Gateway.id: "N : 1 (cascade)"
+EventLog.gatewayId -> Gateway.id: "N : 1"
+TelemetryLog.gatewayId -> Gateway.id: "N : 1"

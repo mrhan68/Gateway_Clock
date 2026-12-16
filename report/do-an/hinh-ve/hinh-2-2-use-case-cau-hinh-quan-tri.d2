@@ -1,0 +1,30 @@
+# Hình 2.2 — Biểu đồ Use Case phân rã — Nhóm Cấu hình và Quản trị thiết bị
+direction: right
+
+user: "Người dùng /\nVận hành" {shape: person}
+cloud: "Server Backend\nvà EMQX" {shape: person}
+
+g1: "Nhóm Cấu hình và Quản trị thiết bị" {
+  direction: down
+  uc1: "UC-01: Setup Wi-Fi và Ghép nối\nCloud Pairing (IMEI Luhn + PIN 6 ký tự)" {shape: oval}
+  uc1_tz: "Đồng bộ múi giờ, cấu hình\nvà Hủy ghép nối (Unclaim)" {shape: oval}
+  uc1_ap: "Mở lại điểm phát cài đặt 10 phút\n(giữ GPIO 7 ≥ 3s)" {shape: oval}
+  uc2: "UC-02: Phát hiện, đăng ký và quản lý\nthiết bị BLE / Relay" {shape: oval}
+  uc7: "UC-07: Khôi phục cài đặt gốc,\nWi-Fi và xoay PIN (giữ GPIO 0 ≥ 5s)" {shape: oval}
+
+  uc1 -> uc1_tz: "«include»" {style.stroke-dash: 3}
+  uc1_ap -> uc1: "«extend»" {style.stroke-dash: 3}
+}
+
+user -- g1.uc1
+user -- g1.uc2
+user -- g1.uc7
+g1.uc2 -- cloud
+g1.uc1_tz -- cloud
+
+# Đồng nhất kích thước tác nhân
+*: {
+  &shape: person
+  width: 90
+  height: 110
+}

@@ -1,0 +1,34 @@
+# Hình 1.1. Sơ đồ khối định hướng giải pháp hệ thống 3 khối
+# Tầng Chương 1: chỉ khối chức năng, không tên hàm/tệp/topic.
+direction: down
+
+nguoi_dung: Người dùng { shape: person; style.fill: "#E8F0FE" }
+
+web: "2. Khối Ứng dụng Web Quản trị" {
+  ui: "Web Dashboard\n(React 18 / Vite / Tailwind CSS)"
+}
+
+cloud: "3. Khối Server Backend và Cơ sở dữ liệu" {
+  direction: right
+  broker: "External MQTTS Broker\n(EMQX, TLS 8883)" { shape: queue }
+  be: "Backend API\n(Node.js / Express)" { style.fill: "#FFF4E5" }
+  db: "PostgreSQL 16" { shape: cylinder; style.fill: "#E6F4EA" }
+  be <-> broker: "QoS 1 / retained"
+  be <-> db: "Prisma ORM"
+}
+
+edge: "1. Khối Phần cứng và Firmware thiết bị biên (ESP32-S3)" {
+  direction: right
+  cam_bien: "Cảm biến BLE\n(0x181A / BTHome V2 / 0xFF)" { style.stroke-dash: 3 }
+  gw: "ESP32-S3 Gateway\nNhân 0: thời gian thực\nNhân 1: mạng, lưu trữ" { style.fill: "#FFF4E5" }
+  ngoai_vi: "OLED SSD1327, RTC DS3231,\nMicroSD FAT32,\n3 nút nhấn, Buzzer"
+  relay: "4 kênh đầu ra Relay\n(mô-đun chưa lắp)" {style.stroke-dash: 3}
+  cam_bien -> gw: "quét thụ động"
+  gw -> ngoai_vi: "I2C0 / SPI2 / GPIO"
+  gw -> relay: "GPIO 15..18"
+}
+
+nguoi_dung -> web.ui: "giám sát, cấu hình từ xa"
+web.ui <-> cloud.be: "REST API / HTTP Polling 15–30s"
+cloud.broker <-> edge.gw: "MQTTS TLS 8883"
+nguoi_dung -> edge.gw: "nút nhấn, OLED,\nWeb cục bộ (LAN)" { style.stroke-dash: 3 }

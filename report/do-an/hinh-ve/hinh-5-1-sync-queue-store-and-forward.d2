@@ -1,0 +1,57 @@
+# Hình 5.1 — Cấu trúc nhị phân sync_queue.bin (24 B / 172 B) và luồng Store-and-Forward
+direction: down
+
+file: "Tệp sync_queue.bin trên MicroSD (hàng đợi vòng, tối đa 50.000 bản ghi)" {
+  direction: right
+  hdr: "sync_queue_header_t (24 B)" {
+    shape: sql_table
+    magic: "uint32 = 0x53594E43 (SYNC)"
+    write_offset: "uint32 - vị trí ghi tiếp"
+    read_offset: "uint32 - chưa được xác nhận"
+    total_records: "uint32"
+    unacked_count: "uint32 - số bản chờ gửi"
+    crc32: "uint32 - CRC32 của 20 B đầu"
+  }
+  rec: "sync_queue_record_t (172 B) × N" {
+    shape: sql_table
+    timestamp: "uint32 - epoch / uptime"
+    record_type: "uint8 - 1 telemetry, 2 event, 3 ack"
+    flags: "uint8"
+    payload_len: "uint16 (1..127)"
+    "device_id[32]": "char"
+    "payload[128]": "char - JSON"
+    crc32: "uint32 - CRC32 của 168 B đầu"
+  }
+  hdr -> rec: "read_offset / write_offset"
+}
+
+flow: "Luồng Store-and-Forward (sd_log_task, Nhân 1)" {
+  direction: right
+  ble: "Bản tin đo BLE\n(event_dispatcher)"
+  online: "MQTT kết nối?" {shape: diamond}
+  pub: "Xuất bản trực tiếp\nQoS 1" {style.fill: "#E6F4EA"}
+  sd: "Thẻ sẵn sàng?" {shape: diamond}
+  ram: "s_ram_fallback\n(50 bản, RAM)" {shape: queue; style.fill: "#FCE8E6"}
+  append: "Ghi bản ghi + CRC32\nfflush + fsync\n(đầy: bỏ bản cũ nhất)"
+  peek: "peek ≤ 20 bản\n(SD_BACKFILL_BATCH_SIZE)"
+  batch: "telemetry/batch QoS 1\n{records:[...], dropped:N}"
+  ack: "PUBACK\ntrong 30 s?" {shape: diamond}
+  commit: "commit: tịnh tiến\nread_offset\n(rỗng: thu gọn tệp)" {style.fill: "#E6F4EA"}
+
+  ble -> online
+  online -> pub: "có"
+  online -> sd: "không"
+  sd -> ram: "không"
+  ram -> append: "gắn lại thẻ: xả"
+  sd -> append: "có"
+  append -> peek: "có mạng lại"
+  peek -> batch
+  batch -> ack
+  ack -> commit: "có"
+  ack -> batch: "không: gửi lại cùng lô\n(cách nhau ≥ 100 ms)"
+}
+
+be: "Backend: khử trùng theo\n(gatewayId, deviceId, unit, recordedAt)\nrồi lưu PostgreSQL" {shape: cylinder}
+
+flow.append -> file.rec: "ghi nối tiếp" {style.stroke-dash: 3}
+flow.batch -> be: "EMQX" {style.stroke-dash: 3}

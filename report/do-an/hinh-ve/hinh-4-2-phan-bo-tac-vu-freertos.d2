@@ -1,0 +1,35 @@
+# Hình 4.2 — Sơ đồ phân bổ tác vụ FreeRTOS trên Core 0 / Core 1 và Event Bus
+direction: down
+
+core0: "Nhân 0 (Core 0) — thời gian thực" {
+  direction: down
+  sup: "supervisor_task\nưu tiên 7 · stack 3072" {style.fill: "#FCE8E6"}
+  disp: "event_dispatcher\nưu tiên 6 · stack 4096" {style.fill: "#FFF4E5"}
+  ble: "ble_scan_task\nưu tiên 5 · stack 5120"
+  sched: "scheduler_task\nưu tiên 4"
+  oled: "display_task\nưu tiên 3 · stack 5120"
+}
+
+bus: "Event Bus\ns_event_queue\n64 ngăn · bản tin ≤ 48 B" {shape: queue; style.fill: "#E8F0FE"}
+
+core1: "Nhân 1 (Core 1) — mạng và lưu trữ" {
+  direction: down
+  wifi: "Wi-Fi driver\n(CONFIG_ESP_WIFI_TASK_CORE_ID=1)" {style.fill: "#E6F4EA"}
+  sd: "sd_log_task\nưu tiên 4 · stack 5120"
+  up: "uplink_task\nưu tiên 3 · stack 4096"
+  cli: "serial_cli_task\nưu tiên 2"
+}
+
+khong_ghim: "Không ghim nhân\nlwIP TCP/IP · esp-mqtt" {style.stroke-dash: 3}
+
+wdt: "TWDT 10 s\nheartbeat mặt nạ 0x7F\n(bit0 EVENT_BUS · 1 BLE · 2 UPLINK\n3 SD · 4 SCHEDULER · 5 DISPLAY · 6 CLI)" {style.fill: "#FCE8E6"}
+
+core0.ble -> bus: "EVT_BLE_DEVICE_DATA"
+core0.sched -> bus: "sự kiện lịch / báo thức"
+bus -> core0.disp: "nhận"
+core0.disp -> core0.oled: "cập nhật màn hình"
+core0.disp -> core1.sd: "ghi CSV / hàng đợi"
+core0.disp -> core1.up: "xuất bản MQTT"
+core1.cli -> bus: "lệnh CLI"
+core1.up -> khong_ghim: "enqueue"
+core0.sup -> wdt: "kiểm tra heartbeat"

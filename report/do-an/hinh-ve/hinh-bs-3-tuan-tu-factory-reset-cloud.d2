@@ -1,0 +1,22 @@
+# Hình bổ sung 3 — Sơ đồ tuần tự khôi phục cài đặt gốc và đồng bộ lên Cloud
+shape: sequence_diagram
+
+nd: "Người dùng" {shape: person}
+gw: "ESP32-S3 Gateway"
+nvs: "NVS / SPIFFS / MicroSD" {shape: cylinder}
+br: "EMQX Broker" {shape: queue}
+be: "Backend API"
+db: "PostgreSQL" {shape: cylinder}
+
+nd -> gw: "Giữ GPIO 0 ≥ 5s · CLI system factory-reset confirm\n· POST /api/system/factory_reset {confirm:true}"
+gw -> nvs: "Xóa luật, lịch, sổ cảm biến, Wi-Fi, mật khẩu SoftAP\nngười dùng, sync_queue.bin; sinh mới PIN và API key LAN"
+gw -> nvs: "Giữ gw_id, IMEI, mật khẩu SoftAP mặc định,\nmúi giờ, MQTT URI, tệp CSV; đặt cờ chờ báo Cloud"
+gw -> gw: "Khởi động lại → SoftAP SmartClock-Setup"
+nd -> gw: "Cấu hình lại Wi-Fi"
+gw -> br: "Lần kết nối MQTT đầu tiên:\nsystem/factory_reset"
+gw -> br: "Xóa retained config/schedule + config/devices;\nbỏ qua bản retained cũ trong phiên"
+gw -> br: "announce (retain) với PIN mới"
+br -> be: "gateway/+/system/factory_reset"
+be -> db: "Gỡ ghép nối (userId = null),\nxóa luật / lịch / thiết bị, ghi EventLog"
+be -> br: "Xóa retained config/schedule"
+nd -> nd: "Phải ghép nối lại bằng IMEI + PIN mới"

@@ -1,0 +1,39 @@
+# Hình 4.18 — Sơ đồ quy trình triển khai CI/CD và hạ tầng Cloud
+direction: down
+
+dev: "Nhà phát triển" {shape: person}
+repo: "Kho mã GitHub\n(nhánh main)" {style.fill: "#E8F0FE"}
+
+ci: "GitHub Actions — ci.yml (5 jobs)" {
+  direction: right
+  j1: "python-host-tests\nruff + pytest"
+  j2: "c-host-tests\nmake -C test/host\n(93/93)"
+  j3: "backend-tests\nJest (175/175)"
+  j4: "frontend-check\nESLint + Vite build"
+  j5: "firmware-build\nespressif/idf v5.3.1"
+}
+
+pages_wf: "GitHub Actions\ndeploy-pages.yml" {style.fill: "#FFF4E5"}
+
+cloud: "Hạ tầng Cloud" {
+  direction: right
+  gh_pages: "GitHub Pages\nWeb App tĩnh" {style.fill: "#E6F4EA"}
+  render: "Render Web Service\nrender.yaml\nprisma db push && npm start" {style.fill: "#FFF4E5"}
+  aiven: "Aiven PostgreSQL 16" {shape: cylinder; style.fill: "#E6F4EA"}
+  emqx: "EMQX Cloud\nMQTTS 8883" {shape: queue}
+  render -> aiven: "TLS"
+  render <-> emqx: "MQTT client\n(clientId cố định)"
+}
+
+local: "Môi trường cục bộ\ndocker-compose.yml\n(PostgreSQL 16 + Backend)" {style.stroke-dash: 3}
+gw: "ESP32-S3 Gateway\n(nạp firmware qua USB)"
+
+dev -> repo: "git push"
+dev -> local: "phát triển, thử nghiệm"
+repo -> ci: "push / pull request"
+repo -> pages_wf: "push main"
+pages_wf -> cloud.gh_pages: "vite build + deploy"
+repo -> cloud.render: "auto-deploy"
+cloud.gh_pages -> cloud.render: "REST API (HTTPS)"
+ci.j5 -> gw: "firmware.bin" {style.stroke-dash: 3}
+gw <-> cloud.emqx: "MQTTS"

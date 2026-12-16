@@ -1,0 +1,27 @@
+# Hình 2.1 — Biểu đồ Use Case tổng quát hệ thống
+direction: right
+
+user: "Người dùng /\nVận hành" {shape: person}
+edge: "Hệ thống tự động biên" {shape: person}
+periph: "Thiết bị ngoại vi\n(BLE / Relay)" {shape: person}
+
+sys: "Hệ thống Smart Clock và Edge IoT Gateway" {
+  direction: down
+  cfg: "Cấu hình Wi-Fi, Ghép nối Cloud Pairing\nvà Quản trị thiết bị\n(UC-01, UC-02, UC-07)" {shape: oval}
+  auto: "Tự động hóa và\nĐiều khiển Relay an toàn\n(UC-03)" {shape: oval}
+  sched: "Lịch biểu, Báo thức và\nVận hành Offline-First\n(UC-04, UC-05, UC-06)" {shape: oval}
+}
+
+user -- sys.cfg
+user -- sys.auto
+user -- sys.sched
+sys.auto -- edge
+sys.sched -- edge
+sys.auto -- periph
+
+# Đồng nhất kích thước tác nhân
+*: {
+  &shape: person
+  width: 90
+  height: 110
+}

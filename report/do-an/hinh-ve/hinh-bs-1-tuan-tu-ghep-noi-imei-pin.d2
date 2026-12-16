@@ -1,0 +1,27 @@
+# Hình bổ sung 1 — Sơ đồ tuần tự ghép nối Cloud Pairing bằng IMEI + PIN
+shape: sequence_diagram
+
+nd: "Người dùng" {shape: person}
+web: "Web App"
+be: "Backend API"
+db: "PostgreSQL" {shape: cylinder}
+br: "EMQX Broker" {shape: queue}
+gw: "ESP32-S3 Gateway"
+
+gw -> br: "MQTT CONNECTED → announce (QoS 1, retain)\n{gateway_id, imei, mac_address, claim_pin, firmware_version}"
+br -> be: "gateway/+/announce (kể cả khi Render vừa thức dậy)"
+be -> db: "upsert Gateway: imei, claimCode,\nclaimExpiresAt = now + 24h"
+gw -> nd: "OLED trang 4/4 CLOUD PAIRING:\nIMEI 15 chữ số + PIN 6 ký tự"
+nd -> web: "Mở hộp thoại Pair via IMEI + PIN, nhập mã"
+web -> be: "POST /api/v1/gateways/claim + JWT\n(giới hạn 10 lần / 15 phút / IP)"
+be -> be: "Kiểm tra Luhn IMEI → so PIN thời gian hằng\n(timingSafePinEqual) → kiểm tra TTL"
+alt: "Kết quả" {
+  ok: "Hợp lệ" {
+    be -> db: "Gateway.userId = người dùng,\nstatus = online, xóa claimCode"
+    be -> web: "200 OK — Gateway thuộc tài khoản"
+  }
+  err: "Sai / hết hạn / đã có chủ" {
+    be -> web: "400 / 403 / 404 / 409"
+  }
+}
+web -> nd: "Hiển thị kết quả ghép nối"

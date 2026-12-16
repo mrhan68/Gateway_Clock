@@ -1,0 +1,37 @@
+# Hình 5.2 — Cơ chế Event Bus 64 slots và đơn điểm thu hồi bộ nhớ free() liên nhân
+direction: down
+
+prod: "Producer (nhiều tác vụ, cả hai nhân)" {
+  direction: right
+  ble: "ble_scan_task\n(Nhân 0)"
+  sched: "scheduler_task\n(Nhân 0)"
+  cli: "serial_cli_task\n(Nhân 1)"
+  mq: "MQTT event handler\n(không ghim nhân)"
+}
+
+post: "event_bus_post(code, data, len)\n① producer malloc(payload)\n② xQueueSend chờ ≤ 100 ms" {style.fill: "#E8F0FE"}
+
+full: "Hàng đợi đầy hoặc mã sự kiện sai?" {shape: diamond}
+drop: "free(data) ngay tại event_bus_post\n(trong ISR: không free, không log)" {style.fill: "#FCE8E6"}
+
+q: "s_event_queue\n64 ngăn × gateway_event_t ≤ 48 B\n{code, data*, len, timestamp}" {shape: queue; style.fill: "#FFF4E5"}
+
+disp: "event_dispatcher (Nhân 0, ưu tiên 6)" {
+  direction: down
+  recv: "xQueueReceive (timeout 1000 ms)\n+ báo heartbeat bit0"
+  h: "Gọi lần lượt các handler đã đăng ký\n(handler chỉ ĐỌC payload)"
+  f: "③ free(evt.data) — điểm thu hồi DUY NHẤT" {style.fill: "#E6F4EA"}
+  recv -> h -> f
+}
+
+sup: "supervisor_task\nmặt nạ 0x7F · TWDT 10 s\ncrash dump 0xDEADBEEF → RTC_NOINIT_ATTR" {style.fill: "#FCE8E6"}
+
+prod.ble -> post
+prod.sched -> post
+prod.cli -> post
+prod.mq -> post
+post -> full
+full -> drop: "có"
+full -> q: "không"
+q -> disp.recv
+disp.recv -> sup: "heartbeat" {style.stroke-dash: 3}

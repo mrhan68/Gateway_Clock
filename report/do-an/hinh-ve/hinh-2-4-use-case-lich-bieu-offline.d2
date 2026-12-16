@@ -1,0 +1,30 @@
+# Hình 2.4 — Biểu đồ Use Case phân rã — Nhóm Lịch biểu, Báo thức và Vận hành Offline-First
+direction: right
+
+user: "Người dùng /\nVận hành" {shape: person}
+edge: "Bộ lập lịch và\nLưu trữ MicroSD" {shape: person}
+cloud: "Backend và\nPostgreSQL" {shape: person}
+
+g3: "Nhóm Lịch biểu, Báo thức và Offline-First" {
+  direction: down
+  uc4: "UC-04: Tạo lịch biểu\nvà báo thức độc lập" {shape: oval}
+  snooze: "Hoãn báo thức +9p (GPIO 0 < 2s) /\nTắt chuông (GPIO 0 ≥ 2s hoặc GPIO 4 < 500ms)" {shape: oval}
+  uc5: "UC-05: Vận hành tự hành\nkhi mất Internet" {shape: oval}
+  uc6: "UC-06: Phục hồi mạng\nvà gửi bù dữ liệu" {shape: oval}
+
+  snooze -> uc4: "«extend»" {style.stroke-dash: 3}
+}
+
+user -- g3.uc4
+user -- g3.snooze
+g3.uc4 -- edge
+g3.uc5 -- edge
+g3.uc6 -- edge
+g3.uc6 -- cloud
+
+# Đồng nhất kích thước tác nhân
+*: {
+  &shape: person
+  width: 90
+  height: 110
+}

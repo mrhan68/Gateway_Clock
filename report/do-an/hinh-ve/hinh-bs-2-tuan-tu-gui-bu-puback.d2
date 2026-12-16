@@ -1,0 +1,28 @@
+# Hình bổ sung 2 — Sơ đồ tuần tự gửi bù theo lô chờ PUBACK
+shape: sequence_diagram
+
+sd: "sd_log_task (Nhân 1)"
+q: "sync_queue.bin (MicroSD)" {shape: cylinder}
+mq: "esp-mqtt client"
+br: "EMQX Broker" {shape: queue}
+be: "Backend + PostgreSQL"
+
+mq -> sd: "MQTT_EVENT_CONNECTED (có mạng lại)"
+loop: "Lặp tới khi hàng đợi rỗng (giãn cách ≥ 100 ms giữa các lô)" {
+  sd -> q: "peek ≤ 20 bản ghi từ read_offset\n(chưa dời con trỏ)"
+  q -> sd: "các bản ghi 172 B đã kiểm CRC32"
+  sd -> mq: "enqueue telemetry/batch QoS 1\n{records:[...], dropped:N}"
+  mq -> br: "PUBLISH (msg_id)"
+  alt: "Chờ xác nhận không chặn" {
+    nhan: "Nhận PUBACK trong 30 s" {
+      br -> mq: "PUBACK (msg_id)"
+      mq -> sd: "MQTT_EVENT_PUBLISHED khớp msg_id"
+      sd -> q: "commit: dời read_offset qua cả lô\n(rỗng: thu gọn tệp về header)"
+    }
+    mat: "Quá 30 s / mất mạng" {
+      sd -> sd: "giữ read_offset, gửi lại cùng lô"
+    }
+  }
+  br -> be: "gateway/+/telemetry/batch"
+  be -> be: "khử trùng theo (gatewayId, deviceId,\nunit, recordedAt) rồi lưu"
+}

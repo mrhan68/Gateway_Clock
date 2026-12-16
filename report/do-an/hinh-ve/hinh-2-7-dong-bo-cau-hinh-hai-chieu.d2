@@ -1,0 +1,20 @@
+# Hình 2.7 — Lưu đồ quy trình đồng bộ cấu hình hai chiều Web ↔ Gateway
+direction: right
+
+web_flow: "Chiều từ Web App → Gateway" {
+  direction: down
+  w1: "Web App gửi REST API + JWT" {style.fill: "#E8F0FE"}
+  w2: "Backend xác thực và lưu PostgreSQL\n(giao dịch nguyên tử)"
+  w3: "Backend xuất bản bản tin giữ lại\n(retained) trên kênh cấu hình"
+  w4: "Gateway nhận cấu hình → cập nhật RAM\nvà lưu xuống SPIFFS" {style.fill: "#FFF4E5"}
+  w1 -> w2 -> w3 -> w4
+}
+
+gw_flow: "Chiều từ Gateway → Cloud Backend" {
+  direction: down
+  g1: "Local Web UI (X-API-Key) hoặc\nSerial CLI sửa Luật/Lịch biểu" {style.fill: "#FFF4E5"}
+  g2: "Gateway lưu cục bộ và gửi lên\nkênh đồng bộ lịch/luật"
+  g3: "Backend xử lý tuần tự và cập nhật\nPostgreSQL (giao dịch nguyên tử)"
+  g4: "Web App cập nhật trạng thái mới\nqua HTTP Polling (15–30s)" {style.fill: "#E8F0FE"}
+  g1 -> g2 -> g3 -> g4
+}

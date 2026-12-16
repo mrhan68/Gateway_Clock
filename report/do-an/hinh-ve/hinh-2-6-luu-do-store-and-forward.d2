@@ -1,0 +1,33 @@
+# Hình 2.6 — Lưu đồ quy trình lưu trữ Offline và gửi bù Store-and-Forward
+direction: down
+
+s1: "Phát sinh bản tin đo\ncảm biến BLE mới"
+s2: "MQTTS đang\nkết nối?" {shape: diamond}
+s3: "Xuất bản trực tiếp QoS 1 lên EMQX\nvà ghi tệp CSV ngày" {style.fill: "#E6F4EA"}
+s4: "Thẻ MicroSD\nđang sẵn sàng?" {shape: diamond}
+s5: "Lưu tạm vào bộ đệm vòng RAM (50 bản ghi)\nvà thử gắn lại thẻ mỗi 20s" {style.fill: "#FCE8E6"}
+s5b: "Khi gắn lại thẻ: xả toàn bộ\nbộ đệm RAM xuống hàng đợi thẻ nhớ"
+s6: "Ghi bản ghi 172B + CRC32 vào hàng đợi vòng\n(đầy: loại bản cũ nhất) và ép đồng bộ" {style.fill: "#FFF4E5"}
+s7: "Vừa kết nối lại MQTTS hoặc tới\nchu kỳ kiểm tra hàng đợi?" {shape: diamond}
+s8: "Đọc lô tối đa 20 bản ghi từ con trỏ đọc\n(chưa tịnh tiến con trỏ)"
+s9: "Đóng gói lô thành một bản tin\nvà gửi QoS 1"
+s10: "Nhận xác nhận PUBACK\ntrong 30s?" {shape: diamond}
+s11: "Tịnh tiến con trỏ đọc\nqua toàn bộ lô" {style.fill: "#E6F4EA"}
+s12: "Giữ nguyên con trỏ đọc,\ngửi lại cùng lô" {style.fill: "#FCE8E6"}
+s13: "Server Backend khử trùng theo thiết bị,\nđơn vị, mốc đo gốc và lưu PostgreSQL" {shape: cylinder}
+
+s1 -> s2
+s2 -> s3: "Có"
+s2 -> s4: "Mất mạng"
+s4 -> s5: "Rút nóng / Lỗi thẻ"
+s5 -> s5b
+s5b -> s6
+s4 -> s6: "Sẵn sàng"
+s6 -> s7
+s7 -> s8: "Đã có mạng"
+s8 -> s9
+s9 -> s10
+s10 -> s11: "Có"
+s10 -> s12: "Quá hạn / mất mạng"
+s12 -> s9
+s11 -> s13
