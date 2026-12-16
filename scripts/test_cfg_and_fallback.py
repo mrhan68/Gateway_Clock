@@ -6,7 +6,6 @@ Executed directly against hardware /dev/ttyACM0.
 
 import time
 import serial
-import sys
 import os
 
 PORT = "/dev/ttyACM0"

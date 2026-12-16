@@ -362,9 +362,15 @@ async function startBroker() {
     mqttClient.subscribe('gateway/+/ble/discovered', { qos: 1 });
   });
 
+  // diagnostic: log SUBACK return codes (128 = subscription refused by the broker)
+  mqttClient.on('packetreceive', (pkt) => {
+    if (pkt && pkt.cmd === 'suback') console.log('[MQTT] SUBACK granted:', JSON.stringify(pkt.granted));
+  });
+
   let mqttMsgQueue = Promise.resolve();
   mqttClient.on('message', (topic, message) => {
     const payload = message.toString();
+    if (topic.includes('/ble/')) console.log(`[MQTT] RX ${topic} (${payload.length} B)`); // diagnostic
     mqttMsgQueue = mqttMsgQueue
       .then(async () => {
         const parts = topic.split('/');
@@ -390,7 +396,8 @@ async function startBroker() {
           } else if (action === 'system' && parts[3] === 'factory_reset') {
             await handleGatewayFactoryReset(gatewayId, payload);
           } else if (action === 'ble' && parts.length === 4 && parts[3] === 'discovered') {
-            handleBleDiscovered(gatewayId, payload);
+            const ok = handleBleDiscovered(gatewayId, payload);
+            console.log(`[MQTT] ble/discovered from ${gatewayId}: ${ok ? 'stored' : 'rejected'} ${payload.slice(0, 120)}`);
           } else if (action === 'device' && parts.length >= 5) {
             const deviceId = parts[3];
             if (parts[4] === 'command_ack') {
