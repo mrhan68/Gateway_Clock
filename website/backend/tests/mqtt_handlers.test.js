@@ -3,6 +3,7 @@ const { EventEmitter } = require('events');
 const mockMqttClient = new EventEmitter();
 mockMqttClient.connected = true;
 mockMqttClient.subscribe = jest.fn();
+mockMqttClient.unsubscribe = jest.fn();
 mockMqttClient.publish = jest.fn((topic, msg, opts, cb) => {
   if (typeof opts === 'function') opts(null);
   else if (cb) cb(null);
@@ -74,6 +75,18 @@ const {
   clearPendingCommands
 } = require('../src/mqtt/relayAliases');
 
+// MQTT topic-filter match ('+' = one level, trailing '#' = this level and below)
+function filterMatches(filter, topic) {
+  const f = filter.split('/'), t = topic.split('/');
+  for (let i = 0; i < f.length; i++) {
+    if (f[i] === '#') return i === f.length - 1;
+    if (i >= t.length) return false;
+    if (f[i] !== '+' && f[i] !== t[i]) return false;
+  }
+  return f.length === t.length;
+}
+const isSubscribed = (filters, topic) => filters.some((f) => filterMatches(f, topic));
+
 describe('Plan 1 Backend: Relay Aliases, MQTT Handlers & Telemetry Batching', () => {
   beforeAll(async () => {
     await broker.startBroker();
@@ -123,8 +136,8 @@ describe('Plan 1 Backend: Relay Aliases, MQTT Handlers & Telemetry Batching', ()
     mockMqttClient.emit('connect');
 
     const subscribedTopics = mockMqttClient.subscribe.mock.calls.map((c) => c[0]);
-    expect(subscribedTopics).toContain('gateway/+/device/+/action');
-    expect(subscribedTopics).toContain('gateway/+/device/+/command_ack');
+    expect(isSubscribed(subscribedTopics, 'gateway/gw1/device/relay_1/action')).toBe(true);
+    expect(isSubscribed(subscribedTopics, 'gateway/gw1/device/relay_1/command_ack')).toBe(true);
 
     mockMqttClient.emit(
       'message',
@@ -414,9 +427,35 @@ describe('Schedule & Rule 2-Way Sync (PLAN_SCHEDULE_SYNC)', () => {
     mockMqttClient.emit('connect');
 
     const subscribedTopics = mockMqttClient.subscribe.mock.calls.map((c) => c[0]);
-    expect(subscribedTopics).toContain('gateway/+/alarm');
-    expect(subscribedTopics).toContain('gateway/+/schedule/sync');
-    expect(subscribedTopics).toContain('gateway/+/rules/sync');
+    expect(isSubscribed(subscribedTopics, 'gateway/gw1/alarm')).toBe(true);
+    expect(isSubscribed(subscribedTopics, 'gateway/gw1/schedule/sync')).toBe(true);
+    expect(isSubscribed(subscribedTopics, 'gateway/gw1/rules/sync')).toBe(true);
+  });
+
+  test('stays within the EMQX Serverless quota of 10 subscriptions and covers every gateway topic', async () => {
+    await broker.stopBroker();
+    mockMqttClient.subscribe.mockClear();
+    await broker.startBroker();
+    mockMqttClient.emit('connect');
+
+    const filters = mockMqttClient.subscribe.mock.calls.map((c) => c[0]);
+    expect(new Set(filters).size).toBe(filters.length);
+    // the persistent session's pre-wildcard filters are dropped before subscribing
+    if (mockMqttClient.unsubscribe) {
+      const dropped = mockMqttClient.unsubscribe.mock.calls.flatMap((c) => c[0]);
+      expect(dropped).toEqual(expect.arrayContaining(['gateway/+/telemetry', 'gateway/+/device/+/action']));
+      expect(mockMqttClient.unsubscribe.mock.invocationCallOrder[0])
+        .toBeLessThan(mockMqttClient.subscribe.mock.invocationCallOrder[0]);
+    }
+    expect(filters.length).toBeLessThanOrEqual(10);
+    for (const topic of [
+      'gateway/gw1/telemetry', 'gateway/gw1/telemetry/batch', 'gateway/gw1/events', 'gateway/gw1/status',
+      'gateway/gw1/alarm', 'gateway/gw1/announce', 'gateway/gw1/schedule/sync', 'gateway/gw1/rules/sync',
+      'gateway/gw1/device/relay_1/action', 'gateway/gw1/device/relay_1/command_ack',
+      'gateway/gw1/system/factory_reset', 'gateway/gw1/ble/discovered'
+    ]) {
+      expect(isSubscribed(filters, topic)).toBe(true);
+    }
   });
 
   test('publishScheduleConfig publishes only user rows (no seeding, BE-07), maps aliases & repeat_days_indices, retained QoS 1', async () => {

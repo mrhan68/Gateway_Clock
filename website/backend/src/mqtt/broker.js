@@ -39,6 +39,30 @@ function resolveRuleMetric(metric, sensorDeviceId, targetDeviceId) {
 const DISCOVERED_TTL_MS = 10 * 60 * 1000;
 const DISCOVERED_MAX_PER_GATEWAY = 32;
 const MAC_RE = /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/;
+// EMQX Cloud Serverless allows at most 10 subscriptions per client (fixed quota); a SUBSCRIBE over
+// the quota is refused with SUBACK 128 and its topic is silently never delivered. Wildcards keep the
+// backend at 9 filters. Messages the backend itself publishes that also match (device/+/command,
+// config/*) fall through the dispatcher untouched.
+const SUBSCRIBE_TOPICS = [
+  'gateway/+/telemetry/#',          // telemetry, telemetry/batch
+  'gateway/+/device/+/+',           // device/<id>/action, device/<id>/command_ack
+  'gateway/+/+/sync',               // schedule/sync, rules/sync
+  'gateway/+/events',
+  'gateway/+/status',
+  'gateway/+/alarm',
+  'gateway/+/announce',
+  'gateway/+/system/factory_reset',
+  'gateway/+/ble/discovered'
+];
+// Filters used before SUBSCRIBE_TOPICS (now covered by its wildcards).
+const LEGACY_SUBSCRIBE_TOPICS = [
+  'gateway/+/telemetry',
+  'gateway/+/telemetry/batch',
+  'gateway/+/device/+/command_ack',
+  'gateway/+/device/+/action',
+  'gateway/+/schedule/sync',
+  'gateway/+/rules/sync'
+];
 const discoveredStore = new Map(); // gatewayId -> Map(MAC -> entry)
 
 function normalizeMac(mac) {
@@ -348,29 +372,22 @@ async function startBroker() {
   mqttClient.on('connect', () => {
     console.log('[MQTT] Connected to external broker');
     isRunning = true;
-    mqttClient.subscribe('gateway/+/telemetry', { qos: 1 });
-    mqttClient.subscribe('gateway/+/device/+/command_ack', { qos: 1 });
-    mqttClient.subscribe('gateway/+/device/+/action', { qos: 1 });
-    mqttClient.subscribe('gateway/+/telemetry/batch', { qos: 1 });
-    mqttClient.subscribe('gateway/+/events', { qos: 1 });
-    mqttClient.subscribe('gateway/+/status', { qos: 1 });
-    mqttClient.subscribe('gateway/+/alarm', { qos: 1 });
-    mqttClient.subscribe('gateway/+/schedule/sync', { qos: 1 });
-    mqttClient.subscribe('gateway/+/rules/sync', { qos: 1 });
-    mqttClient.subscribe('gateway/+/announce', { qos: 1 });
-    mqttClient.subscribe('gateway/+/system/factory_reset', { qos: 1 });
-    mqttClient.subscribe('gateway/+/ble/discovered', { qos: 1 });
+    // A persistent session (fixed clientId) still holds the pre-wildcard filters; drop them first so
+    // the new filters fit in the broker's 10-subscription quota.
+    if (typeof mqttClient.unsubscribe === 'function') mqttClient.unsubscribe(LEGACY_SUBSCRIBE_TOPICS);
+    for (const t of SUBSCRIBE_TOPICS) mqttClient.subscribe(t, { qos: 1 });
   });
 
-  // diagnostic: log SUBACK return codes (128 = subscription refused by the broker)
+  // A SUBACK code of 128 means the broker refused a subscription (e.g. over its per-client quota).
   mqttClient.on('packetreceive', (pkt) => {
-    if (pkt && pkt.cmd === 'suback') console.log('[MQTT] SUBACK granted:', JSON.stringify(pkt.granted));
+    if (pkt && pkt.cmd === 'suback' && Array.isArray(pkt.granted) && pkt.granted.includes(128)) {
+      console.error('[MQTT] Broker refused a subscription (SUBACK 128):', JSON.stringify(pkt.granted));
+    }
   });
 
   let mqttMsgQueue = Promise.resolve();
   mqttClient.on('message', (topic, message) => {
     const payload = message.toString();
-    if (topic.includes('/ble/')) console.log(`[MQTT] RX ${topic} (${payload.length} B)`); // diagnostic
     mqttMsgQueue = mqttMsgQueue
       .then(async () => {
         const parts = topic.split('/');
@@ -396,8 +413,7 @@ async function startBroker() {
           } else if (action === 'system' && parts[3] === 'factory_reset') {
             await handleGatewayFactoryReset(gatewayId, payload);
           } else if (action === 'ble' && parts.length === 4 && parts[3] === 'discovered') {
-            const ok = handleBleDiscovered(gatewayId, payload);
-            console.log(`[MQTT] ble/discovered from ${gatewayId}: ${ok ? 'stored' : 'rejected'} ${payload.slice(0, 120)}`);
+            handleBleDiscovered(gatewayId, payload);
           } else if (action === 'device' && parts.length >= 5) {
             const deviceId = parts[3];
             if (parts[4] === 'command_ack') {
@@ -1237,6 +1253,7 @@ module.exports = {
   publishScheduleConfig,
   publishDevicesConfig,
   handleBleDiscovered,
+  SUBSCRIBE_TOPICS,
   getDiscoveredDevices,
   inferMetricFromSensorId,
   handleGatewayFactoryReset,
