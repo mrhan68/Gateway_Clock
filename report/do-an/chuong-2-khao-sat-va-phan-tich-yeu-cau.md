@@ -259,7 +259,7 @@ Vì ESP32-S3 phải gánh đồng thời ngăn xếp mạng Wi-Fi/MQTTS TLS, b�
 
 | Nhóm yêu cầu | Chỉ tiêu kỹ thuật | Ngưỡng mục tiêu / Thiết kế | Trạng thái / Ghi chú tham chiếu |
 |---|---|---|---|
-| **Hiệu năng** | Thời gian khởi động hiển thị OLED | `< 5s` (Đặc tả thiết kế) / `< 0,25s` (Phiếu giao nhiệm vụ) | Đo thực tế `0,31s` (đạt đặc tả thiết kế, chậm hơn `0,06s` so với Phiếu giao nhiệm vụ) |
+| **Hiệu năng** | Thời gian khởi động đến khi đủ 7 tác vụ hoạt động | `< 5s` (Đặc tả thiết kế) / `< 0,25s` (Phiếu giao nhiệm vụ) | Đo thực tế `2,23s` (đạt ngưỡng của đặc tả thiết kế, chưa đạt mốc `0,25s` của Phiếu giao nhiệm vụ; màn hình OLED đã sáng sau `0,67s`) |
 | **Hiệu năng** | Độ trễ đánh giá luật tới phát lệnh | `< 50ms` (Đặc tả thiết kế) / `< 0,5s` (báo cáo) | Đo trên mô hình hai mạch `0,09–0,15s` giữa bản tin đo và bản tin lệnh (đạt ngưỡng `< 0,5s`, chưa đạt `< 50ms`; phép đo gồm cả độ trễ xuất bản MQTT và chưa gồm thời gian đóng tiếp điểm Relay) |
 | **Hiệu năng** | Độ chính xác bộ lập lịch | `± 5 giây` so với RTC | Bộ lập lịch kiểm tra định kỳ theo RTC DS3231 |
 | **Hiệu năng** | Tần số làm tươi màn hình OLED | `1 FPS` (trang đồng hồ) | Căn chỉnh thời điểm làm tươi khớp biên từng giây thực (`1,000s ± 0,003s`) |
