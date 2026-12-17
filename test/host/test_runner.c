@@ -80,6 +80,9 @@ int main(int argc, char **argv) {
     printf("\n--- [Suite 11: Sensor registry (BA-01..04, Q2)] ---\n");
     run_sensor_registry_tests();
 
+    printf("\n--- [Suite 12: SD fault RAM fallback (SD-09)] ---\n");
+    run_sd_fallback_tests();
+
     printf("\n=====================================================\n");
     if (g_tests_failed == 0) {
         printf(" ALL TESTS PASSED (%d/%d tests successful)\n", g_tests_run, g_tests_run);

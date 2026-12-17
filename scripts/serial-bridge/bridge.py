@@ -55,7 +55,9 @@ PROFILES = {
             "help", "status", "time",
             "wifi status", "mqtt status", "ble status", "relay status",
             "rule list", "schedule list",
-            "sd status", "sd queue", "sd diag",
+            "sd status", "sd queue",
+            # "sd diag" removed 2026-12-17: it turns the SD SPI pins into plain
+            # GPIO inputs and breaks a mounted card (I/O error until reboot).
             # FSD GPIO 4 dismiss check: rings the buzzer, writes no config.
             "schedule test", "alarm dismiss",
             # GOAL-018 A2/A3 (operator-approved 2026-12-15)

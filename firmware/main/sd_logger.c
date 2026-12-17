@@ -21,6 +21,7 @@
 #include "supervisor.h"
 #include "mqtt_adapter.h"
 #include "rtc.h"
+#include "sd_fallback.h"
 
 static const char *TAG = "SD_LOGGER";
 
@@ -28,17 +29,6 @@ static const char *TAG = "SD_LOGGER";
 #define SD_TASK_PRIO            4
 #define SD_TASK_CORE            1
 #define SD_BACKFILL_BATCH_SIZE  20      // SD-08: 20 records per telemetry/batch message
-
-typedef struct {
-    uint8_t  record_type;
-    uint8_t  flags;
-    uint32_t timestamp;
-    char     device_id[32];
-    float    value;
-    float    humidity;
-    bool     has_humidity;
-    bool     valid;
-} sd_log_item_t;
 
 static bool s_sd_mounted = false;
 static int64_t s_last_remount_attempt_ms = 0;
@@ -50,47 +40,116 @@ static bool s_sync_stats_valid = false;
 static uint32_t s_cached_total_records = 0;
 static uint32_t s_cached_unacked_count = 0;
 
-#define SD_RAM_FALLBACK_CAPACITY 50
+static SemaphoreHandle_t s_fb_mutex = NULL;   // guards the sd_fallback ring (never taken while holding s_sd_mutex)
 
-typedef struct {
-    sd_log_item_t items[SD_RAM_FALLBACK_CAPACITY];
-    int head;
-    int count;
-} sd_ram_fallback_t;
-
-static sd_ram_fallback_t s_ram_fallback = { .head = 0, .count = 0 };
+static void fb_lock(void)   { if (s_fb_mutex) xSemaphoreTake(s_fb_mutex, portMAX_DELAY); }
+static void fb_unlock(void) { if (s_fb_mutex) xSemaphoreGive(s_fb_mutex); }
 
 static void enqueue_ram_fallback(const sd_log_item_t *item)
 {
-    s_ram_fallback.items[s_ram_fallback.head] = *item;
-    s_ram_fallback.head = (s_ram_fallback.head + 1) % SD_RAM_FALLBACK_CAPACITY;
-    if (s_ram_fallback.count < SD_RAM_FALLBACK_CAPACITY) {
-        s_ram_fallback.count++;
-    }
-    ESP_LOGD(TAG, "[RAM FALLBACK] Buffered telemetry (count: %d/%d)", s_ram_fallback.count, SD_RAM_FALLBACK_CAPACITY);
+    fb_lock();
+    sd_fallback_push(item);
+    int n = sd_fallback_count();
+    fb_unlock();
+    ESP_LOGD(TAG, "[RAM FALLBACK] Buffered telemetry (count: %d/%d)", n, SD_RAM_FALLBACK_CAPACITY);
 }
 
-static void append_telemetry_csv(const sd_log_item_t *item);
-static void append_sync_queue_record(const sd_log_item_t *item);
+static bool append_telemetry_csv(const sd_log_item_t *item, bool buffer_on_fault);
+static bool append_sync_queue_record(const sd_log_item_t *item, bool buffer_on_fault);
 
-static void drain_ram_fallback(void)
+/**
+ * SD-09: card fault while marked mounted. Caller holds s_sd_mutex.
+ * Returns true if this call performed the mounted -> not-mounted transition.
+ * The caller must release the mutex, then call sd_fault_finish().
+ */
+static bool sd_fault_mark_locked(int err, const char *where)
 {
-    if (!s_sd_mounted || s_ram_fallback.count == 0) return;
-    ESP_LOGI(TAG, "[SD FALLBACK] Draining %d buffered telemetry items to MicroSD...", s_ram_fallback.count);
-    int start_idx = (s_ram_fallback.head - s_ram_fallback.count + SD_RAM_FALLBACK_CAPACITY) % SD_RAM_FALLBACK_CAPACITY;
-    for (int i = 0; i < s_ram_fallback.count; i++) {
-        int idx = (start_idx + i) % SD_RAM_FALLBACK_CAPACITY;
-        append_telemetry_csv(&s_ram_fallback.items[idx]);
-        append_sync_queue_record(&s_ram_fallback.items[idx]);
+    if (!s_sd_mounted) return false;
+    s_sd_mounted = false;
+    s_sync_stats_valid = false;
+    s_last_remount_attempt_ms = esp_timer_get_time() / 1000ULL;   // first remount ~20 s from now
+    ESP_LOGW(TAG, "SD FAULT: %s (errno=%d: %s) - card marked NOT MOUNTED, buffering in RAM, remount in 20s",
+             where, err, strerror(err));
+    return true;
+}
+
+/** Runs after s_sd_mutex is released: buffer the failed record once, announce the transition. */
+static void sd_fault_finish(bool transition, const sd_log_item_t *item, bool buffer)
+{
+    if (buffer && item != NULL) {
+        enqueue_ram_fallback(item);
     }
-    s_ram_fallback.count = 0;
-    s_ram_fallback.head = 0;
-    ESP_LOGI(TAG, "[SD FALLBACK] Drain complete.");
+    if (transition) {
+        sd_status_t *status = (sd_status_t *)calloc(1, sizeof(sd_status_t));
+        if (status) {
+            status->mounted = false;
+            event_bus_post(EVT_SD_STATUS_CHANGED, status, sizeof(sd_status_t), false);
+        }
+    }
+}
+
+static bool drain_write_cb(const sd_log_item_t *item, void *ctx)
+{
+    (void)ctx;
+    return append_telemetry_csv(item, false) && append_sync_queue_record(item, false);
+}
+
+#define SD_DRAIN_SLICE_MS   1500   // max time in one drain slice; then sd_log_task reports its heartbeat
+
+/**
+ * Drains buffered items in a bounded slice (called only from sd_log_task, once per loop
+ * iteration, so the supervisor heartbeat keeps flowing). Items are written one at a time
+ * (oldest first); the first failed write stops the slice and keeps the rest. A card fault
+ * in the write marks the card not mounted (once) via the append_* helpers.
+ */
+typedef struct {
+    int64_t start_ms;
+    int     written;
+    bool    budget_hit;
+} drain_slice_ctx_t;
+
+/* Writer for sd_fallback_drain with a time budget: once SD_DRAIN_SLICE_MS has passed (and at
+ * least one item was written) it returns false WITHOUT writing, so sd_fallback_drain stops and
+ * keeps that item and the rest for the next slice. A real write failure also returns false. */
+static bool drain_slice_write_cb(const sd_log_item_t *item, void *ctx)
+{
+    drain_slice_ctx_t *c = (drain_slice_ctx_t *)ctx;
+    if (c->written > 0 && (esp_timer_get_time() / 1000LL) - c->start_ms >= SD_DRAIN_SLICE_MS) {
+        c->budget_hit = true;
+        return false;
+    }
+    if (!drain_write_cb(item, NULL)) return false;   // card fault: marked not mounted once, item kept
+    c->written++;
+    return true;
+}
+
+static void drain_ram_fallback_slice(void)
+{
+    if (!s_sd_mounted) return;
+    drain_slice_ctx_t c = { .start_ms = esp_timer_get_time() / 1000LL, .written = 0, .budget_hit = false };
+    fb_lock();
+    int pending = sd_fallback_count();
+    if (pending == 0) {
+        fb_unlock();
+        return;
+    }
+    ESP_LOGI(TAG, "[SD FALLBACK] Draining slice, %d buffered items pending...", pending);
+    (void)sd_fallback_drain(drain_slice_write_cb, &c);
+    int left = sd_fallback_count();
+    fb_unlock();
+    if (left == 0) {
+        ESP_LOGI(TAG, "[SD FALLBACK] Drain complete (%d written in last slice).", c.written);
+    } else if (!c.budget_hit) {
+        ESP_LOGW(TAG, "[SD FALLBACK] Drain interrupted after %d items, %d kept in RAM.", c.written, left);
+    }
 }
 
 int sd_logger_get_ram_fallback_count(void)
 {
-    return s_ram_fallback.count;
+    fb_lock();
+    int n = sd_fallback_count();
+    fb_unlock();
+    return n;
 }
 
 bool sd_logger_is_mounted(void)
@@ -113,14 +172,18 @@ static int64_t  s_last_batch_ms = 0;
 static uint32_t s_pending_dropped = 0;               // SD-02: reported with the next batch
 
 /** Opens the queue file and loads/repairs its header. Caller holds s_sd_mutex. */
-static FILE *open_sync_queue(sync_queue_header_t *hdr, bool create)
+static FILE *open_sync_queue(sync_queue_header_t *hdr, bool create, int *open_errno)
 {
+    if (open_errno) *open_errno = 0;
+    errno = 0;
     FILE *f = fopen(SD_SYNC_QUEUE_PATH, "r+b");
     if (!f && create) {
         mkdir("/sdcard/data", 0755);
         f = fopen(SD_SYNC_QUEUE_PATH, "w+b");
+    }    if (!f) {
+        if (open_errno) *open_errno = errno;
+        return NULL;
     }
-    if (!f) return NULL;
     if (!sync_queue_load_header(f, hdr)) {
         ESP_LOGW(TAG, "sync_queue.bin header unreadable, preserving file");
         fclose(f);
@@ -132,18 +195,31 @@ static FILE *open_sync_queue(sync_queue_header_t *hdr, bool create)
     return f;
 }
 
-static void append_sync_queue_record(const sd_log_item_t *item)
+static bool append_sync_queue_record(const sd_log_item_t *item, bool buffer_on_fault)
 {
-    if (!s_sd_mounted) return;
+    if (!s_sd_mounted) return false;
 
     if (s_sd_mutex) xSemaphoreTake(s_sd_mutex, portMAX_DELAY);
+    if (!s_sd_mounted) {   // faulted/unmounted while waiting for the mutex
+        if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
+        return false;
+    }
 
     sync_queue_header_t hdr;
-    FILE *f = open_sync_queue(&hdr, true);
+    int oerr = 0;
+    FILE *f = open_sync_queue(&hdr, true, &oerr);
     if (!f) {
-        ESP_LOGE(TAG, "Cannot open %s (errno=%d: %s)", SD_SYNC_QUEUE_PATH, errno, strerror(errno));
+        bool fault = sd_fallback_is_card_fault(oerr);
+        bool transition = fault && sd_fault_mark_locked(oerr, "sync_queue.bin open");
+        if (!fault && oerr != 0) {
+            ESP_LOGE(TAG, "Cannot open %s (errno=%d: %s)", SD_SYNC_QUEUE_PATH, oerr, strerror(oerr));
+        }
         if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
-        return;
+        if (fault) {
+            sd_fault_finish(transition, item, buffer_on_fault);
+            return false;
+        }
+        return true;   // header unreadable / non-card error: file preserved, record not retried
     }
 
     // 172-byte record, FSD §4.11.3
@@ -169,15 +245,25 @@ static void append_sync_queue_record(const sd_log_item_t *item)
                  item->device_id, item->value, hum_json, (unsigned long)item->timestamp);
     }
 
-    if (!sync_queue_append(f, &hdr, &rec)) {
-        ESP_LOGW(TAG, "sync_queue append failed");
+    errno = 0;
+    bool appended = sync_queue_append(f, &hdr, &rec);
+    int aerr = appended ? 0 : errno;
+    if (!appended && !sd_fallback_is_card_fault(aerr)) {
+        ESP_LOGW(TAG, "sync_queue append failed (errno=%d)", aerr);
     }
     s_cached_total_records = hdr.total_records;
     s_cached_unacked_count = hdr.unacked_count;
     s_pending_dropped += sync_queue_take_dropped();
 
     fclose(f);
+    bool fault = !appended && sd_fallback_is_card_fault(aerr);
+    bool transition = fault && sd_fault_mark_locked(aerr, "sync_queue.bin append");
     if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
+    if (fault) {
+        sd_fault_finish(transition, item, buffer_on_fault);
+        return false;
+    }
+    return true;
 }
 
 static void check_disk_space_and_purge_if_needed(void)
@@ -211,9 +297,9 @@ static void check_disk_space_and_purge_if_needed(void)
     }
 }
 
-static void append_telemetry_csv(const sd_log_item_t *item)
+static bool append_telemetry_csv(const sd_log_item_t *item, bool buffer_on_fault)
 {
-    if (!s_sd_mounted) return;
+    if (!s_sd_mounted) return false;
 
     check_disk_space_and_purge_if_needed();
 
@@ -231,24 +317,43 @@ static void append_telemetry_csv(const sd_log_item_t *item)
 
     if (s_sd_mutex) xSemaphoreTake(s_sd_mutex, portMAX_DELAY);
 
-    FILE *f = fopen(filepath, "a");
-    if (f) {
-        // TASK-006: absent humidity is an empty CSV field (column kept, no value invented)
-        if (item->has_humidity) {
-            fprintf(f, "%lu,%s,%.2f,%.2f,%s\n",
-                    (unsigned long)item->timestamp, item->device_id,
-                    item->value, item->humidity, item->valid ? "OK" : "ERR");
-        } else {
-            fprintf(f, "%lu,%s,%.2f,,%s\n",
-                    (unsigned long)item->timestamp, item->device_id,
-                    item->value, item->valid ? "OK" : "ERR");
-        }
-        fflush(f);
-        fsync(fileno(f));   // SD-06
-        fclose(f);
+    if (!s_sd_mounted) {   // faulted/unmounted while waiting for the mutex
+        if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
+        return false;
     }
 
+    int err = 0;
+    errno = 0;
+    FILE *f = fopen(filepath, "a");
+    if (!f) {
+        err = errno;
+    } else {
+        // TASK-006: absent humidity is an empty CSV field (column kept, no value invented)
+        int rc;
+        if (item->has_humidity) {
+            rc = fprintf(f, "%lu,%s,%.2f,%.2f,%s\n",
+                         (unsigned long)item->timestamp, item->device_id,
+                         item->value, item->humidity, item->valid ? "OK" : "ERR");
+        } else {
+            rc = fprintf(f, "%lu,%s,%.2f,,%s\n",
+                         (unsigned long)item->timestamp, item->device_id,
+                         item->value, item->valid ? "OK" : "ERR");
+        }
+        bool ok = (rc >= 0);
+        if (!ok) err = errno;
+        if (fflush(f) != 0 && ok) { ok = false; err = errno; }
+        if (fsync(fileno(f)) != 0 && ok) { ok = false; err = errno; }   // SD-06
+        if (fclose(f) != 0 && ok) { ok = false; err = errno; }
+    }
+
+    bool fault = sd_fallback_is_card_fault(err);
+    bool transition = fault && sd_fault_mark_locked(err, "telemetry CSV write");
     if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
+    if (fault) {
+        sd_fault_finish(transition, item, buffer_on_fault);
+        return false;
+    }
+    return true;
 }
 
 void sd_logger_append_crash_log(const char *crash_text)
@@ -357,14 +462,30 @@ static void backfill_step(void)
         if (s_acked_msg_id == s_inflight_msg_id) {
             if (s_sd_mutex) xSemaphoreTake(s_sd_mutex, portMAX_DELAY);
             sync_queue_header_t hdr;
-            FILE *f = open_sync_queue(&hdr, false);
+            int oerr = 0;
+            int cerr = 0;
+            bool transition = false;
+            FILE *f = open_sync_queue(&hdr, false, &oerr);
             if (f) {
-                sync_queue_commit(f, &hdr, s_inflight_consumed);
-                s_cached_total_records = hdr.total_records;
-                s_cached_unacked_count = hdr.unacked_count;
+                errno = 0;
+                if (sync_queue_commit(f, &hdr, s_inflight_consumed)) {
+                    s_cached_total_records = hdr.total_records;
+                    s_cached_unacked_count = hdr.unacked_count;
+                } else {
+                    cerr = errno;
+                }
                 fclose(f);
+            } else {
+                cerr = oerr;
             }
+            bool fault = sd_fallback_is_card_fault(cerr);
+            if (fault) transition = sd_fault_mark_locked(cerr, "sync_queue.bin commit");
             if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
+            if (fault) {
+                sd_fault_finish(transition, NULL, false);
+                s_inflight_msg_id = -1;   // not committed: the batch is resent after remount
+                return;
+            }
             s_pending_dropped -= (s_inflight_dropped <= s_pending_dropped) ? s_inflight_dropped : s_pending_dropped;
             ESP_LOGI(TAG, "[BACKFILL] PUBACK msg_id=%d, committed %lu records (remaining %lu)",
                      s_inflight_msg_id, (unsigned long)s_inflight_consumed,
@@ -390,19 +511,39 @@ static void backfill_step(void)
     sync_queue_header_t hdr;
     uint32_t consumed = 0;
     size_t n = 0;
-    FILE *f = open_sync_queue(&hdr, false);
+    int perr = 0;
+    bool pfault = false;
+    bool ptransition = false;
+    FILE *f = open_sync_queue(&hdr, false, &perr);
     if (f) {
+        errno = 0;
+        clearerr(f);
         n = sync_queue_peek(f, &hdr, recs, SD_BACKFILL_BATCH_SIZE, &consumed);
-        if (n == 0 && consumed > 0) {
-            sync_queue_commit(f, &hdr, consumed);   // only corrupt records: drop them
-            s_cached_unacked_count = hdr.unacked_count;
+        if (n == 0 && consumed == 0 && ferror(f)) {
+            perr = errno;
+        } else if (n == 0 && consumed > 0) {
+            errno = 0;
+            if (sync_queue_commit(f, &hdr, consumed)) {   // only corrupt records: drop them
+                s_cached_unacked_count = hdr.unacked_count;
+            } else {
+                perr = errno;
+            }
         }
         fclose(f);
-    } else {
+    } else if (perr == 0 || !sd_fallback_is_card_fault(perr)) {
         s_cached_unacked_count = 0;
         s_sync_stats_valid = true;
     }
+    if (sd_fallback_is_card_fault(perr)) {
+        pfault = true;
+        ptransition = sd_fault_mark_locked(perr, "sync_queue.bin backfill");
+    }
     if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
+    if (pfault) {
+        sd_fault_finish(ptransition, NULL, false);
+        free(recs);
+        return;
+    }
 
     s_backfill_requested = false;
     if (n == 0) {
@@ -490,16 +631,21 @@ static void sd_log_task(void *pvParameters)
         supervisor_report_heartbeat(TASK_HEARTBEAT_SD_LOGGER);
 
         // shorter wait while a backlog is draining (SD-08 pacing is enforced in backfill_step)
-        TickType_t wait = (s_sync_stats_valid && s_cached_unacked_count > 0 && mqtt_adapter_is_connected())
+        bool draining = s_sd_mounted && sd_logger_get_ram_fallback_count() > 0;
+        TickType_t wait = draining ? pdMS_TO_TICKS(10) :
+                          (s_sync_stats_valid && s_cached_unacked_count > 0 && mqtt_adapter_is_connected())
                           ? pdMS_TO_TICKS(SD_BACKFILL_GAP_MS) : pdMS_TO_TICKS(1000);
         if (xQueueReceive(s_sd_log_queue, &item, wait) == pdTRUE) {
-            if (s_sd_mounted) {
-                append_telemetry_csv(&item);
+            if (s_sd_mounted && sd_logger_get_ram_fallback_count() == 0) {
+                // a card fault buffers the item in RAM exactly once and unmounts the card,
+                // so the sync-queue call is then skipped (it checks s_sd_mounted)
+                append_telemetry_csv(&item, true);
                 if (!mqtt_adapter_is_connected()) {
-                    append_sync_queue_record(&item);
+                    append_sync_queue_record(&item, true);
                 }
             } else {
-                // FSD §11.5.1: RAM Buffer Fallback (50 items) khi rút nóng hoặc thẻ chưa mount
+                // FSD §11.5.1: RAM Buffer Fallback (50 items) when not mounted, or while older
+                // buffered items are still being drained (keeps oldest-first order)
                 enqueue_ram_fallback(&item);
             }
         }
@@ -511,6 +657,9 @@ static void sd_log_task(void *pvParameters)
             ESP_LOGI(TAG, "[SD] Card not mounted, attempting auto-remount (every 20s)...");
             sd_logger_remount();
         }
+
+        // SD-09: drain one bounded slice of the RAM fallback after a successful remount
+        drain_ram_fallback_slice();
 
         // SD-01/SD-04: backfill runs here, never in an event handler
         backfill_step();
@@ -639,10 +788,7 @@ esp_err_t sd_logger_remount(void)
 
     if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
 
-    // Drain RAM fallback sau khi đã nhả mutex để tránh deadlock đệ quy
-    if (s_sd_mounted) {
-        drain_ram_fallback();
-    }
+    // The RAM fallback is drained by sd_log_task in bounded slices (heartbeat keeps flowing)
     return ret;
 }
 
@@ -652,6 +798,9 @@ void sd_logger_init(void)
 
     if (s_sd_mutex == NULL) {
         s_sd_mutex = xSemaphoreCreateMutex();
+    }
+    if (s_fb_mutex == NULL) {
+        s_fb_mutex = xSemaphoreCreateMutex();
     }
     if (s_sd_log_queue == NULL) {
         s_sd_log_queue = xQueueCreate(SD_QUEUE_DEPTH, sizeof(sd_log_item_t));
