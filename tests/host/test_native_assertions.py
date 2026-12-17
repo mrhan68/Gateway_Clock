@@ -48,12 +48,13 @@ def test_header_static_assertions_present():
     Verify that C header files declare the mandatory _Static_assert checks
     mandated by FSD §14.5.
     """
-    sd_logger_h = FIRMWARE_MAIN / "sd_logger.h"
-    assert sd_logger_h.exists(), "sd_logger.h must exist"
-    sd_content = sd_logger_h.read_text(encoding="utf-8")
+    # The SD sync-queue structs (and their asserts) live in sync_queue.h since fw 2.2.0.
+    sync_queue_h = FIRMWARE_MAIN / "sync_queue.h"
+    assert sync_queue_h.exists(), "sync_queue.h must exist"
+    sq_content = sync_queue_h.read_text(encoding="utf-8")
 
-    assert "_Static_assert(sizeof(sync_queue_header_t) == 24" in sd_content
-    assert "_Static_assert(sizeof(sync_queue_record_t) == 172" in sd_content
+    assert "_Static_assert(sizeof(sync_queue_header_t) == 24" in sq_content
+    assert "_Static_assert(sizeof(sync_queue_record_t) == 172" in sq_content
 
     event_bus_h = FIRMWARE_MAIN / "event_bus.h"
     assert event_bus_h.exists(), "event_bus.h must exist"
