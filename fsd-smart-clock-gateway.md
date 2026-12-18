@@ -1,9 +1,9 @@
 # Functional Specification Document (FSD)
 # Smart Clock as Edge IoT Gateway
 
-**Phiên bản:** 1.3.1 (mô hình cảm biến — Đợt 3, mục tiêu firmware 2.3.0; SD-09 lỗi I/O thẻ nhớ — mục tiêu firmware 2.3.1; trạng thái code vẫn theo firmware 2.2.1 cho tới khi các mục tiêu này được flash và kiểm; xem "Thay đổi v1.3.1" và "Thay đổi v1.3" ở §0)  
+**Phiên bản:** 1.3.2 (mục tiêu firmware 2.3.2: SD-10 hàng đợi sync không dùng được khi thẻ đang mount; kế thừa v1.3.1 — SD-09 lỗi I/O thẻ nhớ, mục tiêu firmware 2.3.1 — và v1.3 — mô hình cảm biến Đợt 3, mục tiêu firmware 2.3.0; trạng thái code vẫn theo firmware 2.2.1 cho tới khi các mục tiêu này được flash và kiểm; xem "Thay đổi v1.3.2", "Thay đổi v1.3.1" và "Thay đổi v1.3" ở §0)  
 **Ngày tạo:** 2026-08-14  
-**Sửa đổi:** 2026-12-13 — đối soát toàn bộ với code, xem `report/Doi_Soat_FSD_Code.md`; 2026-12-14 — v1.3 mô hình cảm biến (Đợt 3); 2026-12-17 — v1.3.1 SD-09 (lỗi I/O thẻ nhớ khi đang mount)  
+**Sửa đổi:** 2026-12-13 — đối soát toàn bộ với code, xem `report/Doi_Soat_FSD_Code.md`; 2026-12-14 — v1.3 mô hình cảm biến (Đợt 3); 2026-12-17 — v1.3.1 SD-09 (lỗi I/O thẻ nhớ khi đang mount); 2026-12-18 — v1.3.2 SD-10 (hàng đợi sync không dùng được khi thẻ đang mount)  
 **Dự án:** Xây dựng đồng hồ thông minh tích hợp Edge IoT Gateway và hệ thống điều khiển tự động hóa  
 
 ---
@@ -66,6 +66,19 @@ Nguồn: yêu cầu SD-09 (mục tiêu fw 2.3.1). Mục mới duy nhất mang nh
 | 2 | Thêm contract **FR-SD-03** (host: test C của `sd_fallback`; manual: rút thẻ khi AP tắt, cắm lại, bật AP) | §4.11.5 |
 | 3 | Thêm trường hợp "thẻ còn cắm nhưng lỗi I/O" | §11.5, mục 4 |
 | 4 | Không đổi backend, web app, OLED, API `sd_logger.h`, lệnh `sd mount` / `sd unmount` | — |
+
+
+### Thay đổi v1.3.2 (2026-12-18) — SD-10, hàng đợi sync không dùng được khi thẻ đang mount
+
+Nguồn: yêu cầu SD-10 (mục tiêu fw 2.3.2), phát sinh từ quan sát `sync_queue.bin` mở lỗi ENOENT khi thẻ vẫn được coi là mounted. Mục mới duy nhất mang nhãn `[deviation]`; nội dung v1.3 và v1.3.1 giữ nguyên, riêng một câu của SD-09 được cập nhật.
+
+| # | Thay đổi | Mục |
+|---|---|---|
+| 1 | Thêm **SD-10**: mọi lỗi mở/ghi hàng đợi hoặc CSV khi thẻ đang mount, bất kể errno, đi đường fault của SD-09 (trừ ENOENT ở lần mở đầu tiên trước khi file được tạo); sau remount thành công mà hàng đợi vẫn lỗi thì đổi tên thành `<path>.<n>.bad` và tạo lại, log `SD QUEUE RECREATED` / `SD QUEUE RECREATE FAILED`; số đếm khi drain trung thực; logic quyết định nằm trong module thuần `sd_queue_guard` | §4.11.4 SD-10 |
+| 2 | SD-09: câu "lỗi không thuộc nhóm thẻ không kích hoạt đường fault" thu hẹp còn ENOENT trước khi tạo file queue | §4.11.4 SD-09 |
+| 3 | Mở rộng contract: thêm **FR-SD-04** (host: `test/host/test_sd_queue_guard.c`; manual: `testing/manual/sd-queue-recreate-onboard-check.md` và quy trình GOAL-023 trên fw 2.3.2) | §4.11.5 |
+| 4 | Thêm trường hợp "file hàng đợi không dùng được khi thẻ đang mount" | §11.5, mục 5 |
+| 5 | Ngoài phạm vi: bản ghi đã mất không được khôi phục; file `.bad` không được nhập lại vào hàng đợi; RAM fallback giữ 50 bản | — |
 
 ---
 
@@ -1835,7 +1848,8 @@ Chịu trách nhiệm toàn bộ thao tác I/O với thẻ nhớ MicroSD qua chu
 | SD-06 | **Đồng bộ xuống thẻ:** `fflush` + `fsync(fileno(f))` sau mỗi 10 bản ghi hoặc 5 s, tuỳ điều kiện nào tới trước. Mất điện → mất tối đa 5 s dữ liệu, header luôn nhất quán (header ghi **sau** dữ liệu) | `[implemented]` — chặt hơn yêu cầu: `fsync` mỗi bản ghi (queue và CSV); dữ liệu trước header (Đợt 2, fw 2.2.0) |
 | SD-07 | **Nhãn thời gian:** bản ghi có `timestamp` epoch khi `rtc_is_valid()`; khi giờ chưa tin cậy, đặt `flags` bit 2 = `uptime` và `timestamp` = uptime giây. Backend không được hiểu uptime là epoch | `[implemented]` — cờ `SYNC_FLAG_UPTIME_TS`; payload có `"uptime_s"`, `"uptime":true`, không có `"ts"`; CSV vào `nodate.csv` (Đợt 2, fw 2.2.0) |
 | SD-08 | Backfill: QoS 1, topic `telemetry/batch`, **gộp 20 bản ghi một bản tin**, cách nhau ≥ 100 ms | `[implemented]` — `{"records":[…],"dropped":N}`, 20 bản ghi, cách ≥ 100 ms (Đợt 2, fw 2.2.0) |
-| SD-09 | **Lỗi I/O thẻ nhớ khi đang mount → coi như chưa mount.** Khi ghi, mở hoặc đọc thẻ đang mount (ghi CSV telemetry, tạo/append `sync_queue.bin`, backfill đọc/commit) trả errno thuộc nhóm lỗi thẻ (`sd_fallback_is_card_fault`: EIO, ENODEV, ...) thì: (a) đánh dấu thẻ **chưa mount** và xoá cache thống kê sync-queue; (b) đưa đúng bản ghi vừa lỗi vào RAM fallback **một lần**, kể cả khi gateway đang online mà chỉ ghi CSV lỗi; (c) ghi **đúng một** cảnh báo `SD FAULT` (đường dẫn, errno) cho mỗi lần chuyển trạng thái, không một dòng cho mỗi bản ghi; (d) đăng `EVT_SD_STATUS_CHANGED` với `mounted=false`; (e) mọi bản ghi sau đó vào RAM fallback (50 bản, ghi đè cũ nhất) cho tới khi auto-remount 20 s (SD-01) thành công. Sau remount, RAM fallback được drain theo thứ tự cũ → mới qua `sd_fallback_drain`; drain **dừng ở lần ghi lỗi đầu tiên**, giữ các mục chưa ghi và quay lại trạng thái lỗi, không bỏ mục nào chưa được ghi. `sd status` in `NOT MOUNTED` khi đang lỗi và số RAM fallback thực. Lỗi không thuộc nhóm thẻ (ENOENT trước khi tạo file queue, header queue không đọc được) **không** kích hoạt đường này. Logic nằm trong module thuần `firmware/main/sd_fallback.{c,h}` để host test được. Ngoài phạm vi: bộ đệm RAM 50 bản ghi tràn thì mất bản cũ nhất; lỗi ghi CSV khi đang online hoặc drain dừng giữa chừng có thể làm một bản ghi bị ghi lặp (CSV hoặc backfill gửi trùng). **Lý do:** hiện lỗi ghi khi thẻ còn cắm chỉ được log (fw 2.3.0: `append_sync_queue_record` và `append_telemetry_csv` trong `sd_logger.c`) và thẻ vẫn được coi là mounted, nên bản ghi không vào RAM fallback và `sd status` báo sai trạng thái. Trạng thái: `[deviation]` — mục tiêu fw 2.3.1; chưa quan sát trên board thì ghi NOT_VERIFIED, không ghi PASS · contract: FR-SD-03 |
+| SD-09 | **Lỗi I/O thẻ nhớ khi đang mount → coi như chưa mount.** Khi ghi, mở hoặc đọc thẻ đang mount (ghi CSV telemetry, tạo/append `sync_queue.bin`, backfill đọc/commit) trả errno thuộc nhóm lỗi thẻ (`sd_fallback_is_card_fault`: EIO, ENODEV, ...) thì: (a) đánh dấu thẻ **chưa mount** và xoá cache thống kê sync-queue; (b) đưa đúng bản ghi vừa lỗi vào RAM fallback **một lần**, kể cả khi gateway đang online mà chỉ ghi CSV lỗi; (c) ghi **đúng một** cảnh báo `SD FAULT` (đường dẫn, errno) cho mỗi lần chuyển trạng thái, không một dòng cho mỗi bản ghi; (d) đăng `EVT_SD_STATUS_CHANGED` với `mounted=false`; (e) mọi bản ghi sau đó vào RAM fallback (50 bản, ghi đè cũ nhất) cho tới khi auto-remount 20 s (SD-01) thành công. Sau remount, RAM fallback được drain theo thứ tự cũ → mới qua `sd_fallback_drain`; drain **dừng ở lần ghi lỗi đầu tiên**, giữ các mục chưa ghi và quay lại trạng thái lỗi, không bỏ mục nào chưa được ghi. `sd status` in `NOT MOUNTED` khi đang lỗi và số RAM fallback thực. Chỉ ENOENT ở lần mở đầu tiên của file queue chưa tồn tại (trước khi file được tạo) **không** kích hoạt đường này; mọi lỗi mở/ghi queue hoặc CSV khác khi thẻ đang mount, kể cả header queue không đọc được, đi đường này bất kể errno — xem SD-10. Logic nằm trong module thuần `firmware/main/sd_fallback.{c,h}` để host test được. Ngoài phạm vi: bộ đệm RAM 50 bản ghi tràn thì mất bản cũ nhất; lỗi ghi CSV khi đang online hoặc drain dừng giữa chừng có thể làm một bản ghi bị ghi lặp (CSV hoặc backfill gửi trùng). **Lý do:** hiện lỗi ghi khi thẻ còn cắm chỉ được log (fw 2.3.0: `append_sync_queue_record` và `append_telemetry_csv` trong `sd_logger.c`) và thẻ vẫn được coi là mounted, nên bản ghi không vào RAM fallback và `sd status` báo sai trạng thái. Trạng thái: `[deviation]` — mục tiêu fw 2.3.1; chưa quan sát trên board thì ghi NOT_VERIFIED, không ghi PASS · contract: FR-SD-03; mở rộng bởi SD-10 |
+| SD-10 | **Hàng đợi sync không dùng được khi thẻ đang mount.** (a) Khi thẻ đang mount, mọi lỗi mở hàng đợi (còn lỗi sau khi đã thử tạo), nạp header, `sync_queue_append`, và mọi lỗi mở/ghi/flush/fsync/đóng CSV telemetry, **bất kể errno**, đi đường fault của SD-09 (đánh dấu chưa mount một lần, bản ghi vào RAM một lần, một cảnh báo `SD FAULT` mỗi lần chuyển trạng thái, đăng sự kiện, remount sau ≈ 20 s), cả ở đường ghi trực tiếp lẫn khi drain. Ngoại lệ duy nhất: ENOENT ở lần mở `r+b` đầu tiên của file chưa tồn tại, nếu tạo file sau đó thành công thì vẫn là bình thường. Hàm ghi chỉ trả true khi ghi bền. (b) Nếu một lỗi không thuộc nhóm thẻ dẫn tới remount thành công mà hàng đợi vẫn lỗi trước khi có lần mở thành công nào, firmware đổi tên file cũ thành `<đường dẫn queue>.<n>.bad` (n nhỏ nhất còn trống, không ghi đè), tạo hàng đợi mới, ghi bản ghi vào đó và log `SD QUEUE RECREATED` (tên cũ, tên mới, errno). Nếu bước này lỗi thì log `SD QUEUE RECREATE FAILED`, giữ trạng thái fault và không thử tạo lại nữa cho tới khi một lần mở thành công. Errno nhóm thẻ không bao giờ kích hoạt tạo lại. (c) Drain trung thực: hàm ghi của drain chỉ trả true khi cả CSV và queue đều ghi xong, nếu không mục đó ở lại RAM; dòng `Drain complete` / `Drain interrupted` và `sd status` in số thật. Quyết định (b) nằm trong module thuần `firmware/main/sd_queue_guard.{c,h}` (chỉ libc và `sd_fallback.h`) để host test được; `sd_fallback_is_card_fault` không đổi. Ngoài phạm vi: bản ghi đã mất không được khôi phục; file `.bad` không được nhập lại vào hàng đợi; RAM fallback vẫn 50 bản. **Lý do:** quan sát trên board cho thấy `sync_queue.bin` mở lỗi ENOENT trong khi thẻ vẫn mounted; cách xử lý cũ chỉ log và bỏ bản ghi một cách im lặng, còn drain báo số đã ghi sai. Nguyên nhân gốc điều tra ở `testing/manual/sd-queue-enoent-rca.md` (GOAL-024), chưa kết luận thì không suy diễn. Trạng thái: `[deviation]` — mục tiêu fw 2.3.2; chưa quan sát trên board thì ghi NOT_VERIFIED, không ghi PASS · contract: FR-SD-04 |
 
 #### 4.11.5 Verification Contracts — SD Card Logger
 
@@ -1884,13 +1898,35 @@ Chịu trách nhiệm toàn bộ thao tác I/O với thẻ nhớ MicroSD qua chu
   - B2: trong ≤ 30 s sau khi cắm lại, log có `MicroSD card mounted successfully` (và `[SD FALLBACK] Draining` nếu còn bản ghi trong RAM); `sd status` về mounted; RAM fallback về 0 khi drain xong.
   - B3: backfill (SD-08) hoàn tất: `sd queue` cho thấy hàng đợi rỗng (`read_offset == write_offset`), không mất bản ghi.
 - **Timing / tolerance:** remount ≤ 30 s sau khi cắm lại thẻ (chu kỳ 20 s + thời gian mount).
-- **Prohibited:** bỏ bản ghi chưa ghi khi drain; log `SD FAULT` lặp cho từng bản ghi; drain tiếp tục sau lỗi đầu tiên; lỗi không thuộc nhóm thẻ kích hoạt đường fault; ghi PASS khi chưa có quan sát của người vận hành.
+- **Prohibited:** bỏ bản ghi chưa ghi khi drain; log `SD FAULT` lặp cho từng bản ghi; drain tiếp tục sau lỗi đầu tiên; bỏ qua đường fault khi ghi lỗi trong lúc thẻ đang mount (ngoại lệ duy nhất: ENOENT ở lần mở đầu tiên trước khi tệp hàng đợi được tạo, xem SD-10 / FR-SD-04); ghi PASS khi chưa có quan sát của người vận hành.
 - **Operator instructions:** (thực hiện với access point đã tắt)
   1. Ghi lại vị trí log hiện tại trước khi thao tác, để chỉ phân tích đoạn log sau đó.
   2. Rút thẻ MicroSD khi gateway đang chạy. Chờ ≥ 30 s. Quan sát log có đúng một dòng `SD FAULT`; `sd status` in NOT MOUNTED và số RAM fallback tăng.
   3. Cắm lại thẻ. Trong 30 s, quan sát `MicroSD card mounted successfully`; `sd status` về mounted; số RAM fallback về 0.
   4. Bật access point. Quan sát backfill hoàn tất bằng `sd queue` (hàng đợi rỗng).
   5. Lưu đoạn log và ghi chú theo quy ước `testing/manual/logs/`. Đánh dấu **(op)** cho quan sát bằng mắt.
+
+**Verification Contract — FR-SD-04: Hàng đợi sync không dùng được khi thẻ đang mount (SD-10)**
+- **Tier:** host (phần A) + manual (phần B)
+- **Trạng thái:** `[deviation]` — mục tiêu fw 2.3.2. Phần B cần quan sát của người vận hành: chưa có quan sát thì ghi NOT_VERIFIED, không ghi PASS. Phần B bổ sung (không thay) FR-SD-03.
+- **Preconditions:**
+  - A: `sd_queue_guard` (`firmware/main/sd_queue_guard.c`) được biên dịch thật cùng `sd_fallback.c`, không dùng bản sao logic. test: `test/host/test_sd_queue_guard.c` (ít nhất 5 ca, đăng ký `run_sd_queue_guard_tests()`; `make -C test/host` phải qua với hơn 105 ca).
+  - B: Gateway đã flash firmware 2.3.2; thẻ MicroSD đang mount; chỉ dùng lệnh bridge trong allow-list (`status`, `sd status`, `sd queue`, `sd diag`, `wifi status`...).
+- **Stimulus:**
+  - A: (1) lỗi đầu tiên của một episode luôn là FAULT, kể cả ngay sau mount lúc boot; (2) lỗi không thuộc nhóm thẻ, rồi remount thành công, rồi lỗi tiếp trước khi có lần mở thành công → RECREATE đúng một lần; (3) lỗi nhóm thẻ (EIO, ENODEV) → FAULT, trạng thái không đổi, không bao giờ RECREATE; (4) sau RECREATE mà vẫn lỗi → FAULT cho tới khi `sd_qg_on_open_ok`; (5) `sd_qg_backup_name` ra `<path>.<n>.bad`, trả false khi tham số NULL hoặc buffer nhỏ.
+  - B: (1) theo `testing/manual/sd-queue-recreate-onboard-check.md`: tái hiện tình huống hàng đợi không mở được khi thẻ mounted rồi remount; (2) chạy lại quy trình GOAL-023 (rút/cắm thẻ, bật access point) trên fw 2.3.2.
+- **Expected:**
+  - A: test pass; không dùng phần cứng, ESP-IDF hay file ngoài `$TMPDIR`.
+  - B1: log có `SD FAULT` đúng một lần cho mỗi lần chuyển trạng thái; bản ghi không bị bỏ im lặng (số RAM fallback trong `sd status` tăng tương ứng).
+  - B2: sau remount, nếu hàng đợi vẫn lỗi: log `SD QUEUE RECREATED` (kèm tên `.bad`) hoặc `SD QUEUE RECREATE FAILED`; `sd queue` cho thấy hàng đợi mới ghi được.
+  - B3: số đếm của `Drain complete` / `sd status` khớp số bản ghi thực sự có trong CSV và queue; quy trình GOAL-023 hoàn tất, `sd queue` rỗng sau backfill.
+- **Timing / tolerance:** remount ≤ 30 s sau khi thẻ sẵn sàng (chu kỳ 20 s + thời gian mount).
+- **Prohibited:** bỏ bản ghi một cách im lặng khi ghi lỗi; log `SD FAULT` lặp cho từng bản ghi; RECREATE do errno nhóm thẻ; thử tạo lại lặp lại khi chưa có lần mở thành công; số đếm drain vượt số đã ghi bền; nhập file `.bad` vào hàng đợi; ghi PASS khi chưa có quan sát của người vận hành.
+- **Operator instructions:**
+  1. Ghi lại vị trí log hiện tại trước khi thao tác.
+  2. Làm theo `testing/manual/sd-queue-recreate-onboard-check.md` (chỉ lệnh bridge trong allow-list); đánh dấu **(op)** cho quan sát bằng mắt.
+  3. Chạy quy trình GOAL-023 trên fw 2.3.2 và so `sd queue` / `sd status` với log.
+  4. Lưu đoạn log và ghi chú theo quy ước `testing/manual/logs/`. Kết luận nguyên nhân gốc tham chiếu `testing/manual/sd-queue-enoent-rca.md` (GOAL-024).
 
 ---
 
@@ -3177,6 +3213,10 @@ Cảm biến mất tín hiệu / Hỏng (valid = false hoặc Timeout > 60s)
    - Errno thuộc nhóm lỗi thẻ (EIO, ENODEV, ...) → thẻ coi như chưa mount; bản ghi lỗi vào RAM fallback (50 bản); một cảnh báo `SD FAULT` cho mỗi lần chuyển trạng thái.
    - Auto-remount 20 s như mục 1; sau khi lên lại, RAM fallback được drain theo thứ tự cũ → mới và dừng ở lỗi đầu tiên, phần chưa ghi được giữ lại.
    - Chi tiết: §4.11 SD-09; contract FR-SD-03.
+5. **File hàng đợi không dùng được khi thẻ đang mount (SD-10, `[deviation]`, mục tiêu fw 2.3.2):**
+   - Mọi lỗi mở/ghi queue hoặc CSV khi thẻ mounted, bất kể errno, đi đường fault của SD-09 (bản ghi vào RAM, một `SD FAULT`); ngoại lệ duy nhất là ENOENT ở lần mở đầu tiên trước khi file được tạo.
+   - Sau remount thành công mà queue vẫn lỗi: file cũ đổi thành `<path>.<n>.bad`, tạo queue mới, log `SD QUEUE RECREATED`; nếu thất bại log `SD QUEUE RECREATE FAILED` và giữ trạng thái fault. Bản ghi đã mất không được khôi phục, `.bad` không được nhập lại.
+   - Chi tiết: §4.11 SD-10; contract FR-SD-04.
 
 ---
 

@@ -78,6 +78,14 @@ void sd_logger_trigger_backfill(void);
  */
 bool sd_logger_get_sync_queue_stats(uint32_t *total_records, uint32_t *unacked_count);
 
+/**
+ * @brief CLI/diagnostic file access: take the SD mutex only if the card is mounted.
+ * Returns false (mutex not held) when the card is not mounted. Keep the section short and
+ * never print or block while holding it; release with sd_logger_card_unlock().
+ */
+bool sd_logger_card_lock(void);
+void sd_logger_card_unlock(void);
+
 #ifdef __cplusplus
 }
 #endif

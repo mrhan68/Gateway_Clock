@@ -640,18 +640,32 @@ static void handle_command(char *cmd_line)
                 if (strncmp(path, "/sdcard/", 8) != 0 || strstr(path, "..") != NULL) {
                     printf("Security Error: Access denied. Path must be strictly within /sdcard/ and cannot contain '..'\n");
                 } else {
-                    FILE *f = fopen(path, "w");
-                    if (!f) {
-                        printf("Error opening file '%s' for writing (errno=%d: %s)\n", path, errno, strerror(errno));
+                    if (!sd_logger_card_lock()) {
+                        printf("Error: MicroSD card is not mounted.\n");
                     } else {
-                        fputs(content, f);
-                        fclose(f);
-                        printf("OK: Written %zu bytes to '%s'\n", strlen(content), path);
+                        errno = 0;
+                        FILE *f = fopen(path, "w");
+                        int oerr = errno;
+                        bool wrote = false;
+                        if (f) {
+                            wrote = (fputs(content, f) >= 0);
+                            if (fclose(f) != 0) wrote = false;
+                        }
+                        sd_logger_card_unlock();
+                        if (!f) {
+                            printf("Error opening file '%s' for writing (errno=%d: %s)\n", path, oerr, strerror(oerr));
+                        } else if (!wrote) {
+                            printf("Error: write to '%s' failed\n", path);
+                        } else {
+                            printf("OK: Written %zu bytes to '%s'\n", strlen(content), path);
+                        }
                     }
                 }
             } else {
                 printf("Usage: sd write <filepath> <content>\n");
             }
+        } else if (strcmp(cmd_line, "sd diag") == 0 && sd_logger_is_mounted()) {
+            printf("Refused: the MicroSD card is mounted; 'sd diag' would disturb the SPI pins. Run 'sd unmount' first.\n");
         } else if (strcmp(cmd_line, "sd diag") == 0) {
             printf("--- MicroSD Hardware Pin Diagnostics ---\n");
             gpio_set_direction(SD_PIN_CS, GPIO_MODE_INPUT);
@@ -686,6 +700,8 @@ static void handle_command(char *cmd_line)
                    gpio_get_level(SD_PIN_CS), gpio_get_level(SD_PIN_MOSI),
                    gpio_get_level(SD_PIN_CLK), gpio_get_level(SD_PIN_MISO));
             printf("----------------------------------------\n");
+        } else if (strncmp(cmd_line, "sd test", 7) == 0 && sd_logger_is_mounted()) {
+            printf("Refused: the MicroSD card is mounted; 'sd test' would disturb the SPI pins. Run 'sd unmount' first.\n");
         } else if (strncmp(cmd_line, "sd test", 7) == 0) {
             int cs_pin = SD_PIN_CS;
             int mosi_pin = SD_PIN_MOSI;
@@ -776,28 +792,50 @@ static void handle_command(char *cmd_line)
             } else if (strncmp(cmd_line, "sd list", 7) == 0 && strlen(cmd_line) > 8) {
                 sscanf(cmd_line + 8, "%127s", path);
             }
-            DIR *dir = opendir(path);
-            if (!dir) {
-                printf("Error opening directory '%s' (errno=%d: %s)\n", path, errno, strerror(errno));
+            // collect under the SD mutex (bounded), print after releasing it
+            typedef struct { char name[48]; bool dir; long size; } ls_ent_t;
+            enum { LS_MAX = 40 };
+            ls_ent_t *ents = (ls_ent_t *)malloc(sizeof(ls_ent_t) * LS_MAX);
+            int count = 0, shown = 0, oerr = 0;
+            bool mounted = false, opened = false;
+            if (ents && (mounted = sd_logger_card_lock())) {
+                errno = 0;
+                DIR *dir = opendir(path);
+                if (!dir) {
+                    oerr = errno;
+                } else {
+                    opened = true;
+                    struct dirent *entry;
+                    while ((entry = readdir(dir)) != NULL) {
+                        if (shown < LS_MAX) {
+                            char full_item[192];
+                            snprintf(full_item, sizeof(full_item), "%.63s/%.120s", path, entry->d_name);
+                            struct stat st;
+                            ents[shown].size = (stat(full_item, &st) == 0) ? (long)st.st_size : 0;
+                            ents[shown].dir = (entry->d_type == DT_DIR);
+                            snprintf(ents[shown].name, sizeof(ents[shown].name), "%.47s", entry->d_name);
+                            shown++;
+                        }
+                        count++;
+                    }
+                    closedir(dir);
+                }
+                sd_logger_card_unlock();
+            }
+            if (!ents) {
+                printf("Error: out of memory\n");
+            } else if (!mounted) {
+                printf("Error: MicroSD card is not mounted.\n");
+            } else if (!opened) {
+                printf("Error opening directory '%s' (errno=%d: %s)\n", path, oerr, strerror(oerr));
             } else {
                 printf("\nDirectory listing for '%s':\n", path);
-                struct dirent *entry;
-                int count = 0;
-                while ((entry = readdir(dir)) != NULL) {
-                    char full_item[192];
-                    snprintf(full_item, sizeof(full_item), "%.63s/%.120s", path, entry->d_name);
-                    struct stat st;
-                    long fsize = 0;
-                    if (stat(full_item, &st) == 0) {
-                        fsize = (long)st.st_size;
-                    }
-                    printf("  - %-24s [%s] %ld bytes\n",
-                           entry->d_name, (entry->d_type == DT_DIR) ? "DIR " : "FILE", fsize);
-                    count++;
+                for (int i = 0; i < shown; i++) {
+                    printf("  - %-24s [%s] %ld bytes\n", ents[i].name, ents[i].dir ? "DIR " : "FILE", ents[i].size);
                 }
-                closedir(dir);
-                printf("Total items: %d\n\n", count);
+                printf("Total items: %d%s\n\n", count, count > shown ? " (list truncated)" : "");
             }
+            free(ents);
         } else if (strncmp(cmd_line, "sd cat", 6) == 0) {
             char path[128] = {0};
             if (sscanf(cmd_line + 6, "%127s", path) == 1) {
@@ -805,50 +843,94 @@ static void handle_command(char *cmd_line)
                 if (strncmp(path, "/sdcard/", 8) != 0 || strstr(path, "..") != NULL) {
                     printf("Security Error: Access denied. Path must be strictly within /sdcard/ and cannot contain '..'\n");
                 } else {
-                    FILE *f = fopen(path, "r");
-                    if (!f) {
-                        printf("Error opening file '%s' (errno=%d: %s)\n", path, errno, strerror(errno));
-                    } else {
-                        printf("\n=== File Content: '%s' ===\n", path);
-                        char buf[128];
-                        size_t n;
-                        while ((n = fread(buf, 1, sizeof(buf) - 1, f)) > 0) {
-                            buf[n] = '\0';
-                            printf("%s", buf);
+                    // read a bounded chunk under the SD mutex, print after releasing it
+                    enum { CAT_MAX = 4096 };
+                    char *buf = (char *)malloc(CAT_MAX + 1);
+                    size_t got = 0;
+                    int oerr = 0;
+                    bool mounted = false, opened = false, more = false;
+                    if (buf && (mounted = sd_logger_card_lock())) {
+                        errno = 0;
+                        FILE *f = fopen(path, "r");
+                        if (!f) {
+                            oerr = errno;
+                        } else {
+                            opened = true;
+                            got = fread(buf, 1, CAT_MAX, f);
+                            more = (got == CAT_MAX) && (fgetc(f) != EOF);
+                            fclose(f);
                         }
-                        fclose(f);
+                        sd_logger_card_unlock();
+                    }
+                    if (!buf) {
+                        printf("Error: out of memory\n");
+                    } else if (!mounted) {
+                        printf("Error: MicroSD card is not mounted.\n");
+                    } else if (!opened) {
+                        printf("Error opening file '%s' (errno=%d: %s)\n", path, oerr, strerror(oerr));
+                    } else {
+                        buf[got] = '\0';
+                        printf("\n=== File Content: '%s' ===\n%s%s", path, buf, more ? "\n[... truncated at 4096 bytes]" : "");
                         printf("\n==================================\n\n");
                     }
+                    free(buf);
                 }
             } else {
                 printf("Usage: sd cat <filepath> (e.g. sd cat /sdcard/data/telemetry/2026-09-26.csv)\n");
             }
         } else if (strcmp(cmd_line, "sd queue") == 0) {
-            FILE *f = fopen("/sdcard/data/sync_queue.bin", "rb");
-            if (!f) {
-                printf("Error opening /sdcard/data/sync_queue.bin (errno=%d: %s)\n", errno, strerror(errno));
-            } else {
-                sync_queue_header_t hdr;
-                if (fread(&hdr, 1, sizeof(hdr), f) == sizeof(hdr)) {
-                    printf("\n=== MicroSD Store-and-Forward Header (24 Bytes, FSD §4.11.3) ===\n");
-                    printf("Magic           : 0x%08lX (%s)\n", (unsigned long)hdr.magic, (hdr.magic == SYNC_QUEUE_MAGIC) ? "VALID" : "INVALID");
-                    printf("Write Offset    : %lu bytes\n", (unsigned long)hdr.write_offset);
-                    printf("Read Offset     : %lu bytes\n", (unsigned long)hdr.read_offset);
-                    printf("Total Records   : %lu\n", (unsigned long)hdr.total_records);
-                    printf("Unacked Count   : %lu\n", (unsigned long)hdr.unacked_count);
-                    printf("Header CRC32    : 0x%08lX\n", (unsigned long)hdr.crc32);
-
-                    printf("\n=== Records Stored in sync_queue.bin (172 Bytes each) ===\n");
-                    sync_queue_record_t rec;
-                    int idx = 0;
-                    while (fread(&rec, 1, sizeof(rec), f) == sizeof(rec)) {
-                        printf("  [#%d] TS: %lu | Type: 0x%02X | Dev: '%s' | Payload: '%s' | CRC: 0x%08lX\n",
-                               idx++, (unsigned long)rec.timestamp, rec.record_type, rec.device_id, rec.payload, (unsigned long)rec.crc32);
+            // read header + up to Q_MAX records under the SD mutex, print after releasing it
+            enum { Q_MAX = 60 };
+            sync_queue_header_t hdr;
+            sync_queue_record_t *recs = (sync_queue_record_t *)malloc(sizeof(sync_queue_record_t) * Q_MAX);
+            int nrec = 0, oerr = 0;
+            bool mounted = false, opened = false, hdr_ok = false, more = false;
+            if (recs && (mounted = sd_logger_card_lock())) {
+                errno = 0;
+                FILE *f = fopen(SD_SYNC_QUEUE_PATH, "rb");
+                if (!f) {
+                    oerr = errno;
+                } else {
+                    opened = true;
+                    hdr_ok = (fread(&hdr, 1, sizeof(hdr), f) == sizeof(hdr));
+                    while (hdr_ok && nrec < Q_MAX && fread(&recs[nrec], 1, sizeof(recs[0]), f) == sizeof(recs[0])) {
+                        nrec++;
                     }
-                    printf("=================================================================\n\n");
+                    if (hdr_ok && nrec == Q_MAX) {
+                        sync_queue_record_t extra;
+                        more = (fread(&extra, 1, sizeof(extra), f) == sizeof(extra));
+                    }
+                    fclose(f);
                 }
-                fclose(f);
+                sd_logger_card_unlock();
             }
+            if (!recs) {
+                printf("Error: out of memory\n");
+            } else if (!mounted) {
+                printf("Error: MicroSD card is not mounted.\n");
+            } else if (!opened) {
+                printf("Error opening %s (errno=%d: %s)\n", SD_SYNC_QUEUE_PATH, oerr, strerror(oerr));
+            } else if (hdr_ok) {
+                printf("\n=== MicroSD Store-and-Forward Header (24 Bytes, FSD §4.11.3) ===\n");
+                printf("Magic           : 0x%08lX (%s)\n", (unsigned long)hdr.magic, (hdr.magic == SYNC_QUEUE_MAGIC) ? "VALID" : "INVALID");
+                printf("Write Offset    : %lu bytes\n", (unsigned long)hdr.write_offset);
+                printf("Read Offset     : %lu bytes\n", (unsigned long)hdr.read_offset);
+                printf("Total Records   : %lu\n", (unsigned long)hdr.total_records);
+                printf("Unacked Count   : %lu\n", (unsigned long)hdr.unacked_count);
+                printf("Header CRC32    : 0x%08lX\n", (unsigned long)hdr.crc32);
+
+                printf("\n=== Records Stored in sync_queue.bin (172 Bytes each) ===\n");
+                for (int i = 0; i < nrec; i++) {
+                    printf("  [#%d] TS: %lu | Type: 0x%02X | Dev: '%s' | Payload: '%s' | CRC: 0x%08lX\n",
+                           i, (unsigned long)recs[i].timestamp, recs[i].record_type, recs[i].device_id,
+                           recs[i].payload, (unsigned long)recs[i].crc32);
+                }
+                if (more) printf("  [... more records not shown, first %d printed]\n", Q_MAX);
+                printf("=================================================================\n\n");
+            } else {
+                printf("Error: header of %s unreadable\n", SD_SYNC_QUEUE_PATH);
+            }
+            free(recs);
         } else {
             printf("Usage: sd status | sd mount | sd unmount | sd write <file> <text> | sd ls [path] | sd cat <file> | sd queue | sd diag | sd test\n");
         }

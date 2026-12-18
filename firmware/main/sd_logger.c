@@ -22,6 +22,7 @@
 #include "mqtt_adapter.h"
 #include "rtc.h"
 #include "sd_fallback.h"
+#include "sd_queue_guard.h"
 
 static const char *TAG = "SD_LOGGER";
 
@@ -40,6 +41,11 @@ static bool s_sync_stats_valid = false;
 static uint32_t s_cached_total_records = 0;
 static uint32_t s_cached_unacked_count = 0;
 
+static int  s_last_mkdir_errno = 0;           // mkdir(/sdcard/data) result of the last queue create attempt
+static bool s_enoent_diag_done = false;
+static bool s_open_detail_logged = false;    // open_sync_queue already printed its one detail line for this failure       // one ENOENT diagnostic per episode (cleared by a successful open)
+static int64_t s_csv_log_ms = 0;              // rate limit for non-fault CSV error logs
+
 static SemaphoreHandle_t s_fb_mutex = NULL;   // guards the sd_fallback ring (never taken while holding s_sd_mutex)
 
 static void fb_lock(void)   { if (s_fb_mutex) xSemaphoreTake(s_fb_mutex, portMAX_DELAY); }
@@ -52,6 +58,13 @@ static void enqueue_ram_fallback(const sd_log_item_t *item)
     int n = sd_fallback_count();
     fb_unlock();
     ESP_LOGD(TAG, "[RAM FALLBACK] Buffered telemetry (count: %d/%d)", n, SD_RAM_FALLBACK_CAPACITY);
+}
+
+/** Card found not mounted by a write helper: the live path keeps the record in RAM, the drain keeps it in the ring. */
+static bool reject_not_mounted(const sd_log_item_t *item, bool buffer)
+{
+    if (buffer && item != NULL) enqueue_ram_fallback(item);
+    return false;
 }
 
 static bool append_telemetry_csv(const sd_log_item_t *item, bool buffer_on_fault);
@@ -157,6 +170,21 @@ bool sd_logger_is_mounted(void)
     return s_sd_mounted;
 }
 
+bool sd_logger_card_lock(void)
+{
+    if (s_sd_mutex) xSemaphoreTake(s_sd_mutex, portMAX_DELAY);
+    if (!s_sd_mounted) {
+        if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
+        return false;
+    }
+    return true;
+}
+
+void sd_logger_card_unlock(void)
+{
+    if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
+}
+
 /* ---- Store-and-forward queue (FSD §4.11.3–4.11.5; logic in sync_queue.c) ---- */
 
 #define SD_BACKFILL_GAP_MS      100     // SD-08: ≥ 100 ms between batches
@@ -171,55 +199,185 @@ static int64_t  s_inflight_sent_ms = 0;
 static int64_t  s_last_batch_ms = 0;
 static uint32_t s_pending_dropped = 0;               // SD-02: reported with the next batch
 
-/** Opens the queue file and loads/repairs its header. Caller holds s_sd_mutex. */
+/** ENOENT after the create attempt: ONE bounded detail line per episode. Caller holds s_sd_mutex. */
+static bool log_enoent_diag(void)
+{
+    if (s_enoent_diag_done) return false;
+    s_enoent_diag_done = true;
+
+    struct stat st;
+    int e_root = (stat(SDCARD_MOUNT_POINT, &st) == 0) ? 0 : errno;
+    int e_data = (stat("/sdcard/data", &st) == 0) ? 0 : errno;
+    uint64_t total = 0, free_b = 0;
+    esp_err_t fi = esp_vfs_fat_info(SDCARD_MOUNT_POINT, &total, &free_b);
+
+    char names[96] = "";
+    int count = -1, e_dir = 0;
+    DIR *d = opendir(SDCARD_MOUNT_POINT);
+    if (!d) {
+        e_dir = errno;
+    } else {
+        count = 0;
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (count < 5) {
+                size_t used = strlen(names);
+                snprintf(names + used, sizeof(names) - used, "%s%.14s", count ? "," : "", de->d_name);
+            }
+            count++;
+        }
+        closedir(d);
+    }
+    ESP_LOGW(TAG, "SD DIAG ENOENT: open %s failed (errno=%d: %s), mkdir(/sdcard/data) errno=%d (%s), "
+                  "stat(/sdcard)=%d (%s), stat(/sdcard/data)=%d (%s), esp_vfs_fat_info=%s total_kb=%lu free_kb=%lu, "
+                  "opendir(/sdcard) %s=%d first=[%s]",
+             SD_SYNC_QUEUE_PATH, ENOENT, strerror(ENOENT),
+             s_last_mkdir_errno, strerror(s_last_mkdir_errno), e_root, strerror(e_root), e_data, strerror(e_data),
+             esp_err_to_name(fi), (unsigned long)(total / 1024ULL), (unsigned long)(free_b / 1024ULL),
+             d ? "entries" : "errno", d ? count : e_dir, names);
+    return true;
+}
+
+/**
+ * Opens the queue file and loads/repairs its header. Caller holds s_sd_mutex.
+ * ENOENT on the first r+b open followed by a successful create is normal.
+ * On failure *open_errno holds the errno (0 if unknown). Success clears the recreate episode.
+ */
 static FILE *open_sync_queue(sync_queue_header_t *hdr, bool create, int *open_errno)
 {
     if (open_errno) *open_errno = 0;
+    s_open_detail_logged = false;
     errno = 0;
     FILE *f = fopen(SD_SYNC_QUEUE_PATH, "r+b");
     if (!f && create) {
-        mkdir("/sdcard/data", 0755);
+        s_last_mkdir_errno = (mkdir("/sdcard/data", 0755) == 0) ? 0 : errno;
+        errno = 0;
         f = fopen(SD_SYNC_QUEUE_PATH, "w+b");
-    }    if (!f) {
+        if (!f && errno == ENOENT) s_open_detail_logged = log_enoent_diag();
+    }
+    if (!f) {
         if (open_errno) *open_errno = errno;
         return NULL;
     }
+    errno = 0;
     if (!sync_queue_load_header(f, hdr)) {
-        ESP_LOGW(TAG, "sync_queue.bin header unreadable, preserving file");
+        int e = errno ? errno : EINVAL;   // never 0: an unreadable header is a failure, not "no file"
+        ESP_LOGW(TAG, "sync_queue.bin header unreadable (errno=%d: %s), file preserved", e, strerror(e));
+        s_open_detail_logged = true;
         fclose(f);
+        if (open_errno) *open_errno = e;
         return NULL;
     }
     s_cached_total_records = hdr->total_records;
     s_cached_unacked_count = hdr->unacked_count;
     s_sync_stats_valid = true;
+    s_enoent_diag_done = false;
+    sd_qg_on_open_ok();
     return f;
 }
 
+/**
+ * GOAL-026: keep the unusable queue as <path>.<n>.bad (lowest free n, never overwritten) and start a
+ * fresh one. Caller holds s_sd_mutex. Returns the open queue file, or NULL (RECREATE FAILED logged).
+ */
+static FILE *recreate_sync_queue(sync_queue_header_t *hdr, int err)
+{
+    struct stat st;
+    char bak[sizeof(SD_SYNC_QUEUE_PATH) + 16];
+    bak[0] = '\0';
+    bool have_old = false;
+
+    if (stat(SD_SYNC_QUEUE_PATH, &st) == 0) {
+        have_old = true;
+    } else if (errno != ENOENT) {
+        int e = errno;   // unknown state: opening w+b could truncate an existing file
+        ESP_LOGE(TAG, "SD QUEUE RECREATE FAILED: stat %s failed (errno=%d: %s), original errno=%d",
+                 SD_SYNC_QUEUE_PATH, e, strerror(e), err);
+        return NULL;
+    }
+
+    if (have_old) {
+        bool found = false;
+        for (unsigned n = 1; n <= 999; n++) {
+            if (!sd_qg_backup_name(bak, sizeof(bak), SD_SYNC_QUEUE_PATH, n)) break;
+            if (stat(bak, &st) != 0 && errno == ENOENT) { found = true; break; }
+        }
+        if (!found) {
+            ESP_LOGE(TAG, "SD QUEUE RECREATE FAILED: no free backup name for %s (errno=%d: %s)",
+                     SD_SYNC_QUEUE_PATH, err, strerror(err));
+            return NULL;
+        }
+        if (rename(SD_SYNC_QUEUE_PATH, bak) != 0) {
+            int e = errno;
+            if (e == ENOENT) {
+                have_old = false;   // the old file is not there: nothing to keep, create fresh
+            } else {
+                ESP_LOGE(TAG, "SD QUEUE RECREATE FAILED: rename %s -> %s failed (errno=%d: %s), original errno=%d",
+                         SD_SYNC_QUEUE_PATH, bak, e, strerror(e), err);
+                return NULL;
+            }
+        }
+    }
+
+    mkdir("/sdcard/data", 0755);
+    errno = 0;
+    FILE *f = fopen(SD_SYNC_QUEUE_PATH, "w+b");
+    if (!f) {
+        int e = errno;
+        ESP_LOGE(TAG, "SD QUEUE RECREATE FAILED: create %s failed (errno=%d: %s), original errno=%d, old file %s",
+                 SD_SYNC_QUEUE_PATH, e, strerror(e), err, have_old ? bak : "(none)");
+        return NULL;
+    }
+    errno = 0;
+    if (!sync_queue_load_header(f, hdr)) {
+        int e = errno;
+        fclose(f);
+        ESP_LOGE(TAG, "SD QUEUE RECREATE FAILED: header of new %s not writable (errno=%d: %s), original errno=%d",
+                 SD_SYNC_QUEUE_PATH, e, strerror(e), err);
+        return NULL;
+    }
+    s_cached_total_records = hdr->total_records;
+    s_cached_unacked_count = hdr->unacked_count;
+    s_sync_stats_valid = true;
+    s_enoent_diag_done = false;
+    sd_qg_on_open_ok();   // the fresh queue is open with a valid header: episode over
+    if (have_old) {
+        ESP_LOGW(TAG, "SD QUEUE RECREATED: old=%s renamed to %s, new=%s, original errno=%d (%s)",
+                 SD_SYNC_QUEUE_PATH, bak, SD_SYNC_QUEUE_PATH, err, strerror(err));
+    } else {
+        ESP_LOGW(TAG, "SD QUEUE RECREATED: old file absent, no backup made, new=%s, original errno=%d (%s)",
+                 SD_SYNC_QUEUE_PATH, err, strerror(err));
+    }
+    return f;
+}
+
+/** Durable write only: true iff the record is in sync_queue.bin. Any other outcome while mounted = SD-09 fault. */
 static bool append_sync_queue_record(const sd_log_item_t *item, bool buffer_on_fault)
 {
-    if (!s_sd_mounted) return false;
+    if (!s_sd_mounted) return reject_not_mounted(item, buffer_on_fault);
 
     if (s_sd_mutex) xSemaphoreTake(s_sd_mutex, portMAX_DELAY);
     if (!s_sd_mounted) {   // faulted/unmounted while waiting for the mutex
         if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
-        return false;
+        return reject_not_mounted(item, buffer_on_fault);
     }
 
     sync_queue_header_t hdr;
     int oerr = 0;
     FILE *f = open_sync_queue(&hdr, true, &oerr);
     if (!f) {
-        bool fault = sd_fallback_is_card_fault(oerr);
-        bool transition = fault && sd_fault_mark_locked(oerr, "sync_queue.bin open");
-        if (!fault && oerr != 0) {
+        bool detail = s_open_detail_logged;
+        if (sd_qg_on_open_failure(oerr) == SD_QG_ACTION_RECREATE) {
+            f = recreate_sync_queue(&hdr, oerr);   // logs its own RECREATED / RECREATE FAILED line
+        } else if (!detail) {
             ESP_LOGE(TAG, "Cannot open %s (errno=%d: %s)", SD_SYNC_QUEUE_PATH, oerr, strerror(oerr));
         }
-        if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
-        if (fault) {
+        if (!f) {
+            bool transition = sd_fault_mark_locked(oerr, "sync_queue.bin open");
+            if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
             sd_fault_finish(transition, item, buffer_on_fault);
             return false;
         }
-        return true;   // header unreadable / non-card error: file preserved, record not retried
     }
 
     // 172-byte record, FSD §4.11.3
@@ -248,22 +406,27 @@ static bool append_sync_queue_record(const sd_log_item_t *item, bool buffer_on_f
     errno = 0;
     bool appended = sync_queue_append(f, &hdr, &rec);
     int aerr = appended ? 0 : errno;
-    if (!appended && !sd_fallback_is_card_fault(aerr)) {
-        ESP_LOGW(TAG, "sync_queue append failed (errno=%d)", aerr);
+    if (appended) {
+        s_cached_total_records = hdr.total_records;
+        s_cached_unacked_count = hdr.unacked_count;
     }
-    s_cached_total_records = hdr.total_records;
-    s_cached_unacked_count = hdr.unacked_count;
-    s_pending_dropped += sync_queue_take_dropped();
+    uint32_t newly_dropped = sync_queue_take_dropped();
+    if (appended) s_pending_dropped += newly_dropped;   // a failed append drops nothing: the record stays in RAM
 
-    fclose(f);
-    bool fault = !appended && sd_fallback_is_card_fault(aerr);
-    bool transition = fault && sd_fault_mark_locked(aerr, "sync_queue.bin append");
-    if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
-    if (fault) {
-        sd_fault_finish(transition, item, buffer_on_fault);
-        return false;
+    errno = 0;
+    if (fclose(f) != 0 && appended) { appended = false; aerr = errno; }
+    if (appended) {
+        s_sync_stats_valid = true;
+        if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
+        return true;
     }
-    return true;
+
+    ESP_LOGW(TAG, "sync_queue append failed (errno=%d: %s)", aerr, strerror(aerr));
+    (void)sd_qg_on_open_failure(aerr);   // recorded; a later remount arms recovery
+    bool transition = sd_fault_mark_locked(aerr, "sync_queue.bin append");
+    if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
+    sd_fault_finish(transition, item, buffer_on_fault);
+    return false;
 }
 
 static void check_disk_space_and_purge_if_needed(void)
@@ -297,11 +460,10 @@ static void check_disk_space_and_purge_if_needed(void)
     }
 }
 
+/** Durable write only: true iff the CSV line was written, flushed, fsynced and closed. Any failure while mounted = SD-09 fault. */
 static bool append_telemetry_csv(const sd_log_item_t *item, bool buffer_on_fault)
 {
-    if (!s_sd_mounted) return false;
-
-    check_disk_space_and_purge_if_needed();
+    if (!s_sd_mounted) return reject_not_mounted(item, buffer_on_fault);
 
     char filepath[64];
     if (item->flags & SYNC_FLAG_UPTIME_TS) {
@@ -319,10 +481,14 @@ static bool append_telemetry_csv(const sd_log_item_t *item, bool buffer_on_fault
 
     if (!s_sd_mounted) {   // faulted/unmounted while waiting for the mutex
         if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
-        return false;
+        return reject_not_mounted(item, buffer_on_fault);
     }
 
+    check_disk_space_and_purge_if_needed();   // file-system access: under s_sd_mutex
+
+    bool ok = false;
     int err = 0;
+    const char *step = "open";
     errno = 0;
     FILE *f = fopen(filepath, "a");
     if (!f) {
@@ -339,21 +505,28 @@ static bool append_telemetry_csv(const sd_log_item_t *item, bool buffer_on_fault
                          (unsigned long)item->timestamp, item->device_id,
                          item->value, item->valid ? "OK" : "ERR");
         }
-        bool ok = (rc >= 0);
+        ok = (rc >= 0);
+        step = "write";
         if (!ok) err = errno;
-        if (fflush(f) != 0 && ok) { ok = false; err = errno; }
-        if (fsync(fileno(f)) != 0 && ok) { ok = false; err = errno; }   // SD-06
-        if (fclose(f) != 0 && ok) { ok = false; err = errno; }
+        if (fflush(f) != 0 && ok) { ok = false; err = errno; step = "flush"; }
+        if (fsync(fileno(f)) != 0 && ok) { ok = false; err = errno; step = "fsync"; }   // SD-06
+        if (fclose(f) != 0 && ok) { ok = false; err = errno; step = "close"; }
     }
 
-    bool fault = sd_fallback_is_card_fault(err);
-    bool transition = fault && sd_fault_mark_locked(err, "telemetry CSV write");
-    if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
-    if (fault) {
-        sd_fault_finish(transition, item, buffer_on_fault);
-        return false;
+    if (ok) {
+        if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
+        return true;
     }
-    return true;
+
+    int64_t now_ms = esp_timer_get_time() / 1000LL;
+    if (!sd_fallback_is_card_fault(err) && (s_csv_log_ms == 0 || now_ms - s_csv_log_ms >= 10000)) {
+        s_csv_log_ms = now_ms;   // rate limited: at most one line per 10 s
+        ESP_LOGE(TAG, "CSV %s failed for %s (errno=%d: %s)", step, filepath, err, strerror(err));
+    }
+    bool transition = sd_fault_mark_locked(err, "telemetry CSV write");
+    if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
+    sd_fault_finish(transition, item, buffer_on_fault);
+    return false;
 }
 
 void sd_logger_append_crash_log(const char *crash_text)
@@ -472,13 +645,14 @@ static void backfill_step(void)
                     s_cached_total_records = hdr.total_records;
                     s_cached_unacked_count = hdr.unacked_count;
                 } else {
-                    cerr = errno;
+                    cerr = errno ? errno : EIO;
                 }
-                fclose(f);
+                errno = 0;
+                if (fclose(f) != 0 && cerr == 0) cerr = errno ? errno : EIO;
             } else {
-                cerr = oerr;
+                cerr = oerr ? oerr : EIO;   // the queue existed when the batch was peeked: any failure is a fault
             }
-            bool fault = sd_fallback_is_card_fault(cerr);
+            bool fault = (cerr != 0);   // any non-durable commit, whatever the errno (SD-09)
             if (fault) transition = sd_fault_mark_locked(cerr, "sync_queue.bin commit");
             if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
             if (fault) {
@@ -520,21 +694,26 @@ static void backfill_step(void)
         clearerr(f);
         n = sync_queue_peek(f, &hdr, recs, SD_BACKFILL_BATCH_SIZE, &consumed);
         if (n == 0 && consumed == 0 && ferror(f)) {
-            perr = errno;
+            perr = errno ? errno : EIO;
         } else if (n == 0 && consumed > 0) {
             errno = 0;
             if (sync_queue_commit(f, &hdr, consumed)) {   // only corrupt records: drop them
                 s_cached_unacked_count = hdr.unacked_count;
             } else {
-                perr = errno;
+                perr = errno ? errno : EIO;
             }
         }
-        fclose(f);
-    } else if (perr == 0 || !sd_fallback_is_card_fault(perr)) {
+        errno = 0;
+        if (fclose(f) != 0 && perr == 0) perr = errno ? errno : EIO;
+    } else if (perr == ENOENT) {
+        // only a queue file that does not exist yet is "empty"
         s_cached_unacked_count = 0;
         s_sync_stats_valid = true;
+        perr = 0;
+    } else if (perr == 0) {
+        perr = EIO;   // open failed without an errno: still a failure
     }
-    if (sd_fallback_is_card_fault(perr)) {
+    if (perr != 0) {
         pfault = true;
         ptransition = sd_fault_mark_locked(perr, "sync_queue.bin backfill");
     }
@@ -637,11 +816,10 @@ static void sd_log_task(void *pvParameters)
                           ? pdMS_TO_TICKS(SD_BACKFILL_GAP_MS) : pdMS_TO_TICKS(1000);
         if (xQueueReceive(s_sd_log_queue, &item, wait) == pdTRUE) {
             if (s_sd_mounted && sd_logger_get_ram_fallback_count() == 0) {
-                // a card fault buffers the item in RAM exactly once and unmounts the card,
-                // so the sync-queue call is then skipped (it checks s_sd_mounted)
-                append_telemetry_csv(&item, true);
-                if (!mqtt_adapter_is_connected()) {
-                    append_sync_queue_record(&item, true);
+                // any write failure buffers the item in RAM exactly once and unmounts the card (SD-09)
+                // a failed helper has already put the item in the RAM ring (once): then skip the queue write
+                if (append_telemetry_csv(&item, true) && !mqtt_adapter_is_connected()) {
+                    (void)append_sync_queue_record(&item, true);
                 }
             } else {
                 // FSD §11.5.1: RAM Buffer Fallback (50 items) when not mounted, or while older
@@ -704,8 +882,6 @@ esp_err_t sd_logger_remount(void)
 {
     if (s_sd_mutex) xSemaphoreTake(s_sd_mutex, portMAX_DELAY);
     s_sync_stats_valid = false;
-    esp_log_level_set("vfs_fat_sdmmc", ESP_LOG_DEBUG);
-    esp_log_level_set("vfs_fat", ESP_LOG_DEBUG);
     if (s_sd_card != NULL) {
         esp_err_t uerr = esp_vfs_fat_sdcard_unmount(SDCARD_MOUNT_POINT, s_sd_card);
         if (uerr != ESP_OK) {
@@ -754,6 +930,7 @@ esp_err_t sd_logger_remount(void)
 
     if (ret == ESP_OK) {
         s_sd_mounted = true;
+        sd_qg_on_remount_ok();
         ESP_LOGI(TAG, "MicroSD card mounted successfully at %s!", SDCARD_MOUNT_POINT);
         mkdir("/sdcard/data", 0755);
         mkdir(SD_TELEMETRY_DIR, 0755);
