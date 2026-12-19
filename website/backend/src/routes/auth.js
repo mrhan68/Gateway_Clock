@@ -3,6 +3,7 @@ const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const prisma = require('../config/prisma');
 const { getJwtSecret } = require('../middleware/auth');
+const { createError } = require('../middleware/errorHandler');
 const router = express.Router();
 
 function verifyPassword(stored, provided) {
@@ -40,6 +41,10 @@ function hashPassword(password) {
   return `${salt}:${derived.toString('hex')}`;
 }
 
+function isPlainObject(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
 const rateLimit = require('express-rate-limit');
 
 // Rate limiting for auth routes: max 20 attempts per 15 minutes per IP
@@ -51,40 +56,56 @@ const authLimiter = rateLimit({
   message: { error: 'Quá nhiều lần thử xác thực. Vui lòng thử lại sau 15 phút.' }
 });
 
-router.post('/login', authLimiter, async (req, res) => {
-  const { username, password } = req.body;
+router.post('/login', authLimiter, async (req, res, next) => {
+  const body = req.body;
+  if (!isPlainObject(body) || typeof body.username !== 'string' || typeof body.password !== 'string') {
+    return res.status(400).json({ error: 'Yêu cầu tên đăng nhập và mật khẩu' });
+  }
+  const { username, password } = body;
   if (!username || !password) {
     return res.status(400).json({ error: 'Yêu cầu tên đăng nhập và mật khẩu' });
   }
 
-  const user = await prisma.user.findUnique({ where: { username } });
-  if (!user || !verifyPassword(user.passwordHash, password)) {
-    return res.status(401).json({ error: 'Tên đăng nhập hoặc mật khẩu không chính xác' });
-  }
-
-  const secretToUse = getJwtSecret();
-  if (!secretToUse) {
-    console.error('[FATAL SECURITY ERROR] JWT_SECRET is not configured');
-    return res.status(500).json({ error: 'Server misconfiguration: JWT_SECRET environment variable is missing' });
-  }
-  const token = jwt.sign(
-    { id: user.id, username: user.username },
-    secretToUse,
-    { expiresIn: process.env.JWT_EXPIRES_IN || '24h' }
-  );
-  res.cookie('token', token, { httpOnly: true, sameSite: 'strict', maxAge: 24 * 60 * 60 * 1000 });
-  res.json({
-    access_token: token,
-    user: {
-      id: user.id,
-      username: user.username,
-      email: user.email || null
+  try {
+    const user = await prisma.user.findUnique({ where: { username } });
+    if (!user || !verifyPassword(user.passwordHash, password)) {
+      return res.status(401).json({ error: 'Tên đăng nhập hoặc mật khẩu không chính xác' });
     }
-  });
+
+    const secretToUse = getJwtSecret();
+    if (!secretToUse) {
+      console.error('[FATAL SECURITY ERROR] JWT_SECRET is not configured');
+      return res.status(500).json({ error: 'Server misconfiguration: JWT_SECRET environment variable is missing' });
+    }
+    const token = jwt.sign(
+      { id: user.id, username: user.username },
+      secretToUse,
+      { expiresIn: process.env.JWT_EXPIRES_IN || '24h' }
+    );
+    res.cookie('token', token, { httpOnly: true, sameSite: 'strict', maxAge: 24 * 60 * 60 * 1000 });
+    return res.json({
+      access_token: token,
+      user: {
+        id: user.id,
+        username: user.username,
+        email: user.email || null
+      }
+    });
+  } catch (err) {
+    console.error('[auth/login] failed:', err);
+    return next(createError('INTERNAL_ERROR'));
+  }
 });
 
-router.post('/register', authLimiter, async (req, res) => {
-  const { username, password, email } = req.body;
+router.post('/register', authLimiter, async (req, res, next) => {
+  const body = req.body;
+  if (!isPlainObject(body) || typeof body.username !== 'string' || typeof body.password !== 'string') {
+    return res.status(400).json({ error: 'Yêu cầu tên đăng nhập và mật khẩu' });
+  }
+  const { username, password, email } = body;
+  if (email !== undefined && email !== null && typeof email !== 'string') {
+    return res.status(400).json({ error: 'Email không hợp lệ' });
+  }
   if (!username || !password) {
     return res.status(400).json({ error: 'Yêu cầu tên đăng nhập và mật khẩu' });
   }
@@ -129,22 +150,36 @@ router.post('/register', authLimiter, async (req, res) => {
       }
     });
   } catch (err) {
-    return res.status(500).json({ error: 'Đăng ký thất bại: ' + err.message });
+    if (err && err.code === 'P2002') {
+      // Unique constraint: a concurrent registration took the username between the check and the insert
+      return res.status(409).json({ error: 'Tên đăng nhập đã tồn tại' });
+    }
+    console.error('[auth/register] failed:', err);
+    return next(createError('INTERNAL_ERROR'));
   }
 });
 
-router.get('/me', async (req, res) => {
+router.get('/me', async (req, res, next) => {
   const token = req.cookies?.token || req.headers.authorization?.split(' ')[1];
   if (!token) {
     return res.status(401).json({ error: 'Chưa xác thực' });
   }
 
+  const jwtSecret = getJwtSecret();
+  if (!jwtSecret) {
+    return res.status(500).json({ error: 'Server misconfiguration: JWT_SECRET environment variable is missing' });
+  }
+  let decoded;
   try {
-    const jwtSecret = getJwtSecret();
-    if (!jwtSecret) {
-      return res.status(500).json({ error: 'Server misconfiguration: JWT_SECRET environment variable is missing' });
-    }
-    const decoded = jwt.verify(token, jwtSecret);
+    decoded = jwt.verify(token, jwtSecret);
+  } catch {
+    return res.status(401).json({ error: 'Token không hợp lệ hoặc đã hết hạn' });
+  }
+  if (!decoded || typeof decoded !== 'object' || decoded.id === undefined || decoded.id === null) {
+    return res.status(401).json({ error: 'Token không hợp lệ hoặc đã hết hạn' });
+  }
+
+  try {
     const user = await prisma.user.findUnique({
       where: { id: decoded.id },
       select: { id: true, username: true, email: true, createdAt: true }
@@ -153,8 +188,9 @@ router.get('/me', async (req, res) => {
       return res.status(401).json({ error: 'Không tìm thấy người dùng' });
     }
     return res.json({ user });
-  } catch {
-    return res.status(401).json({ error: 'Token không hợp lệ hoặc đã hết hạn' });
+  } catch (err) {
+    console.error('[auth/me] failed:', err);
+    return next(createError('INTERNAL_ERROR'));
   }
 });
 
