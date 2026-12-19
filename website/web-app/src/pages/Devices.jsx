@@ -13,6 +13,8 @@ import {
   SignalIcon,
 } from '@heroicons/react/24/outline'
 import StatusBadge from '../components/StatusBadge'
+import useGatewayRole from '../components/useGatewayRole'
+import ReadOnlyBadge from '../components/ReadOnlyBadge'
 import ConfirmDialog from '../components/ConfirmDialog'
 import TelemetryChart from '../components/TelemetryChart'
 import Toast from '../components/Toast'
@@ -31,6 +33,7 @@ const deviceIdFromMac = (mac) =>
 
 function Devices() {
   const gatewayId = getActiveGateway()
+  const { isViewer } = useGatewayRole()
   const [devices, setDevices] = useState([])
   const [loading, setLoading] = useState(true)
   const [filterType, setFilterType] = useState('all')
@@ -289,13 +292,14 @@ function Devices() {
           >
             <ArrowPathIcon className={`w-4 h-4 ${loading ? 'animate-spin text-emerald-400' : ''}`} />
           </button>
-          <button
+          {isViewer && <ReadOnlyBadge />}
+          {!isViewer && <button
             onClick={openAdd}
             className="inline-flex items-center gap-2 px-3.5 py-2 bg-emerald-500 hover:bg-emerald-400 text-dark-950 font-semibold text-xs rounded-lg transition-colors shadow-[0_0_15px_rgba(52,211,153,0.25)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
           >
             <PlusIcon className="w-4 h-4 stroke-[2.5]" />
             <span>Thêm thiết bị</span>
-          </button>
+          </button>}
         </div>
       </div>
 
@@ -403,7 +407,7 @@ function Devices() {
                         : 'Chưa rõ'}
                     </p>
                   </div>
-                  <button
+                  {!isViewer && <button
                     type="button"
                     onClick={() => handleAddDiscovered(entry)}
                     disabled={addingMac === mac}
@@ -411,7 +415,7 @@ function Devices() {
                   >
                     <PlusIcon className="w-3.5 h-3.5 stroke-[2.5]" />
                     <span>{addingMac === mac ? 'Đang thêm...' : 'Thêm'}</span>
-                  </button>
+                  </button>}
                 </div>
               )
             })}
@@ -437,7 +441,7 @@ function Devices() {
               ? 'Không có thiết bị nào phù hợp với bộ lọc hiện tại. Thử xóa tìm kiếm hoặc đổi tiêu chí.'
               : 'Chưa có thiết bị nào được ghép nối với Gateway này. Nhấn nút bên dưới để thêm.'}
           </p>
-          {(!searchQuery && filterType === 'all') && (
+          {(!searchQuery && filterType === 'all' && !isViewer) && (
             <button
               onClick={openAdd}
               className="mt-4 inline-flex items-center gap-2 px-3.5 py-2 bg-emerald-500 hover:bg-emerald-400 text-dark-950 font-semibold text-xs rounded-lg transition-colors shadow-sm"
@@ -554,7 +558,7 @@ function Devices() {
                       <button
                         type="button"
                         onClick={() => handleQuickToggle(device)}
-                        disabled={isToggling}
+                        disabled={isToggling || isViewer}
                         aria-label={`Bật/tắt ${device.name}`}
                         className={`relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 ${
                           isRelayOn ? 'bg-emerald-500' : 'bg-zinc-700'
@@ -594,30 +598,30 @@ function Devices() {
 
                 {/* Card Action Buttons */}
                 <div className="mt-4 pt-3 border-t border-zinc-800/80 flex items-center gap-2">
-                  <button
+                  {!isViewer && <button
                     onClick={() => setCommandDevice(device)}
                     className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium bg-zinc-800 hover:bg-zinc-750 text-zinc-300 border border-zinc-700/80 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
                     title="Gửi lệnh tùy chỉnh qua MQTT/BLE"
                   >
                     <CommandLineIcon className="w-3.5 h-3.5 text-zinc-400" />
                     <span>Lệnh</span>
-                  </button>
-                  <button
+                  </button>}
+                  {!isViewer && <button
                     onClick={() => openEdit(device)}
                     className="p-1.5 text-zinc-400 hover:text-zinc-200 bg-zinc-800/50 hover:bg-zinc-800 border border-zinc-750 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
                     title="Chỉnh sửa thông số thiết bị"
                     aria-label="Sửa thiết bị"
                   >
                     <PencilSquareIcon className="w-4 h-4" />
-                  </button>
-                  <button
+                  </button>}
+                  {!isViewer && <button
                     onClick={() => setDeleteDevice(device)}
                     className="p-1.5 text-rose-400 hover:text-rose-300 bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/20 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
                     title="Xóa thiết bị"
                     aria-label="Xóa thiết bị"
                   >
                     <TrashIcon className="w-4 h-4" />
-                  </button>
+                  </button>}
                 </div>
               </div>
             )

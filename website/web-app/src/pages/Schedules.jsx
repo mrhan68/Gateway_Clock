@@ -13,6 +13,8 @@ import {
   SpeakerWaveIcon,
 } from '@heroicons/react/24/outline'
 import ConfirmDialog from '../components/ConfirmDialog'
+import useGatewayRole from '../components/useGatewayRole'
+import ReadOnlyBadge from '../components/ReadOnlyBadge'
 import Toast from '../components/Toast'
 import { getActiveGateway, schedulesAPI, devicesAPI } from '../api/client'
 
@@ -45,6 +47,7 @@ const ALL_DAYS = [
 ]
 
 function Schedules() {
+  const { isViewer } = useGatewayRole()
   const gatewayId = getActiveGateway()
   const [schedules, setSchedules] = useState([])
   const [actuators, setActuators] = useState([])
@@ -228,13 +231,14 @@ function Schedules() {
           >
             <ArrowPathIcon className={`w-4 h-4 ${loading ? 'animate-spin text-emerald-400' : ''}`} />
           </button>
-          <button
+          {isViewer && <ReadOnlyBadge />}
+          {!isViewer && <button
             onClick={handleOpenAdd}
             className="inline-flex items-center gap-2 px-3.5 py-2 bg-emerald-500 hover:bg-emerald-400 text-dark-950 font-semibold text-xs rounded-lg transition-colors shadow-[0_0_15px_rgba(52,211,153,0.25)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
           >
             <PlusIcon className="w-4 h-4 stroke-[2.5]" />
             <span>Thêm lịch trình</span>
-          </button>
+          </button>}
         </div>
       </div>
 
@@ -283,7 +287,7 @@ function Schedules() {
               ? 'Không tìm thấy lịch trình theo bộ lọc đã chọn. Hãy chuyển sang Tất cả hoặc tạo mới.'
               : 'Chưa có lịch hẹn giờ hoặc báo thức nào được cấu hình cho Gateway này.'}
           </p>
-          {filterType === 'all' && (
+          {filterType === 'all' && !isViewer && (
             <button
               onClick={handleOpenAdd}
               className="mt-4 inline-flex items-center gap-2 px-3.5 py-2 bg-emerald-500 hover:bg-emerald-400 text-dark-950 font-semibold text-xs rounded-lg transition-colors shadow-sm"
@@ -411,6 +415,7 @@ function Schedules() {
                     <button
                       type="button"
                       onClick={() => handleToggle(s, !s.enabled)}
+                      disabled={isViewer}
                       aria-label={`Bật/tắt lịch trình ${s.title}`}
                       className={`relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 ${
                         s.enabled ? 'bg-emerald-500' : 'bg-zinc-700'
@@ -427,22 +432,22 @@ function Schedules() {
                   <div className="h-4 w-px bg-zinc-800 mx-1" />
 
                   {/* Edit button */}
-                  <button
+                  {!isViewer && <button
                     onClick={() => handleOpenEdit(s)}
                     className="p-1.5 text-zinc-400 hover:text-zinc-200 bg-zinc-800/60 hover:bg-zinc-800 border border-zinc-750 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
                     title="Chỉnh sửa lịch"
                   >
                     <PencilSquareIcon className="w-4 h-4" />
-                  </button>
+                  </button>}
 
                   {/* Delete button */}
-                  <button
+                  {!isViewer && <button
                     onClick={() => setDeleteSchedule(s)}
                     className="p-1.5 text-rose-400 hover:text-rose-300 bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/20 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
                     title="Xóa lịch"
                   >
                     <TrashIcon className="w-4 h-4" />
-                  </button>
+                  </button>}
                 </div>
               </div>
             )

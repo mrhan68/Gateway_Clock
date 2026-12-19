@@ -20,7 +20,7 @@ COPY prisma ./prisma/
 COPY package.json ./
 COPY src ./src/
 
-EXPOSE 3000 1883
+EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
   CMD wget --no-verbose --tries=1 --spider http://localhost:3000/health || exit 1
 

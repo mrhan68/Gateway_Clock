@@ -44,6 +44,7 @@ jest.mock('@prisma/client', () => {
   const mockPrisma = {
     $connect: jest.fn().mockResolvedValue(),
     $disconnect: jest.fn().mockResolvedValue(),
+    gatewayMember: { findFirst: jest.fn().mockResolvedValue(null), findMany: jest.fn().mockResolvedValue([]) },
     gateway: {
       // gw_test is owned by the mocked user (FSD BE-06 owner check); other ids return the unclaimed fixture
       findUnique: jest.fn(({ where } = {}) => Promise.resolve(
@@ -314,8 +315,8 @@ describe('FSD Backend Compliance Tests', () => {
         .post('/api/v1/gateways/gw_test/telemetry/backfill')
         .send({
           records: [
-            { device_id: 'sensor_01', value: 25.5, timestamp: 1723621000 },
-            { device_id: 'sensor_01', value: 25.5, timestamp: 1723621000 }
+            { device_id: 'sensor_01', value: 25.5, timestamp: (Math.floor(Date.now() / 1000) - 86400) },
+            { device_id: 'sensor_01', value: 25.5, timestamp: (Math.floor(Date.now() / 1000) - 86400) }
           ]
         });
 

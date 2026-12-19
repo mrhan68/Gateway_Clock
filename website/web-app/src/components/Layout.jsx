@@ -13,6 +13,7 @@ import {
   SparklesIcon,
   UserCircleIcon,
   ArrowRightOnRectangleIcon,
+  BellAlertIcon,
 } from '@heroicons/react/24/outline'
 import { getActiveGateway, setActiveGateway, healthCheck, gatewaysAPI, authAPI } from '../api/client'
 
@@ -21,6 +22,7 @@ const navItems = [
   { name: 'Devices', icon: CpuChipIcon, path: '/devices' },
   { name: 'Schedules', icon: ClockIcon, path: '/schedules' },
   { name: 'Rules', icon: AdjustmentsHorizontalIcon, path: '/rules' },
+  { name: 'Alerts', icon: BellAlertIcon, path: '/alerts' },
   { name: 'Events', icon: QueueListIcon, path: '/events' },
   { name: 'Settings', icon: Cog6ToothIcon, path: '/settings' },
 ]
@@ -55,8 +57,8 @@ function Layout({ children }) {
 
   const currentGateway = getActiveGateway()
 
-  const handleLogout = () => {
-    authAPI.logout()
+  const handleLogout = async () => {
+    await authAPI.logout()
     navigate('/login', { replace: true })
   }
 

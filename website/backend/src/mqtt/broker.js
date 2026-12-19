@@ -9,6 +9,14 @@ const {
   recordPendingCommand,
   consumePendingCommand
 } = require('./relayAliases');
+const alerts = require('../services/alerts');
+const {
+  LIMITS: TELEMETRY_LIMITS,
+  isValidDeviceId,
+  checkValue,
+  checkTimestamp,
+  parseTimestamp
+} = require('../validation/telemetry');
 
 let mqttClient = null;
 let isRunning = false;
@@ -434,6 +442,38 @@ async function startBroker() {
   });
 }
 
+/** Call the alert service without ever letting it break ingest. */
+async function notifyAlerts(fnName, ...args) {
+  try {
+    if (alerts && typeof alerts[fnName] === 'function') await alerts[fnName](...args);
+  } catch (err) {
+    console.error(`[MQTT] alerts.${fnName} failed:`, err && err.message);
+  }
+}
+
+/** Numeric value for MQTT payloads: numbers and numeric strings; undefined when absent. */
+function mqttNumber(val) {
+  if (val === undefined || val === null || val === '') return undefined;
+  if (typeof val === 'number') return val;
+  if (typeof val === 'string' && val.trim() !== '') return Number(val);
+  return NaN;
+}
+
+/**
+ * Check one measurement; returns the numeric value or undefined (absent or rejected, rejection logged).
+ * Second element tells whether it was rejected.
+ */
+function checkMeasurement(gatewayId, devId, unit, raw) {
+  const val = mqttNumber(raw);
+  if (val === undefined) return { value: undefined, rejected: false };
+  const err = checkValue(unit, val);
+  if (err) {
+    console.warn(`[MQTT] Rejected ${unit} measurement from ${gatewayId}/${String(devId).slice(0, 32)}: ${err}`);
+    return { value: undefined, rejected: true };
+  }
+  return { value: val, rejected: false };
+}
+
 async function handleTelemetry(gatewayId, payload) {
   try {
     const data = parseJsonPayload(payload);
@@ -446,19 +486,31 @@ async function handleTelemetry(gatewayId, payload) {
       }
     });
 
-    const devId = data.device_id;
-    const temp = data.temperature !== undefined ? data.temperature : data.temp;
-    const hum = data.humidity !== undefined ? data.humidity : data.hum;
+    const devId = data && data.device_id;
+    const rawTemp = data && (data.temperature !== undefined ? data.temperature : data.temp);
+    const rawHum = data && (data.humidity !== undefined ? data.humidity : data.hum);
 
-    if (!devId || (temp === undefined && hum === undefined)) {
+    if (!devId || (rawTemp === undefined && rawHum === undefined)) {
+      await gwUpdateOp;
+      return;
+    }
+    if (!isValidDeviceId(devId)) {
+      console.warn(`[MQTT] Rejected telemetry from ${gatewayId}: invalid device_id`);
       await gwUpdateOp;
       return;
     }
 
-    const primaryRaw = devId.toLowerCase().includes('hum')
+    const temp = checkMeasurement(gatewayId, devId, '°C', rawTemp).value;
+    const hum = checkMeasurement(gatewayId, devId, '%', rawHum).value;
+
+    if (temp === undefined && hum === undefined) {
+      await gwUpdateOp;
+      return;
+    }
+
+    const primaryVal = devId.toLowerCase().includes('hum')
       ? (hum !== undefined ? hum : temp)
       : (temp !== undefined ? temp : hum);
-    const primaryVal = typeof primaryRaw === 'number' ? primaryRaw : parseFloat(primaryRaw);
 
     const deviceOp = (async () => {
       const existing = await prisma.device.findFirst({
@@ -478,34 +530,31 @@ async function handleTelemetry(gatewayId, payload) {
 
     const logs = [];
     if (temp !== undefined) {
-      logs.push({
-        gatewayId,
-        deviceId: devId,
-        value: typeof temp === 'number' ? temp : parseFloat(temp),
-        unit: '°C',
-        recordedAt: now
-      });
+      logs.push({ gatewayId, deviceId: devId, value: temp, unit: '°C', recordedAt: now });
     }
     if (hum !== undefined) {
-      logs.push({
-        gatewayId,
-        deviceId: devId,
-        value: typeof hum === 'number' ? hum : parseFloat(hum),
-        unit: '%',
-        recordedAt: now
-      });
+      logs.push({ gatewayId, deviceId: devId, value: hum, unit: '%', recordedAt: now });
     }
 
     const dbOps = [gwUpdateOp, deviceOp];
-    if (logs.length > 0) {
-      if (typeof prisma.telemetryLog.createMany === 'function') {
-        dbOps.push(prisma.telemetryLog.createMany({ data: logs }));
-      } else {
-        dbOps.push(...logs.map((entry) => prisma.telemetryLog.create({ data: entry })));
-      }
+    if (typeof prisma.telemetryLog.createMany === 'function') {
+      dbOps.push(prisma.telemetryLog.createMany({ data: logs }));
+    } else {
+      dbOps.push(...logs.map((entry) => prisma.telemetryLog.create({ data: entry })));
     }
 
     await Promise.all(dbOps);
+
+    // Live measurements only (not backfill): alert evaluation finishes before we resolve.
+    for (const entry of logs) {
+      await notifyAlerts('onTelemetry', {
+        gatewayId,
+        deviceId: devId,
+        metric: entry.unit === '%' ? 'humidity' : 'temperature',
+        value: entry.value,
+        now
+      });
+    }
   } catch (err) {
     console.error('[MQTT] Failed to process telemetry:', err.message);
   }
@@ -640,36 +689,71 @@ async function handleTelemetryBatch(gatewayId, payload) {
           ? data.batch
           : (data && typeof data === 'object' ? [data] : [])));
 
+    if (records.length > TELEMETRY_LIMITS.maxBatch) {
+      console.error(`[MQTT] Batch from ${gatewayId} ignored: ${records.length} records exceeds ${TELEMETRY_LIMITS.maxBatch}`);
+      return;
+    }
+
     const now = new Date();
     let insertedCount = 0;
     let deduplicatedCount = 0;
+    let rejectedCount = 0;
     let firstDeviceId = null;
     let firstRecordedAt = now;
 
     for (const rec of records) {
-      if (!rec || typeof rec !== 'object') continue;
-      const devId = String(rec.device_id || rec.deviceId || '').trim();
-      if (!devId) continue;
-
+      if (!rec || typeof rec !== 'object' || Array.isArray(rec)) {
+        rejectedCount++;
+        console.warn(`[MQTT] Rejected batch record from ${gatewayId}: not an object`);
+        continue;
+      }
+      const rawDev = rec.device_id !== undefined ? rec.device_id : rec.deviceId;
+      if (!isValidDeviceId(rawDev)) {
+        rejectedCount++;
+        console.warn(`[MQTT] Rejected batch record from ${gatewayId}: invalid device_id`);
+        continue;
+      }
+      const devId = rawDev.trim();
       const devLower = devId.toLowerCase();
       const val = rec.val !== undefined ? rec.val : rec.value;
-      const tempVal = parseFiniteNumber(
-        rec.temperature !== undefined
-          ? rec.temperature
-          : (rec.temp !== undefined ? rec.temp : (!devLower.includes('hum') ? val : undefined))
-      );
-      const humVal = parseFiniteNumber(
-        rec.humidity !== undefined
-          ? rec.humidity
-          : (rec.hum !== undefined ? rec.hum : (devLower.includes('hum') ? val : undefined))
-      );
+      const rawTemp = rec.temperature !== undefined
+        ? rec.temperature
+        : (rec.temp !== undefined ? rec.temp : (!devLower.includes('hum') ? val : undefined));
+      const rawHum = rec.humidity !== undefined
+        ? rec.humidity
+        : (rec.hum !== undefined ? rec.hum : (devLower.includes('hum') ? val : undefined));
 
-      if (tempVal === undefined && humVal === undefined) continue;
+      if (mqttNumber(rawTemp) === undefined && mqttNumber(rawHum) === undefined) {
+        // Nothing measurable in this record (e.g. only `uptime_s`): ignored as before, not a rejection.
+        if (rawTemp !== undefined || rawHum !== undefined) rejectedCount++;
+        continue;
+      }
 
+      // Timestamp: absent or uptime-stamped -> receipt time; otherwise it must be inside the window.
       const rawTs = rec.ts !== undefined
         ? rec.ts
         : (rec.timestamp !== undefined ? rec.timestamp : rec.recorded_at);
-      const recordedAt = parseTimestampOrNow(rawTs, now);
+      let recordedAt = now;
+      let hasExplicitTs = false;
+      if (rec.uptime !== true && rawTs !== undefined && rawTs !== null) {
+        const parsed = parseTimestamp(rawTs);
+        const tsErr = parsed ? checkTimestamp(parsed, now) : 'timestamp is not valid';
+        if (tsErr) {
+          rejectedCount++;
+          console.warn(`[MQTT] Rejected batch record from ${gatewayId}/${devId}: ${tsErr}`);
+          continue;
+        }
+        recordedAt = parsed;
+        hasExplicitTs = true;
+      }
+
+      const t = checkMeasurement(gatewayId, devId, '°C', rawTemp);
+      const h = checkMeasurement(gatewayId, devId, '%', rawHum);
+      const tempVal = t.value;
+      const humVal = h.value;
+      if (t.rejected) rejectedCount++;
+      if (h.rejected) rejectedCount++;
+      if (tempVal === undefined && humVal === undefined) continue;
 
       if (!firstDeviceId) {
         firstDeviceId = devId;
@@ -686,7 +770,9 @@ async function handleTelemetryBatch(gatewayId, payload) {
 
       for (const entry of entries) {
         let duplicate = null;
-        if (prisma.telemetryLog && typeof prisma.telemetryLog.findFirst === 'function') {
+        // Only deduplicate against DB when the record carried an explicit timestamp;
+        // uptime/no-ts records share the batch receipt time `now` and are distinct samples.
+        if (hasExplicitTs && prisma.telemetryLog && typeof prisma.telemetryLog.findFirst === 'function') {
           duplicate = await prisma.telemetryLog.findFirst({
             where: {
               gatewayId,
@@ -741,7 +827,7 @@ async function handleTelemetryBatch(gatewayId, payload) {
             total_received: records.length,
             inserted_count: insertedCount,
             deduplicated_count: deduplicatedCount,
-            raw: typeof payload === 'string' ? payload : data
+            rejected_count: rejectedCount
           }),
           occurredAt: firstRecordedAt
         }
@@ -790,7 +876,8 @@ async function handleEvents(gatewayId, payload) {
 
 async function handleGatewayStatus(gatewayId, payload) {
   try {
-    const status = payload.trim() === 'online' ? 'online' : 'offline';
+    const text = Buffer.isBuffer(payload) ? payload.toString() : String(payload);
+    const status = text.trim() === 'online' ? 'online' : 'offline';
     await prisma.gateway.updateMany({
       where: { id: gatewayId },
       data: {
@@ -798,7 +885,10 @@ async function handleGatewayStatus(gatewayId, payload) {
         lastSeen: status === 'online' ? new Date() : undefined
       }
     });
-  } catch (err) { }
+    await notifyAlerts('onGatewayStatus', gatewayId, status);
+  } catch (err) {
+    console.error('[MQTT] Failed to process gateway status:', err && err.message);
+  }
 }
 
 async function handleGatewayAnnounce(gatewayId, payload) {
@@ -895,6 +985,9 @@ async function handleGatewayFactoryReset(gatewayId, payload) {
       await db.automationRule.deleteMany({ where: { gatewayId } });
       await db.schedule.deleteMany({ where: { gatewayId } });
       await db.device.deleteMany({ where: { gatewayId } });
+      if (db.gatewayMember && typeof db.gatewayMember.deleteMany === 'function') {
+        await db.gatewayMember.deleteMany({ where: { gatewayId } });
+      }
       await db.gateway.update({
         where: { id: gatewayId },
         data: { userId: null, status: 'unclaimed', claimCode: null, claimExpiresAt: null, lastSeen: now }
@@ -1260,6 +1353,7 @@ module.exports = {
   isGatewayOnline,
   handleTelemetry,
   handleTelemetryBatch,
+  handleGatewayStatus,
   handleCommandAck,
   handleDeviceAction,
   handleEvents,
@@ -1268,5 +1362,6 @@ module.exports = {
   handleRulesSyncFromGateway,
   handleGatewayAnnounce,
   publishGatewayUnclaim,
+  clearRetainedConfig,
   isValidImei
 };

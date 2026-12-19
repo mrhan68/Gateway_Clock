@@ -11,6 +11,8 @@ import {
   XMarkIcon,
 } from '@heroicons/react/24/outline'
 import ConfirmDialog from '../components/ConfirmDialog'
+import useGatewayRole from '../components/useGatewayRole'
+import ReadOnlyBadge from '../components/ReadOnlyBadge'
 import Toast from '../components/Toast'
 import { getActiveGateway, rulesAPI, devicesAPI } from '../api/client'
 
@@ -45,6 +47,7 @@ const formatProtectionSummary = (conditionType, threshold, hysteresis, unit) => 
 }
 
 function Rules() {
+  const { isViewer } = useGatewayRole()
   const gatewayId = getActiveGateway()
   const [rules, setRules] = useState([])
   const [devices, setDevices] = useState([])
@@ -255,13 +258,14 @@ function Rules() {
           >
             <ArrowPathIcon className={`w-4 h-4 ${loading ? 'animate-spin text-emerald-400' : ''}`} />
           </button>
-          <button
+          {isViewer && <ReadOnlyBadge />}
+          {!isViewer && <button
             onClick={openAdd}
             className="inline-flex items-center gap-2 px-3.5 py-2 bg-emerald-500 hover:bg-emerald-400 text-dark-950 font-semibold text-xs rounded-lg transition-colors shadow-[0_0_15px_rgba(52,211,153,0.25)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
           >
             <PlusIcon className="w-4 h-4 stroke-[2.5]" />
             <span>Thêm quy tắc</span>
-          </button>
+          </button>}
         </div>
       </div>
 
@@ -281,13 +285,13 @@ function Rules() {
           <p className="text-xs text-zinc-400 mt-1 max-w-sm mx-auto">
             Tạo quy tắc để tự động bật quạt khi nhiệt độ phòng quá cao hoặc ngắt thiết bị khi độ ẩm vượt ngưỡng.
           </p>
-          <button
+          {!isViewer && <button
             onClick={openAdd}
             className="mt-4 inline-flex items-center gap-2 px-3.5 py-2 bg-emerald-500 hover:bg-emerald-400 text-dark-950 font-semibold text-xs rounded-lg transition-colors shadow-sm"
           >
             <PlusIcon className="w-4 h-4 stroke-[2.5]" />
             <span>Tạo quy tắc đầu tiên</span>
-          </button>
+          </button>}
         </div>
       ) : (
         <div className="space-y-3.5">
@@ -387,6 +391,7 @@ function Rules() {
                     <button
                       type="button"
                       onClick={() => handleToggleRule(rule, !rule.enabled)}
+                      disabled={isViewer}
                       aria-label="Kích hoạt/vô hiệu hóa quy tắc"
                       className={`relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 ${
                         rule.enabled ? 'bg-emerald-500' : 'bg-zinc-700'
@@ -403,22 +408,22 @@ function Rules() {
                   <div className="h-4 w-px bg-zinc-800 mx-1" />
 
                   {/* Edit button */}
-                  <button
+                  {!isViewer && <button
                     onClick={() => openEdit(rule)}
                     className="p-1.5 text-zinc-400 hover:text-zinc-200 bg-zinc-800/60 hover:bg-zinc-800 border border-zinc-750 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
                     title="Chỉnh sửa quy tắc"
                   >
                     <PencilSquareIcon className="w-4 h-4" />
-                  </button>
+                  </button>}
 
                   {/* Delete button */}
-                  <button
+                  {!isViewer && <button
                     onClick={() => setDeleteRule(rule)}
                     className="p-1.5 text-rose-400 hover:text-rose-300 bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/20 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
                     title="Xóa quy tắc"
                   >
                     <TrashIcon className="w-4 h-4" />
-                  </button>
+                  </button>}
                 </div>
               </div>
             )

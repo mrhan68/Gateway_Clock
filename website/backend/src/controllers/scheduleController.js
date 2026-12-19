@@ -183,8 +183,8 @@ async function updateSchedule(req, res, next) {
     res.json({ id: schedule.id, message: 'Schedule updated successfully' });
   } catch (err) {
     if (err.code === 'P2025') {
-      throw createError('SCHEDULE_NOT_FOUND',
-        `Schedule with id '${req.params.id}' not found`);
+      return next(createError('SCHEDULE_NOT_FOUND',
+        `Schedule with id '${req.params.id}' not found`));
     }
     next(err);
   }
@@ -212,8 +212,8 @@ async function deleteSchedule(req, res, next) {
     res.status(204).send();
   } catch (err) {
     if (err.code === 'P2025') {
-      throw createError('SCHEDULE_NOT_FOUND',
-        `Schedule with id '${req.params.id}' not found`);
+      return next(createError('SCHEDULE_NOT_FOUND',
+        `Schedule with id '${req.params.id}' not found`));
     }
     next(err);
   }
@@ -252,8 +252,8 @@ async function toggleSchedule(req, res, next) {
     });
   } catch (err) {
     if (err.code === 'P2025') {
-      throw createError('SCHEDULE_NOT_FOUND',
-        `Schedule with id '${req.params.id}' not found`);
+      return next(createError('SCHEDULE_NOT_FOUND',
+        `Schedule with id '${req.params.id}' not found`));
     }
     next(err);
   }

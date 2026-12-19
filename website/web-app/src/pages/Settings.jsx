@@ -12,6 +12,10 @@ import {
 } from '@heroicons/react/24/outline'
 import StatusBadge from '../components/StatusBadge'
 import Toast from '../components/Toast'
+import SharingPanel from '../components/SharingPanel'
+import DeleteAccountCard from '../components/DeleteAccountCard'
+import ReadOnlyBadge from '../components/ReadOnlyBadge'
+import useGatewayRole from '../components/useGatewayRole'
 import { getActiveGateway, setActiveGateway, gatewaysAPI } from '../api/client'
 
 const COMMON_TIMEZONES = [
@@ -26,6 +30,7 @@ const COMMON_TIMEZONES = [
 
 function Settings() {
   const gatewayId = getActiveGateway()
+  const { isViewer, isOwner } = useGatewayRole()
   const [gateway, setGateway] = useState(null)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
@@ -163,6 +168,7 @@ function Settings() {
           />
         )}
         {renderBackendCard()}
+        <DeleteAccountCard />
         <div className="max-w-md mx-auto text-center py-12">
           <div className="w-12 h-12 rounded-xl bg-zinc-900 border border-zinc-800 text-zinc-400 flex items-center justify-center mx-auto mb-4">
             <Cog6ToothIcon className="w-6 h-6" />
@@ -195,6 +201,7 @@ function Settings() {
             <span className="text-xs font-mono px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-300 border border-zinc-700">
               Gateway ID: {gatewayId}
             </span>
+            {isViewer && <ReadOnlyBadge />}
           </div>
           <p className="text-xs text-zinc-400 mt-1">
             Quản lý tên hiển thị, múi giờ RTC, thông số phần cứng ESP32-S3 và chuẩn bị cập nhật OTA.
@@ -295,6 +302,7 @@ function Settings() {
             </h3>
 
             <form onSubmit={handleSave} className="space-y-4">
+              <fieldset disabled={isViewer} className="space-y-4 disabled:opacity-60">
               <div>
                 <label className="block text-xs font-medium text-zinc-300 mb-1.5">
                   Tên hiển thị Gateway *
@@ -358,7 +366,7 @@ function Settings() {
                 </p>
               </div>
 
-              <div className="pt-2">
+              {!isViewer && <div className="pt-2">
                 <button
                   type="submit"
                   disabled={saving}
@@ -376,7 +384,8 @@ function Settings() {
                     </>
                   )}
                 </button>
-              </div>
+              </div>}
+            </fieldset>
             </form>
           </div>
 
@@ -437,8 +446,10 @@ function Settings() {
             </div>
           </div>
 
+          {isOwner && <SharingPanel gatewayId={gatewayId} onNotify={setNotification} />}
+
           {/* Danger Zone / Ownership */}
-          <div className="bg-dark-900 border border-rose-500/30 rounded-xl p-6 shadow-sm">
+          {!isViewer && <div className="bg-dark-900 border border-rose-500/30 rounded-xl p-6 shadow-sm">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div className="flex items-start gap-3">
                 <div className="p-2 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-400 flex-shrink-0">
@@ -462,7 +473,9 @@ function Settings() {
                 {unclaiming ? 'Unclaiming…' : 'Unclaim Gateway'}
               </button>
             </div>
-          </div>
+          </div>}
+
+          <DeleteAccountCard />
         </div>
       )}
     </div>

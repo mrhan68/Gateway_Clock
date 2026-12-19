@@ -1,3 +1,4 @@
+# Local stack: postgres + backend + web. Copy .env.example to .env and fill the required values.
 services:
   postgres:
     image: postgres:16-alpine
@@ -6,16 +7,17 @@ services:
     environment:
       POSTGRES_DB: smartclock
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
-    ports:
-      - "5432:5432"
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required (see .env.example)}
+    # Not published to the host. Uncomment to debug (loopback only):
+    # ports:
+    #   - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d smartclock"]
       interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
 
   backend:
     build:
@@ -26,11 +28,20 @@ services:
     environment:
       NODE_ENV: production
       PORT: 3000
-      MQTT_PORT: 1883
-      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:-postgres}@postgres:5432/smartclock?schema=public
-    ports:
-      - "3000:3000"
-      - "1883:1883"
+      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required (see .env.example)}@postgres:5432/smartclock?schema=public
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required (see .env.example)}
+      JWT_ISSUER: ${JWT_ISSUER:-smartclock-backend}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-smartclock-web}
+      ALLOWED_ORIGIN: ${ALLOWED_ORIGIN:-http://localhost:8080}
+      EVENT_RETENTION_DAYS: ${EVENT_RETENTION_DAYS:-90}
+      ALERT_OFFLINE_MINUTES: ${ALERT_OFFLINE_MINUTES:-5}
+      MQTT_URI: ${MQTT_URI:-}
+      MQTT_USER: ${MQTT_USER:-}
+      MQTT_PASS: ${MQTT_PASS:-}
+    # Schema step: creates the tables on a clean database, never drops data (no data-loss flags).
+    command: ["sh", "-c", "npx prisma db push && npm start"]
+    expose:
+      - "3000"
     depends_on:
       postgres:
         condition: service_healthy
@@ -38,13 +49,15 @@ services:
       test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:3000/health"]
       interval: 10s
       timeout: 5s
-      retries: 3
-      start_period: 15s
+      retries: 6
+      start_period: 40s
 
   frontend:
     build:
       context: ./website/web-app
       dockerfile: Dockerfile
+      args:
+        VITE_API_URL: ${VITE_API_URL:-http://localhost:8080}
     container_name: smartclock-frontend
     restart: unless-stopped
     ports:

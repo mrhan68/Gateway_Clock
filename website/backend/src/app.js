@@ -18,6 +18,8 @@ const config = require('./config');
 const { errorHandler } = require('./middleware/errorHandler');
 const mqttBroker = require('./mqtt/broker');
 const telemetryRetention = require('./jobs/telemetryRetention');
+const eventLogRetention = require('./jobs/eventLogRetention');
+const alertService = require('./services/alerts');
 
 // ─── Routes ───
 const gatewayRoutes = require('./routes/gateways');
@@ -26,27 +28,21 @@ const scheduleRoutes = require('./routes/schedules');
 const ruleRoutes = require('./routes/rules');
 const eventRoutes = require('./routes/events');
 const telemetryRoutes = require('./routes/telemetry');
+const memberRoutes = require('./routes/members');
+const alertRoutes = require('./routes/alerts');
+const accountRoutes = require('./routes/account');
+const auditRoutes = require('./routes/audit');
 
 const app = express();
 app.set('trust proxy', 1); // Render single-hop reverse proxy (required by express-rate-limit for X-Forwarded-For)
 
 // ─── Middleware ───
-const allowedOriginEnv = process.env.ALLOWED_ORIGIN;
-let corsOrigin = true; // Mặc định: phản chiếu request origin (hỗ trợ GitHub Pages https://mrhan68.github.io và Localhost)
-
-if (allowedOriginEnv && allowedOriginEnv !== '*') {
-  const allowedList = allowedOriginEnv.split(',').map(s => s.trim());
-  corsOrigin = (origin, callback) => {
-    if (!origin || allowedList.includes(origin) || origin.endsWith('.github.io') || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
-      callback(null, true);
-    } else {
-      callback(null, false);
-    }
-  };
+// CORS: exact configured origins only (see config.isOriginAllowed); no suffix matching, never reflect-any.
+if (config.isProduction() && config.configuredOrigins().length === 0) {
+  console.warn('[CORS] ALLOWED_ORIGIN is unset/empty/* in production: no cross-origin caller is allowed');
 }
-
 app.use(cors({
-  origin: corsOrigin,
+  origin: (origin, callback) => callback(null, !origin || config.isOriginAllowed(origin)),
   credentials: true
 }));
 app.use(express.json({ limit: '10mb' }));
@@ -85,6 +81,11 @@ app.use('/api/v1/gateways', authenticate, scheduleRoutes);
 app.use('/api/v1/gateways', authenticate, ruleRoutes);
 app.use('/api/v1/gateways', authenticate, eventRoutes);
 app.use('/api/v1/gateways', authenticate, telemetryRoutes);
+app.use('/api/v1/gateways/:gateway_id', authenticate, memberRoutes);
+app.use('/api/v1/gateways/:gateway_id', authenticate, alertRoutes.gatewayRouter || alertRoutes);
+app.use('/api/v1/alerts', authenticate, alertRoutes);
+app.use('/api/v1/account', authenticate, accountRoutes);
+app.use('/api/v1/audit-log', authenticate, auditRoutes);
 
 // ─── Error handler (must be last) ───
 app.use(errorHandler);
@@ -112,10 +113,15 @@ async function startServer() {
 
     // FSD BE-13: telemetry retention
     telemetryRetention.startTelemetryRetention();
+    if (config.nodeEnv !== 'test') {
+      eventLogRetention.startEventRetentionJob();
+      alertService.startAlertMonitor();
+    }
 
     // Graceful shutdown
     process.on('SIGTERM', async () => {
       console.log('[SERVER] SIGTERM received, shutting down...');
+      alertService.stopAlertMonitor();
       await mqttBroker.stopBroker();
       await prisma.$disconnect();
       server.close(() => process.exit(0));
@@ -123,6 +129,7 @@ async function startServer() {
 
     process.on('SIGINT', async () => {
       console.log('[SERVER] SIGINT received, shutting down...');
+      alertService.stopAlertMonitor();
       await mqttBroker.stopBroker();
       await prisma.$disconnect();
       server.close(() => process.exit(0));

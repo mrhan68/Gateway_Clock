@@ -1,4 +1,4 @@
-const jwt = require('jsonwebtoken');
+const { verifyAccessToken } = require('../services/tokens');
 
 /**
  * FSD §5 BE-05 — authentication is closed by default.
@@ -35,7 +35,7 @@ function authenticate(req, res, next) {
   }
 
   try {
-    req.user = jwt.verify(token, secret);
+    req.user = verifyAccessToken(token, secret);
     return next();
   } catch (err) {
     return res.status(401).json({ error: 'Invalid token' });

@@ -6,7 +6,7 @@ services:
     region: singapore
     plan: free
     buildCommand: npm ci && npx prisma generate
-    startCommand: npx prisma db push --accept-data-loss && npm start
+    startCommand: npx prisma db push && npm start
     healthCheckPath: /health
     envVars:
       - key: NODE_ENV
@@ -31,3 +31,13 @@ services:
       # FSD BE-13: TelemetryLog retention in days
       - key: TELEMETRY_RETENTION_DAYS
         value: "30"
+      - key: ALLOWED_ORIGIN
+        value: https://mrhan68.github.io
+      - key: JWT_ISSUER
+        value: smartclock-backend
+      - key: JWT_AUDIENCE
+        value: smartclock-web
+      - key: EVENT_RETENTION_DAYS
+        value: "90"
+      - key: ALERT_OFFLINE_MINUTES
+        value: "5"

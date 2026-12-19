@@ -13,16 +13,51 @@ export const getBaseURL = () => {
 const api = axios.create({
   baseURL: getBaseURL(),
   timeout: 10000,
+  withCredentials: true,
   headers: {
     'Content-Type': 'application/json',
   },
 })
 
+// --- Session state (memory only: never persisted to web storage) ---
+let accessToken = null
+let currentUser = null
+let refreshPromise = null
+
+const setSession = (token, user) => {
+  accessToken = token || null
+  currentUser = user || null
+}
+const clearSession = () => setSession(null, null)
+
+// Single-flight refresh: concurrent callers share one POST /auth/refresh.
+// Uses a bare axios call so the interceptors below cannot recurse.
+export const refreshSession = () => {
+  if (!refreshPromise) {
+    refreshPromise = axios
+      .post(`${getBaseURL()}/auth/refresh`, null, { withCredentials: true, timeout: 10000 })
+      .then((res) => {
+        if (!res.data?.access_token) throw new Error('No access token')
+        setSession(res.data.access_token, res.data.user || currentUser)
+        return res.data.access_token
+      })
+      .catch((err) => {
+        clearSession()
+        if (err && typeof err === 'object') err.refreshFailed = true
+        throw err
+      })
+      .finally(() => {
+        refreshPromise = null
+      })
+  }
+  return refreshPromise
+}
+
 // --- Gateway selection ---
 // In this simple MVP, one gateway is active. In a multi-user app,
 // this would be stored in auth context.
 const storedGw = localStorage.getItem('activeGateway')
-let activeGateway = storedGw !== null ? storedGw : (localStorage.getItem('authToken') ? '' : 'gw_smartclock_01')
+let activeGateway = storedGw !== null ? storedGw : ''
 
 export const setActiveGateway = (id) => {
   activeGateway = id || ''
@@ -38,37 +73,57 @@ api.interceptors.request.use((config) => {
   if (customBase) {
     config.baseURL = customBase
   }
-  const token = localStorage.getItem('authToken')
-  if (token) {
-    config.headers.Authorization = `Bearer ${token}`
+  config.withCredentials = true
+  if (accessToken) {
+    config.headers.Authorization = `Bearer ${accessToken}`
   }
   return config
 })
 
 // --- Response interceptor ---
 // Normalize error responses to FSD §8.9 format and redirect to login on 401
+const isAuthUrl = (url) => /\/auth\/(login|register|refresh|logout)/.test(url || '')
+
+const normalizeError = (error) => {
+  if (error.response) {
+    const { data } = error.response
+    const errMsg = data?.error?.message || data?.error || error.message || 'Unknown error'
+    const errCode = data?.error?.code || 'API_ERROR'
+    return { message: errMsg, code: errCode, status: error.response.status }
+  }
+  if (error.request) {
+    return { message: 'Không thể kết nối đến máy chủ — Backend có thể đang tắt hoặc mất mạng', code: 'NETWORK_ERROR', status: 0 }
+  }
+  return { message: error.message, code: 'UNKNOWN', status: 0 }
+}
+
+const goToLogin = () => {
+  if (!window.location.hash.includes('/login')) {
+    window.location.hash = '#/login'
+  }
+}
+
 api.interceptors.response.use(
   (response) => response,
-  (error) => {
-    if (error.response) {
-      if (error.response.status === 401) {
-        const isAuthEndpoint = error.config?.url?.includes('/auth/login') || error.config?.url?.includes('/auth/register')
-        if (!isAuthEndpoint) {
-          localStorage.removeItem('authToken')
-          localStorage.removeItem('authUser')
-          if (!window.location.hash.includes('/login')) {
-            window.location.hash = '#/login'
-          }
+  async (error) => {
+    const config = error.config
+    if (error.response?.status === 401 && config && !config._retried && !isAuthUrl(config.url)) {
+      config._retried = true
+      try {
+        const token = await refreshSession()
+        config.headers.Authorization = `Bearer ${token}`
+        return await api.request(config)
+      } catch (retryErr) {
+        // Raw axios error = refresh failed; normalized object = retried request failed.
+        const refreshFailed = Boolean(retryErr?.refreshFailed || retryErr?.isAxiosError)
+        if (refreshFailed || retryErr?.status === 401) {
+          clearSession()
+          goToLogin()
         }
+        return Promise.reject(refreshFailed ? normalizeError(error) : retryErr)
       }
-      const { data } = error.response
-      const errMsg = data?.error?.message || data?.error || error.message || 'Unknown error'
-      const errCode = data?.error?.code || 'API_ERROR'
-      return Promise.reject({ message: errMsg, code: errCode, status: error.response.status })
-    } else if (error.request) {
-      return Promise.reject({ message: 'Không thể kết nối đến máy chủ — Backend có thể đang tắt hoặc mất mạng', code: 'NETWORK_ERROR', status: 0 })
     }
-    return Promise.reject({ message: error.message, code: 'UNKNOWN', status: 0 })
+    return Promise.reject(normalizeError(error))
   },
 )
 
@@ -136,43 +191,39 @@ export const healthCheck = () => api.get('/health')
 export const authAPI = {
   login: async (username, password) => {
     const res = await api.post('/auth/login', { username, password })
-    if (res.data?.access_token) {
-      localStorage.setItem('authToken', res.data.access_token)
-      if (res.data.user) {
-        localStorage.setItem('authUser', JSON.stringify(res.data.user))
-      }
-    }
+    setSession(res.data?.access_token, res.data?.user)
     return res.data
   },
-  register: async (username, password, email) => {
-    const res = await api.post('/auth/register', { username, password, email })
-    if (res.data?.access_token) {
-      localStorage.setItem('authToken', res.data.access_token)
-      if (res.data.user) {
-        localStorage.setItem('authUser', JSON.stringify(res.data.user))
-      }
-    }
+  register: async (username, password, email, consent) => {
+    const res = await api.post('/auth/register', { username, password, email, consent: consent === true })
+    setSession(res.data?.access_token, res.data?.user)
     return res.data
   },
   me: async () => {
     const res = await api.get('/auth/me')
     return res.data
   },
-  logout: () => {
-    localStorage.removeItem('authToken')
-    localStorage.removeItem('authUser')
-  },
-  isAuthenticated: () => {
-    return Boolean(localStorage.getItem('authToken'))
-  },
-  getUser: () => {
+  // Silent session restore from the httpOnly refresh cookie. Resolves true/false.
+  restore: async () => {
+    if (accessToken) return true
     try {
-      const u = localStorage.getItem('authUser')
-      return u ? JSON.parse(u) : null
+      await refreshSession()
+      return true
     } catch {
-      return null
+      return false
     }
   },
+  logout: async () => {
+    try {
+      await api.post('/auth/logout')
+    } catch {
+      // Clear local state even if the server call fails.
+    } finally {
+      clearSession()
+    }
+  },
+  isAuthenticated: () => Boolean(accessToken),
+  getUser: () => currentUser,
 }
 
 export default api

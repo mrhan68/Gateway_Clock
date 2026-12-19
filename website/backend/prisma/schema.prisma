@@ -8,12 +8,16 @@ datasource db {
 }
 
 model User {
-  id           Int       @id @default(autoincrement())
-  username     String    @unique @db.VarChar(64)
-  email        String?   @unique @db.VarChar(128)
-  passwordHash String    @db.VarChar(256)
-  createdAt    DateTime  @default(now()) @db.Timestamp(6)
-  gateways     Gateway[]
+  id            Int             @id @default(autoincrement())
+  username      String          @unique @db.VarChar(64)
+  email         String?         @unique @db.VarChar(128)
+  passwordHash  String          @db.VarChar(256)
+  createdAt     DateTime        @default(now()) @db.Timestamp(6)
+  consentAt     DateTime?       @db.Timestamp(6)
+  gateways      Gateway[]
+  refreshTokens RefreshToken[]
+  memberships   GatewayMember[]
+  alerts        Alert[]
 }
 
 model Gateway {
@@ -36,6 +40,9 @@ model Gateway {
   user            User?            @relation(fields: [userId], references: [id])
   schedules       Schedule[]
   telemetryLogs   TelemetryLog[]
+  members         GatewayMember[]
+  alertRules      AlertRule[]
+  alerts          Alert[]
 
   @@index([userId])
   @@index([status])
@@ -131,6 +138,92 @@ model TelemetryLog {
   @@index([deviceId])
   @@index([gatewayId])
   @@index([recordedAt])
+  @@index([gatewayId, deviceId, recordedAt])
+  @@index([gatewayId, deviceId, unit, recordedAt])
+}
+
+model RefreshToken {
+  id        Int       @id @default(autoincrement())
+  userId    Int
+  tokenHash String    @unique @db.VarChar(64)
+  familyId  String    @db.VarChar(64)
+  expiresAt DateTime  @db.Timestamp(6)
+  revokedAt DateTime? @db.Timestamp(6)
+  createdAt DateTime  @default(now()) @db.Timestamp(6)
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([familyId])
+}
+
+model GatewayMember {
+  id        Int      @id @default(autoincrement())
+  gatewayId String
+  userId    Int
+  role      String   @default("viewer") @db.VarChar(16)
+  createdAt DateTime @default(now()) @db.Timestamp(6)
+  gateway   Gateway  @relation(fields: [gatewayId], references: [id], onDelete: Cascade)
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([gatewayId, userId])
+  @@index([userId])
+}
+
+model AlertRule {
+  id          Int      @id @default(autoincrement())
+  gatewayId   String
+  deviceId    String   @db.VarChar(32)
+  metric      String   @db.VarChar(16)
+  condition   String   @db.VarChar(4)
+  threshold   Float
+  hysteresis  Float    @default(0.5)
+  closeDelayS Int      @default(60)
+  severity    String   @default("warning") @db.VarChar(16)
+  enabled     Boolean  @default(true)
+  createdAt   DateTime @default(now()) @db.Timestamp(6)
+  gateway     Gateway  @relation(fields: [gatewayId], references: [id], onDelete: Cascade)
+  alerts      Alert[]
+
+  @@index([gatewayId])
+}
+
+model Alert {
+  id          Int        @id @default(autoincrement())
+  type        String     @db.VarChar(24)
+  severity    String     @default("warning") @db.VarChar(16)
+  status      String     @default("open") @db.VarChar(8)
+  gatewayId   String?
+  deviceId    String?    @db.VarChar(32)
+  userId      Int?
+  alertRuleId Int?
+  value       Float?
+  message     String
+  openedAt    DateTime   @db.Timestamp(6)
+  closedAt    DateTime?  @db.Timestamp(6)
+  normalSince DateTime?  @db.Timestamp(6)
+  gateway     Gateway?   @relation(fields: [gatewayId], references: [id], onDelete: Cascade)
+  user        User?      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  alertRule   AlertRule? @relation(fields: [alertRuleId], references: [id], onDelete: SetNull)
+
+  @@index([gatewayId, status])
+  @@index([userId, type, status])
+  @@index([alertRuleId])
+}
+
+model AuditLog {
+  id        Int      @id @default(autoincrement())
+  createdAt DateTime @default(now()) @db.Timestamp(6)
+  userId    Int?
+  username  String?  @db.VarChar(64)
+  ip        String?  @db.VarChar(64)
+  action    String   @db.VarChar(48)
+  result    String   @db.VarChar(8)
+  gatewayId String?  @db.VarChar(32)
+  detail    String?
+
+  @@index([userId, createdAt])
+  @@index([gatewayId, createdAt])
+  @@index([action, userId, createdAt])
 }
 
 enum GatewayStatus {

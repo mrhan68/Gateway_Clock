@@ -31,7 +31,7 @@ const model = () => ({
 });
 const mockPrisma = {
   gateway: model(), device: model(), schedule: model(), automationRule: model(),
-  eventLog: model(), telemetryLog: model(),
+  eventLog: model(), telemetryLog: model(), gatewayMember: model(),
   $connect: jest.fn(), $disconnect: jest.fn(),
   $transaction: jest.fn(async (fn) => fn(mockPrisma))
 };
@@ -50,7 +50,7 @@ const retention = require('../src/jobs/telemetryRetention');
 
 const OWNER = { id: 10, username: 'alice' };
 const OTHER = { id: 20, username: 'bob' };
-const tokenFor = (u) => jwt.sign(u, SECRET, { expiresIn: '1h' });
+const tokenFor = (u) => jwt.sign(u, SECRET, { expiresIn: '1h', issuer: 'smartclock-backend', audience: 'smartclock-web' });
 const GW = 'gw_alice_01';
 const GATEWAY_ROW = { id: GW, userId: OWNER.id, name: 'Alice GW', status: 'online', timezone: 'ICT-7' };
 

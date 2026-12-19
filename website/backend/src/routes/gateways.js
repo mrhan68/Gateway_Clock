@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { requireGatewayOwner } = require('../middleware/gatewayOwner');
+const { requireGatewayOwner, auditWrites } = require('../middleware/gatewayOwner');
 
 // FSD BE-06: owner check before any handler that takes :gateway_id
 router.param('gateway_id', requireGatewayOwner);
@@ -64,12 +64,12 @@ router.post('/claim', claimLimiter, [
 ], gatewayController.claimGateway);
 
 // POST /gateways/{gateway_id}/unclaim — Owner unclaims gateway
-router.post('/:gateway_id/unclaim', gatewayController.unclaimGateway);
+router.post('/:gateway_id/unclaim', auditWrites('gateway.unclaim', () => 'unclaim'), gatewayController.unclaimGateway);
 
 // GET /gateways/{gateway_id}
 router.get('/:gateway_id', gatewayController.getGateway);
 
 // PUT /gateways/{gateway_id}
-router.put('/:gateway_id', gatewayController.updateGateway);
+router.put('/:gateway_id', auditWrites('gateway.update', (req) => `fields=${Object.keys(req.body || {}).slice(0, 8).join(',')}`), gatewayController.updateGateway);
 
 module.exports = router;

@@ -279,8 +279,8 @@ async function deleteDevice(req, res, next) {
     res.status(204).send();
   } catch (err) {
     if (err.code === 'P2025') {
-      throw createError('DEVICE_NOT_FOUND',
-        `Device '${device_id}' not found in gateway '${gateway_id}'`);
+      return next(createError('DEVICE_NOT_FOUND',
+        `Device '${device_id}' not found in gateway '${gateway_id}'`));
     }
     next(err);
   }

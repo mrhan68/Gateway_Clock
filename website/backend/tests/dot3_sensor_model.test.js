@@ -23,7 +23,7 @@ const model = () => ({
 });
 const mockPrisma = {
   gateway: model(), device: model(), schedule: model(), automationRule: model(),
-  eventLog: model(), telemetryLog: model(),
+  eventLog: model(), telemetryLog: model(), gatewayMember: model(),
   $connect: jest.fn(), $disconnect: jest.fn(),
   $transaction: jest.fn(async (fn) => fn(mockPrisma))
 };
@@ -39,7 +39,7 @@ const broker = require('../src/mqtt/broker');
 
 const OWNER = { id: 10, username: 'alice' };
 const OTHER = { id: 20, username: 'bob' };
-const auth = (u = OWNER) => ({ Authorization: `Bearer ${jwt.sign(u, SECRET, { expiresIn: '1h' })}` });
+const auth = (u = OWNER) => ({ Authorization: `Bearer ${jwt.sign(u, SECRET, { expiresIn: '1h', issuer: 'smartclock-backend', audience: 'smartclock-web' })}` });
 const GW = 'gw_a';
 const GW2 = 'gw_b';
 const GATEWAY_ROW = { id: GW, userId: OWNER.id, status: 'online', timezone: 'ICT-7' };
@@ -92,8 +92,8 @@ describe('Dot 3 sensor model', () => {
 
     test('batch telemetry from an unknown device_id creates no Device', async () => {
       await broker.handleTelemetryBatch(GW, JSON.stringify([
-        { device_id: 'ghost_02', temperature: 20, ts: 1765600000 },
-        { device_id: 'ghost_03', humidity: 55, ts: 1765600001 }
+        { device_id: 'ghost_02', temperature: 20, ts: (Math.floor(Date.now() / 1000) - 86400) },
+        { device_id: 'ghost_03', humidity: 55, ts: (Math.floor(Date.now() / 1000) - 86400) + 1 }
       ]));
       expect(mockPrisma.device.create).not.toHaveBeenCalled();
       expect(mockPrisma.device.update).not.toHaveBeenCalled();
@@ -102,7 +102,7 @@ describe('Dot 3 sensor model', () => {
 
     test('batch telemetry from a known device updates it', async () => {
       mockPrisma.device.findFirst.mockResolvedValue({ id: 7, deviceId: 'sensor_temp_01', lastSeen: null });
-      await broker.handleTelemetryBatch(GW, JSON.stringify([{ device_id: 'sensor_temp_01', temperature: 22, ts: 1765600000 }]));
+      await broker.handleTelemetryBatch(GW, JSON.stringify([{ device_id: 'sensor_temp_01', temperature: 22, ts: (Math.floor(Date.now() / 1000) - 86400) }]));
       expect(mockPrisma.device.update).toHaveBeenCalledTimes(1);
       expect(mockPrisma.device.create).not.toHaveBeenCalled();
     });

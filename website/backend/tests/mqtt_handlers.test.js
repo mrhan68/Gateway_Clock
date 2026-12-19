@@ -830,7 +830,7 @@ describe('Master Plan: Telemetry Batch Backfill, Hysteresis, Timezone & BLE Sync
   });
 
   test('handleTelemetryBatch inserts real TelemetryLog rows (°C and %) with original ts and deduplicates repeats', async () => {
-    const ts = 1731500000;
+    const ts = (Math.floor(Date.now() / 1000) - 86400);
     const expectedDate = new Date(ts * 1000);
     mockPrisma.device.findFirst.mockResolvedValue({
       id: 42,
@@ -898,8 +898,8 @@ describe('Master Plan: Telemetry Batch Backfill, Hysteresis, Timezone & BLE Sync
   });
 
   test('handleTelemetryBatch supports legacy val and records array without overwriting newer device state', async () => {
-    const olderTs = 1731500000;
-    const newerTs = 1731500500;
+    const olderTs = (Math.floor(Date.now() / 1000) - 86400);
+    const newerTs = (Math.floor(Date.now() / 1000) - 86400) + 500;
     mockPrisma.device.findFirst.mockResolvedValue({
       id: 43,
       deviceId: 'sensor_hum_01',

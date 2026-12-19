@@ -3,6 +3,7 @@
  */
 const prisma = require('../config/prisma');
 const { createError } = require('../middleware/errorHandler');
+const { validateBatch } = require('../validation/telemetry');
 
 /**
  * GET /gateways/{gateway_id}/devices/{device_id}/telemetry
@@ -64,9 +65,26 @@ async function getTelemetry(req, res, next) {
 async function backfillTelemetry(req, res, next) {
   try {
     const { gateway_id } = req.params;
-    const records = Array.isArray(req.body)
-      ? req.body
-      : (req.body.records || req.body.batch || []);
+    const body = req.body;
+    let records;
+    if (Array.isArray(body)) records = body;
+    else if (body && typeof body === 'object' && Array.isArray(body.records)) records = body.records;
+    else if (body && typeof body === 'object' && Array.isArray(body.batch)) records = body.batch;
+    else throw createError('VALIDATION_ERROR', 'Body must be {records:[...]} or an array of records');
+
+    const result = validateBatch(records, { now: new Date() });
+    if (result.tooLarge) {
+      return res.status(413).json({
+        error: { code: 'PAYLOAD_TOO_LARGE', message: result.error, status: 413 }
+      });
+    }
+    if (!result.ok) {
+      const first = result.errors[0];
+      const err = createError('VALIDATION_ERROR',
+        `Invalid record at index ${first.index}: ${first.error} (${result.errors.length} invalid, nothing stored)`);
+      err.details = result.errors.slice(0, 20);
+      throw err;
+    }
 
     // Verify gateway exists
     const gateway = await prisma.gateway.findUnique({
@@ -77,36 +95,32 @@ async function backfillTelemetry(req, res, next) {
       throw createError('GATEWAY_NOT_FOUND', `Gateway '${gateway_id}' not found`);
     }
 
+    // Dedup key (gatewayId, deviceId, unit, recordedAt): inside the batch and against the DB.
+    const seen = new Set();
     let insertedCount = 0;
-    for (const rec of records) {
-      if (!rec.device_id && !rec.deviceId) continue;
-      const devId = rec.device_id || rec.deviceId;
-      const val = rec.value !== undefined ? rec.value : 0;
-      const recordedAt = rec.timestamp
-        ? new Date(rec.timestamp * 1000)
-        : (rec.recorded_at ? new Date(rec.recorded_at) : new Date());
-
-      // Deduplication: check if already recorded
+    for (const rec of result.records) {
+      const key = `${rec.deviceId}\u0000${rec.unit}\u0000${rec.recordedAt.getTime()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
       const existing = await prisma.telemetryLog.findFirst({
         where: {
           gatewayId: gateway_id,
-          deviceId: devId,
-          recordedAt
+          deviceId: rec.deviceId,
+          unit: rec.unit,
+          recordedAt: rec.recordedAt
         }
       });
-
-      if (!existing) {
-        await prisma.telemetryLog.create({
-          data: {
-            gatewayId: gateway_id,
-            deviceId: devId,
-            value: typeof val === 'number' ? val : parseFloat(val),
-            unit: rec.unit || null,
-            recordedAt
-          }
-        });
-        insertedCount++;
-      }
+      if (existing) continue;
+      await prisma.telemetryLog.create({
+        data: {
+          gatewayId: gateway_id,
+          deviceId: rec.deviceId,
+          value: rec.value,
+          unit: rec.unit,
+          recordedAt: rec.recordedAt
+        }
+      });
+      insertedCount++;
     }
 
     res.status(200).json({

@@ -1,0 +1,196 @@
+/**
+ * Alert evaluation (GOAL-056, GOAL-057). Web-only: alerts are rows in the Alert table.
+ *   - threshold alerts from live telemetry (hysteresis + close delay)
+ *   - gateway_offline / sensor_offline alerts (LWT status + periodic check)
+ * Every entry point is safe to call from the MQTT handlers: callers wrap in try/catch,
+ * and errors thrown here only mean "alert not updated".
+ */
+const prisma = require('../config/prisma');
+
+const MONITOR_INTERVAL_MS = 60 * 1000;
+let monitorTimer = null;
+
+function offlineLimitMs() {
+  const minutes = Number(process.env.ALERT_OFFLINE_MINUTES);
+  return (Number.isFinite(minutes) && minutes > 0 ? minutes : 5) * 60 * 1000;
+}
+
+const toDate = (v) => (v instanceof Date ? v : new Date(v == null ? Date.now() : v));
+const ts = (v) => (v == null ? null : toDate(v).getTime());
+
+async function closeAlerts(where, now) {
+  await prisma.alert.updateMany({
+    where: { ...where, status: 'open' },
+    data: { status: 'closed', closedAt: now }
+  });
+}
+
+async function openAlertOnce(where, data, now) {
+  const existing = await prisma.alert.findFirst({ where: { ...where, status: 'open' } });
+  if (existing) return existing;
+  return prisma.alert.create({
+    data: { ...where, ...data, status: 'open', openedAt: now, closedAt: null, normalSince: null }
+  });
+}
+
+// ─── threshold alerts ───
+
+function isCrossing(rule, value) {
+  return rule.condition === 'gt' ? value > rule.threshold : value < rule.threshold;
+}
+
+function isNormal(rule, value) {
+  const h = Number(rule.hysteresis) || 0;
+  return rule.condition === 'gt' ? value < rule.threshold - h : value > rule.threshold + h;
+}
+
+async function evaluateRule(rule, value, now) {
+  const open = await prisma.alert.findFirst({ where: { alertRuleId: rule.id, status: 'open' } });
+  if (!open) {
+    if (!isCrossing(rule, value)) return;
+    const cmp = rule.condition === 'gt' ? '>' : '<';
+    await prisma.alert.create({
+      data: {
+        type: 'threshold',
+        severity: rule.severity || 'warning',
+        status: 'open',
+        gatewayId: rule.gatewayId,
+        deviceId: rule.deviceId,
+        alertRuleId: rule.id,
+        value,
+        message: `${rule.deviceId} ${rule.metric} ${value} ${cmp} ${rule.threshold}`,
+        openedAt: now,
+        closedAt: null,
+        normalSince: null
+      }
+    });
+    return;
+  }
+  if (!isNormal(rule, value)) {
+    // still (or again) not normal: the close delay restarts
+    if (open.normalSince != null) {
+      await prisma.alert.update({ where: { id: open.id }, data: { normalSince: null } });
+    }
+    return;
+  }
+  const since = open.normalSince != null ? ts(open.normalSince) : now.getTime();
+  const delayMs = (Number(rule.closeDelayS) || 0) * 1000;
+  if (now.getTime() - since >= delayMs) {
+    await prisma.alert.update({
+      where: { id: open.id },
+      data: { status: 'closed', closedAt: now, normalSince: new Date(since) }
+    });
+  } else if (open.normalSince == null) {
+    await prisma.alert.update({ where: { id: open.id }, data: { normalSince: now } });
+  }
+}
+
+/** Live reading. Closes offline alerts of the sensor/gateway, then evaluates threshold rules. */
+async function onTelemetry({ gatewayId, deviceId, metric, value, now } = {}) {
+  if (!gatewayId || !deviceId) return;
+  const at = toDate(now);
+  await closeAlerts({ type: 'sensor_offline', gatewayId, deviceId }, at);
+  await closeAlerts({ type: 'gateway_offline', gatewayId }, at);
+  if (typeof value !== 'number' || !Number.isFinite(value)) return;
+
+  const rules = await prisma.alertRule.findMany({ where: { gatewayId, deviceId, metric } });
+  for (const rule of rules || []) {
+    if (rule.enabled === false) continue;
+    if (rule.gatewayId !== gatewayId || rule.deviceId !== deviceId || rule.metric !== metric) continue;
+    await evaluateRule(rule, value, at);
+  }
+}
+
+// ─── offline alerts ───
+
+async function claimedGateway(gatewayId) {
+  const gw = await prisma.gateway.findUnique({ where: { id: gatewayId } });
+  return gw && gw.userId != null ? gw : null;
+}
+
+async function openGatewayOffline(gw, now) {
+  await openAlertOnce(
+    { type: 'gateway_offline', gatewayId: gw.id },
+    { severity: 'warning', deviceId: null, value: null, message: `Gateway '${gw.name || gw.id}' is offline` },
+    now
+  );
+}
+
+/** LWT / status message: 'offline' opens the gateway alert at once, 'online' closes it. */
+async function onGatewayStatus(gatewayId, status) {
+  if (!gatewayId) return;
+  const s = String(status == null ? '' : status).trim();
+  const now = new Date();
+  if (s === 'online') {
+    await closeAlerts({ type: 'gateway_offline', gatewayId }, now);
+    return;
+  }
+  const gw = await claimedGateway(gatewayId);
+  if (!gw) return;
+  await openGatewayOffline(gw, now);
+}
+
+async function checkOfflineAlerts({ now } = {}) {
+  const at = toDate(now);
+  const cutoff = at.getTime() - offlineLimitMs();
+  const gateways = ((await prisma.gateway.findMany({ where: {} })) || []).filter((g) => g.userId != null);
+  if (gateways.length === 0) return;
+  const open = ((await prisma.alert.findMany({ where: { status: 'open' } })) || []);
+  const hasOpen = (type, gatewayId, deviceId) =>
+    open.some((a) => a.status === 'open' && a.type === type && a.gatewayId === gatewayId &&
+      (deviceId === undefined || a.deviceId === deviceId));
+
+  const healthy = new Set();
+  for (const gw of gateways) {
+    const lastSeen = ts(gw.lastSeen);
+    const stale = lastSeen != null && lastSeen < cutoff;
+    if (gw.status === 'offline' || stale) {
+      if (!hasOpen('gateway_offline', gw.id)) {
+        await openGatewayOffline(gw, at);
+        open.push({ type: 'gateway_offline', gatewayId: gw.id, status: 'open', deviceId: null });
+      }
+    } else if (lastSeen != null) {
+      healthy.add(gw.id);
+    }
+  }
+  if (healthy.size === 0) return;
+
+  const devices = (await prisma.device.findMany({ where: { deviceType: 'sensor' } })) || [];
+  for (const dev of devices) {
+    if (dev.deviceType !== 'sensor' || !healthy.has(dev.gatewayId)) continue;
+    const lastSeen = ts(dev.lastSeen);
+    if (lastSeen == null || lastSeen >= cutoff) continue;
+    if (hasOpen('sensor_offline', dev.gatewayId, dev.deviceId)) continue;
+    await prisma.alert.create({
+      data: {
+        type: 'sensor_offline',
+        severity: 'warning',
+        status: 'open',
+        gatewayId: dev.gatewayId,
+        deviceId: dev.deviceId,
+        value: null,
+        message: `Sensor '${dev.deviceId}' has sent no data for more than ${Math.round(offlineLimitMs() / 60000)} min`,
+        openedAt: at,
+        closedAt: null,
+        normalSince: null
+      }
+    });
+    open.push({ type: 'sensor_offline', gatewayId: dev.gatewayId, deviceId: dev.deviceId, status: 'open' });
+  }
+}
+
+function startAlertMonitor() {
+  if (monitorTimer) return;
+  monitorTimer = setInterval(() => {
+    checkOfflineAlerts({ now: new Date() }).catch((err) =>
+      console.error('[alerts] offline check failed:', err && err.message));
+  }, MONITOR_INTERVAL_MS);
+  if (monitorTimer.unref) monitorTimer.unref();
+}
+
+function stopAlertMonitor() {
+  if (monitorTimer) clearInterval(monitorTimer);
+  monitorTimer = null;
+}
+
+module.exports = { onTelemetry, onGatewayStatus, checkOfflineAlerts, startAlertMonitor, stopAlertMonitor };

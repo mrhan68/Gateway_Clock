@@ -238,8 +238,8 @@ async function updateRule(req, res, next) {
     });
   } catch (err) {
     if (err.code === 'P2025') {
-      throw createError('RULE_NOT_FOUND',
-        `Rule with id '${req.params.id}' not found`);
+      return next(createError('RULE_NOT_FOUND',
+        `Rule with id '${req.params.id}' not found`));
     }
     next(err);
   }
@@ -267,8 +267,8 @@ async function deleteRule(req, res, next) {
     res.status(204).send();
   } catch (err) {
     if (err.code === 'P2025') {
-      throw createError('RULE_NOT_FOUND',
-        `Rule with id '${req.params.id}' not found`);
+      return next(createError('RULE_NOT_FOUND',
+        `Rule with id '${req.params.id}' not found`));
     }
     next(err);
   }

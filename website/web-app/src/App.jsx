@@ -9,6 +9,7 @@ import Schedules from './pages/Schedules'
 import Rules from './pages/Rules'
 import Events from './pages/Events'
 import Settings from './pages/Settings'
+import Alerts from './pages/Alerts'
 
 function App() {
   return (
@@ -25,6 +26,7 @@ function App() {
                 <Route path="/devices" element={<Devices />} />
                 <Route path="/schedules" element={<Schedules />} />
                 <Route path="/rules" element={<Rules />} />
+                <Route path="/alerts" element={<Alerts />} />
                 <Route path="/events" element={<Events />} />
                 <Route path="/settings" element={<Settings />} />
                 <Route path="*" element={<Navigate to="/dashboard" replace />} />

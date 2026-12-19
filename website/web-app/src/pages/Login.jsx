@@ -1,7 +1,6 @@
 import React, { useState } from 'react'
 import { useNavigate, useLocation } from 'react-router-dom'
 import {
-  LockClosedIcon,
   UserIcon,
   KeyIcon,
   EnvelopeIcon,
@@ -10,7 +9,7 @@ import {
   Cog6ToothIcon,
   ShieldCheckIcon,
 } from '@heroicons/react/24/outline'
-import { authAPI, getBaseURL } from '../api/client'
+import { authAPI } from '../api/client'
 import Toast from '../components/Toast'
 
 export default function Login() {
@@ -29,6 +28,7 @@ export default function Login() {
     username: '',
     password: '',
     email: '',
+    consent: false,
   })
 
   const handleSaveBackendUrl = (e) => {
@@ -40,7 +40,7 @@ export default function Login() {
   }
 
   const handleChange = (e) => {
-    setForm({ ...form, [e.target.name]: e.target.value })
+    setForm({ ...form, [e.target.name]: e.target.type === 'checkbox' ? e.target.checked : e.target.value })
   }
 
   const handleSubmit = async (e) => {
@@ -50,7 +50,7 @@ export default function Login() {
 
     try {
       if (isRegister) {
-        await authAPI.register(form.username, form.password, form.email)
+        await authAPI.register(form.username, form.password, form.email, form.consent)
         setNotification({ type: 'success', message: 'Tạo tài khoản thành công! Đang chuyển hướng...' })
       } else {
         await authAPI.login(form.username, form.password)
@@ -204,6 +204,20 @@ export default function Login() {
                 </p>
               )}
             </div>
+
+            {isRegister && (
+              <label className="flex items-start gap-2 text-[11px] text-zinc-400">
+                <input
+                  type="checkbox"
+                  name="consent"
+                  required
+                  checked={form.consent}
+                  onChange={handleChange}
+                  className="mt-0.5 accent-emerald-500"
+                />
+                <span>Tôi đồng ý với chính sách quyền riêng tư và việc xử lý dữ liệu cá nhân của tôi.</span>
+              </label>
+            )}
 
             {/* Submit Action */}
             <button

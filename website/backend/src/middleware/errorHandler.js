@@ -57,6 +57,18 @@ function errorHandler(err, req, res, next) {
     });
   }
 
+  // body-parser errors (malformed JSON, payload too large, bad charset): client errors, not 500
+  if (err && err.type && Number.isInteger(err.status) && err.status >= 400 && err.status < 500) {
+    const code = err.status === 413 ? 'PAYLOAD_TOO_LARGE' : 'VALIDATION_ERROR';
+    return res.status(err.status).json({
+      error: {
+        code,
+        message: err.type === 'entity.parse.failed' ? 'Malformed JSON body' : 'Invalid request body',
+        status: err.status
+      }
+    });
+  }
+
   // Prisma / DB errors
   if (err.code === 'P2002') {
     return res.status(409).json({
@@ -96,7 +108,7 @@ function errorHandler(err, req, res, next) {
   res.status(500).json({
     error: {
       code: 'INTERNAL_ERROR',
-      message: err.message || 'Something went wrong',
+      message: 'Something went wrong',
       status: 500
     }
   });

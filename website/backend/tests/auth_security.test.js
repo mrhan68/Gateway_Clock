@@ -71,7 +71,7 @@ describe('Authentication & Security Unit Tests', () => {
     test('allows request and populates req.user when valid Bearer token provided', () => {
       process.env.REQUIRE_AUTH = 'true';
       const payload = { id: 1, username: 'admin' };
-      const validToken = jwt.sign(payload, secret, { expiresIn: '1h' });
+      const validToken = jwt.sign(payload, secret, { expiresIn: '1h', issuer: 'smartclock-backend', audience: 'smartclock-web' });
 
       const req = { headers: { authorization: `Bearer ${validToken}` } };
       const res = { status: jest.fn().mockReturnThis(), json: jest.fn() };

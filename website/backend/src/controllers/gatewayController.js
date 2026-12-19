@@ -35,7 +35,11 @@ async function getGateway(req, res, next) {
     }
 
     const { _count, claimCode: _cc, claimExpiresAt: _ce, ...gatewayData } = gateway;
-    res.json({ ...gatewayData, deviceCount: _count ? (_count.devices ?? 0) : 0 });
+    res.json({
+      ...gatewayData,
+      role: req.gatewayRole || 'owner',
+      deviceCount: _count ? (_count.devices ?? 0) : 0
+    });
   } catch (err) {
     next(err);
   }
@@ -132,22 +136,42 @@ async function createGateway(req, res, next) {
 async function listGateways(req, res, next) {
   try {
     const where = req.user?.id ? { userId: req.user.id } : {};
-    const gateways = await prisma.gateway.findMany({
-      where,
-      orderBy: { createdAt: 'desc' },
-      select: {
-        id: true,
-        name: true,
-        imei: true,
-        macAddress: true,
-        status: true,
-        lastSeen: true,
-        firmwareVersion: true,
-        timezone: true,
-        createdAt: true
+    const select = {
+      id: true,
+      name: true,
+      imei: true,
+      macAddress: true,
+      status: true,
+      lastSeen: true,
+      firmwareVersion: true,
+      timezone: true,
+      createdAt: true
+    };
+    const owned = await prisma.gateway.findMany({ where, orderBy: { createdAt: 'desc' }, select });
+    const result = owned.map((g) => ({ ...g, role: 'owner' }));
+
+    if (req.user?.id) {
+      let memberships = [];
+      try {
+        if (prisma.gatewayMember && typeof prisma.gatewayMember.findMany === 'function') {
+          memberships = (await prisma.gatewayMember.findMany({ where: { userId: req.user.id } })) || [];
+        }
+      } catch (err) {
+        console.error('[gateways] membership lookup failed:', err && err.message);
+        memberships = [];
       }
-    });
-    res.json(gateways);
+      const ownedIds = new Set(owned.map((g) => g.id));
+      const sharedIds = memberships.map((m) => m.gatewayId).filter((id) => !ownedIds.has(id));
+      if (sharedIds.length) {
+        const shared = await prisma.gateway.findMany({
+          where: { id: { in: sharedIds } },
+          orderBy: { createdAt: 'desc' },
+          select
+        });
+        for (const g of shared) result.push({ ...g, role: 'viewer' });
+      }
+    }
+    res.json(result);
   } catch (err) {
     next(err);
   }
@@ -248,6 +272,10 @@ async function unclaimGateway(req, res, next) {
         claimExpiresAt: null
       }
     });
+
+    if (prisma.gatewayMember && typeof prisma.gatewayMember.deleteMany === 'function') {
+      await prisma.gatewayMember.deleteMany({ where: { gatewayId: gateway_id } });
+    }
 
     if (typeof broker.publishGatewayUnclaim === 'function') {
       broker.publishGatewayUnclaim(gateway_id).catch((err) => {

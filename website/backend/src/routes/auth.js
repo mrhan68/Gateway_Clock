@@ -1,9 +1,11 @@
 const express = require('express');
-const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const prisma = require('../config/prisma');
 const { getJwtSecret } = require('../middleware/auth');
 const { createError } = require('../middleware/errorHandler');
+const tokens = require('../services/tokens');
+const { recordAudit } = require('../services/audit');
+const config = require('../config');
 const router = express.Router();
 
 function verifyPassword(stored, provided) {
@@ -45,6 +47,30 @@ function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
 }
 
+/** Issues the access token + cookies; a refresh-token failure must not block the login itself. */
+async function startSession(res, user, secret) {
+  const accessToken = tokens.signAccessToken(user, secret);
+  tokens.setAccessCookie(res, accessToken);
+  try {
+    tokens.setRefreshCookie(res, await tokens.issueRefreshToken(user.id));
+  } catch (err) {
+    console.error('[auth] refresh token not issued:', err && err.message);
+  }
+  return accessToken;
+}
+
+function publicUser(user) {
+  return { id: user.id, username: user.username, email: user.email || null };
+}
+
+function requireAllowedOrigin(req, _res, next) {
+  const origin = req.headers.origin;
+  if (origin !== undefined && !config.isOriginAllowed(origin)) {
+    return next(createError('FORBIDDEN', 'Origin not allowed'));
+  }
+  return next();
+}
+
 const rateLimit = require('express-rate-limit');
 
 // Rate limiting for auth routes: max 20 attempts per 15 minutes per IP
@@ -69,6 +95,7 @@ router.post('/login', authLimiter, async (req, res, next) => {
   try {
     const user = await prisma.user.findUnique({ where: { username } });
     if (!user || !verifyPassword(user.passwordHash, password)) {
+      await recordAudit({ req, userId: user ? user.id : null, username, action: 'auth.login', result: 'failure' });
       return res.status(401).json({ error: 'Tên đăng nhập hoặc mật khẩu không chính xác' });
     }
 
@@ -77,20 +104,9 @@ router.post('/login', authLimiter, async (req, res, next) => {
       console.error('[FATAL SECURITY ERROR] JWT_SECRET is not configured');
       return res.status(500).json({ error: 'Server misconfiguration: JWT_SECRET environment variable is missing' });
     }
-    const token = jwt.sign(
-      { id: user.id, username: user.username },
-      secretToUse,
-      { expiresIn: process.env.JWT_EXPIRES_IN || '24h' }
-    );
-    res.cookie('token', token, { httpOnly: true, sameSite: 'strict', maxAge: 24 * 60 * 60 * 1000 });
-    return res.json({
-      access_token: token,
-      user: {
-        id: user.id,
-        username: user.username,
-        email: user.email || null
-      }
-    });
+    const token = await startSession(res, user, secretToUse);
+    await recordAudit({ req, userId: user.id, username: user.username, action: 'auth.login', result: 'success' });
+    return res.json({ access_token: token, user: publicUser(user) });
   } catch (err) {
     console.error('[auth/login] failed:', err);
     return next(createError('INTERNAL_ERROR'));
@@ -102,7 +118,10 @@ router.post('/register', authLimiter, async (req, res, next) => {
   if (!isPlainObject(body) || typeof body.username !== 'string' || typeof body.password !== 'string') {
     return res.status(400).json({ error: 'Yêu cầu tên đăng nhập và mật khẩu' });
   }
-  const { username, password, email } = body;
+  const { username, password, email, consent } = body;
+  if (consent !== undefined && consent !== true) {
+    return res.status(400).json({ error: 'Cần đồng ý chính sách quyền riêng tư (consent phải là true)' });
+  }
   if (email !== undefined && email !== null && typeof email !== 'string') {
     return res.status(400).json({ error: 'Email không hợp lệ' });
   }
@@ -127,7 +146,8 @@ router.post('/register', authLimiter, async (req, res, next) => {
       data: {
         username: username.trim(),
         email: email ? email.trim() : null,
-        passwordHash
+        passwordHash,
+        ...(consent === true ? { consentAt: new Date() } : {})
       }
     });
 
@@ -135,20 +155,9 @@ router.post('/register', authLimiter, async (req, res, next) => {
     if (!jwtSecret) {
       return res.status(500).json({ error: 'Server misconfiguration: JWT_SECRET environment variable is missing' });
     }
-    const token = jwt.sign(
-      { id: user.id, username: user.username },
-      jwtSecret,
-      { expiresIn: process.env.JWT_EXPIRES_IN || '24h' }
-    );
-    res.cookie('token', token, { httpOnly: true, sameSite: 'strict', maxAge: 24 * 60 * 60 * 1000 });
-    return res.status(201).json({
-      access_token: token,
-      user: {
-        id: user.id,
-        username: user.username,
-        email: user.email || null
-      }
-    });
+    const token = await startSession(res, user, jwtSecret);
+    await recordAudit({ req, userId: user.id, username: user.username, action: 'auth.register', result: 'success' });
+    return res.status(201).json({ access_token: token, user: publicUser(user) });
   } catch (err) {
     if (err && err.code === 'P2002') {
       // Unique constraint: a concurrent registration took the username between the check and the insert
@@ -171,7 +180,7 @@ router.get('/me', async (req, res, next) => {
   }
   let decoded;
   try {
-    decoded = jwt.verify(token, jwtSecret);
+    decoded = tokens.verifyAccessToken(token, jwtSecret);
   } catch {
     return res.status(401).json({ error: 'Token không hợp lệ hoặc đã hết hạn' });
   }
@@ -190,6 +199,47 @@ router.get('/me', async (req, res, next) => {
     return res.json({ user });
   } catch (err) {
     console.error('[auth/me] failed:', err);
+    return next(createError('INTERNAL_ERROR'));
+  }
+});
+
+router.post('/refresh', requireAllowedOrigin, async (req, res, next) => {
+  try {
+    const result = await tokens.rotateRefreshToken(req.cookies && req.cookies[tokens.REFRESH_COOKIE]);
+    if (!result.ok) {
+      tokens.clearRefreshCookie(res);
+      return res.status(401).json({ error: 'Phiên đăng nhập không hợp lệ hoặc đã hết hạn' });
+    }
+    const secret = getJwtSecret();
+    if (!secret) {
+      return res.status(500).json({ error: 'Server misconfiguration: JWT_SECRET environment variable is missing' });
+    }
+    const user = await prisma.user.findUnique({ where: { id: result.userId } });
+    if (!user) {
+      tokens.clearRefreshCookie(res);
+      return res.status(401).json({ error: 'Không tìm thấy người dùng' });
+    }
+    const accessToken = tokens.signAccessToken(user, secret);
+    tokens.setAccessCookie(res, accessToken);
+    tokens.setRefreshCookie(res, result.token);
+    return res.json({ access_token: accessToken, user: publicUser(user) });
+  } catch (err) {
+    console.error('[auth/refresh] failed:', err);
+    return next(createError('INTERNAL_ERROR'));
+  }
+});
+
+router.post('/logout', requireAllowedOrigin, async (req, res, next) => {
+  try {
+    const userId = await tokens.revokeRefreshToken(req.cookies && req.cookies[tokens.REFRESH_COOKIE]);
+    tokens.clearRefreshCookie(res);
+    res.clearCookie('token');
+    if (userId != null) {
+      await recordAudit({ req, userId, action: 'auth.logout', result: 'success' });
+    }
+    return res.status(204).end();
+  } catch (err) {
+    console.error('[auth/logout] failed:', err);
     return next(createError('INTERNAL_ERROR'));
   }
 });

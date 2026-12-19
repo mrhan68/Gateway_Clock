@@ -11,6 +11,8 @@ import {
   InformationCircleIcon,
 } from '@heroicons/react/24/outline'
 import StatusBadge from '../components/StatusBadge'
+import useGatewayRole from '../components/useGatewayRole'
+import ReadOnlyBadge from '../components/ReadOnlyBadge'
 import TelemetryChart from '../components/TelemetryChart'
 import {
   getActiveGateway,
@@ -36,6 +38,7 @@ const RELAY_ALIAS_MAP = {
 
 function Dashboard() {
   const gatewayId = getActiveGateway()
+  const { isViewer } = useGatewayRole()
   const [gateway, setGateway] = useState(null)
   const [devices, setDevices] = useState([])
   const [events, setEvents] = useState([])
@@ -236,6 +239,7 @@ function Dashboard() {
                 })}
               </div>
             </div>
+            {isViewer && <ReadOnlyBadge />}
             <button
               onClick={loadData}
               disabled={refreshing}
@@ -323,7 +327,8 @@ function Dashboard() {
                   </span>
                   <button
                     onClick={() => handleToggleRelay(relay.id, relay.target)}
-                    disabled={isPending}
+                    disabled={isPending || isViewer}
+                    title={isViewer ? 'Chỉ xem: không thể điều khiển' : undefined}
                     className={`px-3 py-1 rounded-md text-xs font-semibold transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 ${
                       isOn
                         ? 'bg-rose-500/20 text-rose-300 hover:bg-rose-500/30 border border-rose-500/40'

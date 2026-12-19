@@ -92,7 +92,7 @@ describe('DB failures answer generic 500 and the process keeps serving', () => {
   });
 
   test('GET /auth/me with valid token', async () => {
-    const token = jwt.sign({ id: 1, username: 'alice' }, SECRET, { expiresIn: '1h' });
+    const token = jwt.sign({ id: 1, username: 'alice' }, SECRET, { expiresIn: '1h', issuer: 'smartclock-backend', audience: 'smartclock-web' });
     mockUser.findUnique.mockRejectedValueOnce(dbError());
     const res = await request(app).get('/auth/me').set('Authorization', `Bearer ${token}`);
     expectInternal(res);
@@ -116,7 +116,7 @@ describe('GET /auth/me stays 401 for bad tokens', () => {
   });
 
   test('expired token', async () => {
-    const token = jwt.sign({ id: 1, username: 'a' }, SECRET, { expiresIn: -10 });
+    const token = jwt.sign({ id: 1, username: 'a' }, SECRET, { expiresIn: -10, issuer: 'smartclock-backend', audience: 'smartclock-web' });
     const res = await request(app).get('/auth/me').set('Authorization', `Bearer ${token}`);
     expect(res.status).toBe(401);
     expect(mockUser.findUnique).not.toHaveBeenCalled();
@@ -130,14 +130,14 @@ describe('GET /auth/me stays 401 for bad tokens', () => {
   });
 
   test('valid token but user does not exist', async () => {
-    const token = jwt.sign({ id: 99, username: 'ghost' }, SECRET, { expiresIn: '1h' });
+    const token = jwt.sign({ id: 99, username: 'ghost' }, SECRET, { expiresIn: '1h', issuer: 'smartclock-backend', audience: 'smartclock-web' });
     mockUser.findUnique.mockResolvedValueOnce(null);
     const res = await request(app).get('/auth/me').set('Authorization', `Bearer ${token}`);
     expect(res.status).toBe(401);
   });
 
   test('validly signed token without a user id', async () => {
-    const token = jwt.sign({ username: 'noid' }, SECRET, { expiresIn: '1h' });
+    const token = jwt.sign({ username: 'noid' }, SECRET, { expiresIn: '1h', issuer: 'smartclock-backend', audience: 'smartclock-web' });
     const res = await request(app).get('/auth/me').set('Authorization', `Bearer ${token}`);
     expect(res.status).toBe(401);
     expect(mockUser.findUnique).not.toHaveBeenCalled();
