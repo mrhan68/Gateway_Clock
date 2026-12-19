@@ -68,7 +68,7 @@ static void test_peek_does_not_advance_sd04(void)
     fclose(f);
 }
 
-static void test_commit_advances_and_empty_truncates_sd03(void)
+static void test_commit_advances_and_empty_keeps_size_sd03(void)
 {
     FILE *f = fresh_file();
     sync_queue_header_t h;
@@ -85,7 +85,7 @@ static void test_commit_advances_and_empty_truncates_sd03(void)
     TEST_ASSERT_EQUAL_INT(0, h.unacked_count);
     TEST_ASSERT_EQUAL_INT(24, h.read_offset);
     TEST_ASSERT_EQUAL_INT(24, h.write_offset);
-    TEST_ASSERT_EQUAL_INT(24, file_size(f));            // file shrunk
+    TEST_ASSERT_EQUAL_INT(24 + 2 * 172, file_size(f)); // file size unchanged after drain
     TEST_ASSERT_EQUAL_INT(2, h.total_records);          // lifetime counter kept
     fclose(f);
 }
@@ -140,6 +140,71 @@ static void test_corrupt_header_resets(void)
     TEST_ASSERT(sync_queue_load_header(f, &h2));
     TEST_ASSERT_EQUAL_INT(0, h2.unacked_count);
     TEST_ASSERT_EQUAL_INT(24, h2.write_offset);
+    TEST_ASSERT_EQUAL_INT(24 + 172, file_size(f));      // reset in place, never truncated
+    fclose(f);
+}
+
+static void test_extend_step_bounded_and_idempotent(void)
+{
+    FILE *f = fresh_file();
+    sync_queue_header_t h;
+    sync_queue_load_header(f, &h);
+    push(f, &h, 1);
+    long before = file_size(f);
+    TEST_ASSERT_EQUAL_INT(0, sync_queue_extend_step(f, 100));
+    TEST_ASSERT_EQUAL_INT(before + 100, file_size(f));
+    int guard = 0, r = 0;
+    while ((r = sync_queue_extend_step(f, 100)) == 0 && guard++ < 100) {}
+    TEST_ASSERT_EQUAL_INT(1, r);
+    TEST_ASSERT_EQUAL_INT(SYNC_QUEUE_FILE_SIZE, file_size(f));
+    TEST_ASSERT_EQUAL_INT(1, sync_queue_extend_step(f, 100));   // idempotent
+    TEST_ASSERT_EQUAL_INT(SYNC_QUEUE_FILE_SIZE, file_size(f));
+    fclose(f);
+}
+
+static void test_extend_step_errors(void)
+{
+    FILE *f = fresh_file();
+    TEST_ASSERT_EQUAL_INT(-1, sync_queue_extend_step(NULL, 10));
+    TEST_ASSERT_EQUAL_INT(-1, sync_queue_extend_step(f, 0));
+    fclose(f);
+    FILE *ro = fopen(s_path, "rb");          // write on a read-only stream fails
+    TEST_ASSERT(ro != NULL);
+    TEST_ASSERT_EQUAL_INT(-1, sync_queue_extend_step(ro, 10));
+    fclose(ro);
+}
+
+static void test_migration_keeps_pending_and_size_stable(void)
+{
+    FILE *f = fresh_file();
+    sync_queue_header_t h;
+    sync_queue_load_header(f, &h);
+    push(f, &h, 1); push(f, &h, 2); push(f, &h, 3);
+    while (sync_queue_extend_step(f, 64) == 0) {}
+    TEST_ASSERT_EQUAL_INT(SYNC_QUEUE_FILE_SIZE, file_size(f));
+    sync_queue_header_t h2;
+    TEST_ASSERT(sync_queue_load_header(f, &h2));      // load never changes the size
+    TEST_ASSERT_EQUAL_INT(3, h2.unacked_count);
+    TEST_ASSERT_EQUAL_INT(SYNC_QUEUE_FILE_SIZE, file_size(f));
+    sync_queue_record_t out[5];
+    uint32_t used = 0;
+    TEST_ASSERT_EQUAL_INT(3, sync_queue_peek(f, &h2, out, 5, &used));
+    TEST_ASSERT(strcmp(out[2].payload, "{\"n\":3}") == 0);
+    push(f, &h2, 4);                                  // append / commit / drain keep the size
+    TEST_ASSERT_EQUAL_INT(SYNC_QUEUE_FILE_SIZE, file_size(f));
+    TEST_ASSERT(sync_queue_commit(f, &h2, 1));
+    TEST_ASSERT_EQUAL_INT(SYNC_QUEUE_FILE_SIZE, file_size(f));
+    TEST_ASSERT(sync_queue_commit(f, &h2, 3));
+    TEST_ASSERT_EQUAL_INT(0, h2.unacked_count);
+    TEST_ASSERT_EQUAL_INT(h2.read_offset, h2.write_offset);
+    TEST_ASSERT_EQUAL_INT(SYNC_QUEUE_FILE_SIZE, file_size(f));
+    // corrupt header on a full-size file: reset in place
+    fseek(f, 4, SEEK_SET);
+    fputc(0x7F, f);
+    fflush(f);
+    TEST_ASSERT(sync_queue_load_header(f, &h2));
+    TEST_ASSERT_EQUAL_INT(0, h2.unacked_count);
+    TEST_ASSERT_EQUAL_INT(SYNC_QUEUE_FILE_SIZE, file_size(f));
     fclose(f);
 }
 
@@ -147,9 +212,12 @@ void run_sync_queue_tests(void)
 {
     RUN_TEST(test_new_file_gets_header);
     RUN_TEST(test_peek_does_not_advance_sd04);
-    RUN_TEST(test_commit_advances_and_empty_truncates_sd03);
+    RUN_TEST(test_commit_advances_and_empty_keeps_size_sd03);
     RUN_TEST(test_cap_drops_oldest_and_counts_sd02);
     RUN_TEST(test_corrupt_record_skipped_but_consumed);
     RUN_TEST(test_corrupt_header_resets);
+    RUN_TEST(test_extend_step_bounded_and_idempotent);
+    RUN_TEST(test_extend_step_errors);
+    RUN_TEST(test_migration_keeps_pending_and_size_stable);
     unlink(s_path);
 }

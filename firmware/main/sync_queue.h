@@ -6,7 +6,8 @@
  * (test/host/test_sync_queue.c).
  *  - SD-02: at most SYNC_QUEUE_MAX_RECORDS unacked records; when full the oldest is dropped
  *           and counted (sync_queue_take_dropped()).
- *  - SD-03: when the queue becomes empty, the file is truncated back to the header.
+ *  - SD-03: when the queue becomes empty the header marks it empty; the file is never truncated
+ *           (preallocated to SYNC_QUEUE_FILE_SIZE, grown by sync_queue_extend_step()).
  *  - SD-04: sync_queue_peek() reads a batch WITHOUT moving read_offset; sync_queue_commit()
  *           moves it only after the broker acknowledged the batch.
  *  - SD-06: record data is fsync'ed before the header that points at it is written.
@@ -38,6 +39,8 @@ extern "C" {
 #ifndef SYNC_QUEUE_MAX_RECORDS
 #define SYNC_QUEUE_MAX_RECORDS   50000u // SD-02: ~8.6 MB
 #endif
+
+#define SYNC_QUEUE_FILE_SIZE     (24u + SYNC_QUEUE_MAX_RECORDS * 172u)
 
 /**
  * @brief Cấu trúc Header nhị phân Store-and-Forward Sync Queue (FSD §4.11.3, đúng 24 bytes)
@@ -84,8 +87,16 @@ bool sync_queue_append(FILE *f, sync_queue_header_t *hdr, sync_queue_record_t *r
 size_t sync_queue_peek(FILE *f, const sync_queue_header_t *hdr, sync_queue_record_t *out,
                        size_t max, uint32_t *consumed);
 
-/** SD-04/SD-03: drops `consumed` records from the head (after PUBACK); truncates when empty. */
+/** SD-04/SD-03: drops `consumed` records from the head (after PUBACK); empty → valid empty header, no truncation. */
 bool sync_queue_commit(FILE *f, sync_queue_header_t *hdr, uint32_t consumed);
+
+/**
+ * Grows f towards SYNC_QUEUE_FILE_SIZE by appending at most max_bytes of zeros at its end.
+ * @return 1 if the file is >= SYNC_QUEUE_FILE_SIZE afterwards (never shrinks a larger file),
+ *         0 if bytes were written and it is still smaller, -1 on NULL/max_bytes==0/I-O error.
+ * Existing bytes are untouched; data is fflush'ed; file position afterwards is unspecified.
+ */
+int sync_queue_extend_step(FILE *f, uint32_t max_bytes);
 
 /** SD-02: records dropped because the queue was full since the last call (and resets it). */
 uint32_t sync_queue_take_dropped(void);

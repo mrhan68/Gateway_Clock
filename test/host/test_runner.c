@@ -86,6 +86,9 @@ int main(int argc, char **argv) {
     printf("\n--- [Suite 13: SD queue guard recreate-once (GOAL-026)] ---\n");
     run_sd_queue_guard_tests();
 
+    printf("\n--- [Suite 14: SD CSV sync policy (GOAL-034)] ---\n");
+    run_sd_csv_sync_tests();
+
     printf("\n=====================================================\n");
     if (g_tests_failed == 0) {
         printf(" ALL TESTS PASSED (%d/%d tests successful)\n", g_tests_run, g_tests_run);

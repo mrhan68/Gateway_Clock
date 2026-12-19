@@ -84,7 +84,6 @@ bool sync_queue_load_header(FILE *f, sync_queue_header_t *hdr)
                  hdr->unacked_count <= SYNC_QUEUE_MAX_RECORDS;
     if (!valid) {
         reset_header(hdr, 0);
-        if (ftruncate(fileno(f), (off_t)RING_START) != 0) { /* keep going: header rewrite still resets */ }
         return write_header(f, hdr);
     }
     return true;
@@ -151,14 +150,32 @@ bool sync_queue_commit(FILE *f, sync_queue_header_t *hdr, uint32_t consumed)
     hdr->unacked_count -= consumed;
 
     if (hdr->unacked_count == 0) {
-        // SD-03: empty → shrink the file back to the header
+        // SD-03: empty → header marks it empty; the file keeps its allocated size
         reset_header(hdr, hdr->total_records);
-        if (!write_header(f, hdr)) return false;
-        fflush(f);
-        if (ftruncate(fileno(f), (off_t)RING_START) != 0) return false;
-        return true;
+        return write_header(f, hdr);
     }
     return write_header(f, hdr);
+}
+
+int sync_queue_extend_step(FILE *f, uint32_t max_bytes)
+{
+    if (!f || max_bytes == 0) return -1;
+    if (fseek(f, 0, SEEK_END) != 0) return -1;
+    long size = ftell(f);
+    if (size < 0) return -1;
+    if ((unsigned long)size >= SYNC_QUEUE_FILE_SIZE) return 1;
+
+    uint32_t todo = SYNC_QUEUE_FILE_SIZE - (uint32_t)size;
+    if (todo > max_bytes) todo = max_bytes;
+    uint32_t left = todo;
+    static const uint8_t zeros[512];
+    while (left > 0) {
+        size_t n = left < sizeof(zeros) ? left : sizeof(zeros);
+        if (fwrite(zeros, 1, n, f) != n) return -1;
+        left -= (uint32_t)n;
+    }
+    if (fflush(f) != 0) return -1;
+    return ((unsigned long)size + todo >= SYNC_QUEUE_FILE_SIZE) ? 1 : 0;
 }
 
 uint32_t sync_queue_take_dropped(void)

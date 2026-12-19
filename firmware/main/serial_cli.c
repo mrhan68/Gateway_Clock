@@ -885,6 +885,8 @@ static void handle_command(char *cmd_line)
             sync_queue_record_t *recs = (sync_queue_record_t *)malloc(sizeof(sync_queue_record_t) * Q_MAX);
             int nrec = 0, oerr = 0;
             bool mounted = false, opened = false, hdr_ok = false, more = false;
+            uint32_t fsize = 0;
+            bool fsize_ok = sd_logger_get_queue_file_size(&fsize);  // takes the SD lock itself
             if (recs && (mounted = sd_logger_card_lock())) {
                 errno = 0;
                 FILE *f = fopen(SD_SYNC_QUEUE_PATH, "rb");
@@ -893,12 +895,19 @@ static void handle_command(char *cmd_line)
                 } else {
                     opened = true;
                     hdr_ok = (fread(&hdr, 1, sizeof(hdr), f) == sizeof(hdr));
-                    while (hdr_ok && nrec < Q_MAX && fread(&recs[nrec], 1, sizeof(recs[0]), f) == sizeof(recs[0])) {
-                        nrec++;
-                    }
-                    if (hdr_ok && nrec == Q_MAX) {
-                        sync_queue_record_t extra;
-                        more = (fread(&extra, 1, sizeof(extra), f) == sizeof(extra));
+                    if (hdr_ok && hdr.read_offset >= sizeof(hdr)) {
+                        // pending records only: from read_offset, unacked_count of them, wrapping at the ring end
+                        uint32_t start = (hdr.read_offset - (uint32_t)sizeof(hdr)) / (uint32_t)sizeof(recs[0]);
+                        uint32_t want = hdr.unacked_count;
+                        if (want > SYNC_QUEUE_MAX_RECORDS) want = SYNC_QUEUE_MAX_RECORDS;
+                        for (uint32_t k = 0; k < want && start < SYNC_QUEUE_MAX_RECORDS; k++) {
+                            uint32_t idx = (start + k) % SYNC_QUEUE_MAX_RECORDS;
+                            long pos = (long)sizeof(hdr) + (long)idx * (long)sizeof(recs[0]);
+                            if (fseek(f, pos, SEEK_SET) != 0) break;
+                            if (nrec >= Q_MAX) { more = true; break; }
+                            if (fread(&recs[nrec], 1, sizeof(recs[0]), f) != sizeof(recs[0])) break;
+                            nrec++;
+                        }
                     }
                     fclose(f);
                 }
@@ -918,14 +927,18 @@ static void handle_command(char *cmd_line)
                 printf("Total Records   : %lu\n", (unsigned long)hdr.total_records);
                 printf("Unacked Count   : %lu\n", (unsigned long)hdr.unacked_count);
                 printf("Header CRC32    : 0x%08lX\n", (unsigned long)hdr.crc32);
+                printf("File Size       : %lu / %lu bytes%s\n", (unsigned long)fsize, (unsigned long)SYNC_QUEUE_FILE_SIZE,
+                       !fsize_ok ? " (UNKNOWN)" : (fsize == SYNC_QUEUE_FILE_SIZE) ? "" :
+                       (fsize < SYNC_QUEUE_FILE_SIZE) ? " (MISMATCH - preallocating)" : " (MISMATCH - larger than expected)");
 
-                printf("\n=== Records Stored in sync_queue.bin (172 Bytes each) ===\n");
+                printf("\n=== Pending records in sync_queue.bin (172 Bytes each) ===\n");
+                if (nrec == 0) printf("  No records pending.\n");
                 for (int i = 0; i < nrec; i++) {
                     printf("  [#%d] TS: %lu | Type: 0x%02X | Dev: '%s' | Payload: '%s' | CRC: 0x%08lX\n",
                            i, (unsigned long)recs[i].timestamp, recs[i].record_type, recs[i].device_id,
                            recs[i].payload, (unsigned long)recs[i].crc32);
                 }
-                if (more) printf("  [... more records not shown, first %d printed]\n", Q_MAX);
+                if (more) printf("  [... more pending records not shown, first %d printed]\n", Q_MAX);
                 printf("=================================================================\n\n");
             } else {
                 printf("Error: header of %s unreadable\n", SD_SYNC_QUEUE_PATH);

@@ -79,6 +79,12 @@ void sd_logger_trigger_backfill(void);
 bool sd_logger_get_sync_queue_stats(uint32_t *total_records, uint32_t *unacked_count);
 
 /**
+ * @brief Actual size in bytes of sync_queue.bin (stat under the SD lock).
+ * Returns false when the card is not mounted or the file does not exist (*out_bytes = 0).
+ */
+bool sd_logger_get_queue_file_size(uint32_t *out_bytes);
+
+/**
  * @brief CLI/diagnostic file access: take the SD mutex only if the card is mounted.
  * Returns false (mutex not held) when the card is not mounted. Keep the section short and
  * never print or block while holding it; release with sd_logger_card_unlock().
