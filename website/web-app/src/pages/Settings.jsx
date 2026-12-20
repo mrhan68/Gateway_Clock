@@ -289,7 +289,15 @@ function Settings() {
               </div>
 
               <div className="self-start">
-                <StatusBadge status={gateway?.status || 'online'} />
+                <StatusBadge
+                  status={
+                    gateway?.status === 'online' &&
+                    (!(gateway?.lastSeen || gateway?.last_seen) ||
+                      Date.now() - new Date(gateway.lastSeen || gateway.last_seen).getTime() <= 300_000)
+                      ? 'online'
+                      : 'offline'
+                  }
+                />
               </div>
             </div>
           </div>

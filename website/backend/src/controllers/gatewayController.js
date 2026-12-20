@@ -14,6 +14,12 @@ function timingSafePinEqual(storedPin, providedPin) {
   return crypto.timingSafeEqual(a, b);
 }
 
+function effectiveStatus(gw) {
+  if (gw.status !== 'online' || !gw.lastSeen) return gw.status;
+  const offlineMs = (parseInt(process.env.ALERT_OFFLINE_MINUTES, 10) || 5) * 60 * 1000;
+  return Date.now() - new Date(gw.lastSeen).getTime() > offlineMs ? 'offline' : gw.status;
+}
+
 /**
  * GET /gateways/{gateway_id}
  */
@@ -37,6 +43,7 @@ async function getGateway(req, res, next) {
     const { _count, claimCode: _cc, claimExpiresAt: _ce, ...gatewayData } = gateway;
     res.json({
       ...gatewayData,
+      status: effectiveStatus(gatewayData),
       role: req.gatewayRole || 'owner',
       deviceCount: _count ? (_count.devices ?? 0) : 0
     });
@@ -148,7 +155,7 @@ async function listGateways(req, res, next) {
       createdAt: true
     };
     const owned = await prisma.gateway.findMany({ where, orderBy: { createdAt: 'desc' }, select });
-    const result = owned.map((g) => ({ ...g, role: 'owner' }));
+    const result = owned.map((g) => ({ ...g, status: effectiveStatus(g), role: 'owner' }));
 
     if (req.user?.id) {
       let memberships = [];
@@ -168,7 +175,7 @@ async function listGateways(req, res, next) {
           orderBy: { createdAt: 'desc' },
           select
         });
-        for (const g of shared) result.push({ ...g, role: 'viewer' });
+        for (const g of shared) result.push({ ...g, status: effectiveStatus(g), role: 'viewer' });
       }
     }
     res.json(result);

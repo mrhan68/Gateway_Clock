@@ -145,6 +145,9 @@ async function checkOfflineAlerts({ now } = {}) {
     const lastSeen = ts(gw.lastSeen);
     const stale = lastSeen != null && lastSeen < cutoff;
     if (gw.status === 'offline' || stale) {
+      if (stale && gw.status === 'online') {
+        await prisma.gateway.updateMany({ where: { id: gw.id, status: 'online' }, data: { status: 'offline' } });
+      }
       if (!hasOpen('gateway_offline', gw.id)) {
         await openGatewayOffline(gw, at);
         open.push({ type: 'gateway_offline', gatewayId: gw.id, status: 'open', deviceId: null });

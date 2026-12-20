@@ -374,7 +374,12 @@ function Layout({ children }) {
               </h3>
               {gateways.length > 0 ? (
                 <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
-                  {gateways.map((gw) => (
+                  {gateways.map((gw) => {
+                    const lastSeen = gw?.lastSeen || gw?.last_seen
+                    const isOnline =
+                      gw?.status === 'online' &&
+                      (!lastSeen || Date.now() - new Date(lastSeen).getTime() <= 300_000)
+                    return (
                     <button
                       key={gw.id}
                       onClick={() => handleGatewaySelect(gw.id)}
@@ -394,19 +399,20 @@ function Layout({ children }) {
                       <div className="flex items-center gap-2 flex-shrink-0">
                         <span
                           className={`text-[10px] px-2 py-0.5 rounded-full font-medium border ${
-                            gw.status === 'online'
+                            isOnline
                               ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
                               : 'bg-rose-500/10 text-rose-400 border-rose-500/30'
                           }`}
                         >
-                          {gw.status === 'online' ? 'Online' : 'Offline'}
+                          {isOnline ? 'Online' : 'Offline'}
                         </span>
                         {gw.id === currentGateway && (
                           <span className="text-[11px] text-emerald-400 font-semibold">Active</span>
                         )}
                       </div>
                     </button>
-                  ))}
+                    )
+                  })}
                 </div>
               ) : (
                 <p className="text-xs text-zinc-500 italic mb-2">No gateways paired yet.</p>

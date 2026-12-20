@@ -211,7 +211,15 @@ function Dashboard() {
               <h1 className="text-lg font-semibold tracking-tight text-zinc-100">
                 {gateway?.name || gatewayId}
               </h1>
-              <StatusBadge status={gateway?.status || 'online'} />
+              <StatusBadge
+                status={
+                  gateway?.status === 'online' &&
+                  (!(gateway?.lastSeen || gateway?.last_seen) ||
+                    Date.now() - new Date(gateway.lastSeen || gateway.last_seen).getTime() <= 300_000)
+                    ? 'online'
+                    : 'offline'
+                }
+              />
             </div>
             <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-zinc-400 font-mono">
               <span>ID: {gatewayId}</span>
