@@ -36,6 +36,40 @@ const RELAY_ALIAS_MAP = {
   light_01: 'relay_4',
 }
 
+const TELEMETRY_BUCKETS = [
+  { value: '', label: 'Chi tiết' },
+  { value: '1h', label: '1 giờ' },
+  { value: '1d', label: '1 ngày' },
+]
+
+const normalizeTelemetry = (rows) => {
+  const temp = []
+  const hum = []
+  rows.forEach((d) => {
+    if (!d) return
+    const ts = d.bucket || d.recorded_at || d.recordedAt
+    if (!ts) return
+    const tVal = d.avgTemp ?? d.temperature
+    const hVal = d.avgHumidity ?? d.humidity
+    if (tVal !== undefined && tVal !== null) {
+      temp.push({ value: Number(tVal), unit: '°C', recorded_at: ts })
+    }
+    if (hVal !== undefined && hVal !== null) {
+      hum.push({ value: Number(hVal), unit: '%', recorded_at: ts })
+    }
+    if (tVal === undefined && hVal === undefined && d.value !== undefined && d.value !== null) {
+      const num = Number(d.value)
+      if (d.unit === 'C' || d.unit === '°C' || (!d.unit && num < 60)) {
+        temp.push({ value: num, unit: d.unit || '°C', recorded_at: ts })
+      } else if (d.unit === '%' || (!d.unit && num >= 60)) {
+        hum.push({ value: num, unit: d.unit || '%', recorded_at: ts })
+      }
+    }
+  })
+  const byTime = (a, b) => new Date(a.recorded_at) - new Date(b.recorded_at)
+  return { temp: temp.sort(byTime), hum: hum.sort(byTime) }
+}
+
 function Dashboard() {
   const gatewayId = getActiveGateway()
   const { isViewer } = useGatewayRole()
@@ -44,6 +78,7 @@ function Dashboard() {
   const [events, setEvents] = useState([])
   const [schedules, setSchedules] = useState([])
   const [telemetryData, setTelemetryData] = useState([])
+  const [bucket, setBucket] = useState('')
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [lastRefreshed, setLastRefreshed] = useState(new Date())
@@ -72,7 +107,7 @@ function Dashboard() {
       const interval = setInterval(loadData, 20000)
       return () => clearInterval(interval)
     }
-  }, [gatewayId])
+  }, [gatewayId, bucket])
 
   const loadData = async () => {
     if (!gatewayId) return
@@ -116,10 +151,16 @@ function Dashboard() {
       const sensorDevice = devList.find((d) => d.device_type === 'sensor')
       if (sensorDevice) {
         try {
-          const telemRes = await telemetryAPI.list(gatewayId, sensorDevice.device_id, {
-            limit: 30,
-          })
-          setTelemetryData(telemRes.data || [])
+          const telemRes = await telemetryAPI.list(
+            gatewayId,
+            sensorDevice.device_id,
+            bucket ? { limit: 30, bucket } : { limit: 30 }
+          )
+          const payload = telemRes.data
+          const rows = Array.isArray(payload)
+            ? payload
+            : payload?.buckets || payload?.items || payload?.data || []
+          setTelemetryData(rows)
         } catch {
           setTelemetryData([])
         }
@@ -161,12 +202,7 @@ function Dashboard() {
   const offlineCount = devices.filter((d) => d.status === 'offline').length
   const activeSchedulesCount = schedules.filter((s) => s.enabled).length
 
-  const tempTelemetry = telemetryData
-    .filter((d) => d.unit === 'C' || d.unit === '°C' || (!d.unit && d.value < 60))
-    .sort((a, b) => new Date(a.recorded_at) - new Date(b.recorded_at))
-  const humTelemetry = telemetryData
-    .filter((d) => d.unit === '%' || (!d.unit && d.value >= 60))
-    .sort((a, b) => new Date(a.recorded_at) - new Date(b.recorded_at))
+  const { temp: tempTelemetry, hum: humTelemetry } = normalizeTelemetry(telemetryData)
 
   const latestTemp = tempTelemetry.length > 0 ? tempTelemetry[tempTelemetry.length - 1].value : null
   const latestHum = humTelemetry.length > 0 ? humTelemetry[humTelemetry.length - 1].value : null
@@ -405,21 +441,44 @@ function Dashboard() {
 
       {/* Real-time Environmental Telemetry Charts */}
       <div className="space-y-3">
-        <div className="flex items-center justify-between px-0.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
           <h2 className="text-xs font-semibold text-zinc-400 uppercase tracking-wider">
             Biểu Đồ Đo Đạc Môi Trường Theo Thời Gian
           </h2>
-          <Link
-            to="/devices"
-            className="text-xs text-emerald-400 hover:text-emerald-300 font-medium transition-colors"
-          >
-            Quản lý cảm biến →
-          </Link>
+          <div className="flex items-center gap-3">
+            <div
+              className="inline-flex rounded-lg bg-zinc-950 border border-zinc-800 p-0.5"
+              role="group"
+              aria-label="Độ phân giải biểu đồ"
+            >
+              {TELEMETRY_BUCKETS.map((opt) => (
+                <button
+                  key={opt.value || 'raw'}
+                  type="button"
+                  onClick={() => setBucket(opt.value)}
+                  aria-pressed={bucket === opt.value}
+                  className={`px-2.5 py-1 text-[11px] font-medium rounded-md transition-colors ${
+                    bucket === opt.value
+                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                      : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            <Link
+              to="/devices"
+              className="text-xs text-emerald-400 hover:text-emerald-300 font-medium transition-colors"
+            >
+              Quản lý cảm biến →
+            </Link>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <TelemetryChart
-            data={tempTelemetry.length > 0 ? tempTelemetry : telemetryData}
+            data={tempTelemetry}
             title="Biểu Đồ Nhiệt Độ (°C)"
             unit="°C"
             color="blue"
@@ -427,7 +486,7 @@ function Dashboard() {
             height={190}
           />
           <TelemetryChart
-            data={humTelemetry.length > 0 ? humTelemetry : []}
+            data={humTelemetry}
             title="Biểu Đồ Độ Ẩm (%RH)"
             unit="%"
             color="emerald"

@@ -179,7 +179,10 @@ export const eventsAPI = {
 // ─── Telemetry API ───
 export const telemetryAPI = {
   list: (gatewayId, deviceId, params = {}) => {
-    const qs = new URLSearchParams(params).toString()
+    const clean = Object.fromEntries(
+      Object.entries(params).filter(([, v]) => v !== '' && v !== null && v !== undefined)
+    )
+    const qs = new URLSearchParams(clean).toString()
     return api.get(`/api/v1/gateways/${gatewayId}/devices/${deviceId}/telemetry${qs ? `?${qs}` : ''}`)
   },
 }
