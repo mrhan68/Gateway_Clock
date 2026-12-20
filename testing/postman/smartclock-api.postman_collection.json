@@ -1,0 +1,1353 @@
+{
+  "info": {
+    "_postman_id": "smartclock-gateway-api-vd17",
+    "name": "SmartClock Gateway API (VD-17 / C3-D4)",
+    "description": "Postman Collection v2.1 kiểm thử toàn bộ REST API SmartClock Gateway Backend (VD-17 / C3-D4). Khớp mã nguồn website/backend/src/routes/*.js và middleware/validation.js. Không chứa thông tin mật thật; chỉ dùng biến môi trường {{...}}.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      {
+        "key": "token",
+        "value": "{{accessToken}}",
+        "type": "string"
+      }
+    ]
+  },
+  "variable": [
+    {
+      "key": "viewerToken",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "backfillLargeBody",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "sampleTimestampIso",
+      "value": "",
+      "type": "string"
+    }
+  ],
+  "item": [
+    {
+      "name": "01 - Health",
+      "item": [
+        {
+          "name": "GET /health - OK",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 200', () => pm.response.to.have.status(200));",
+                  "pm.test('status === ok', () => pm.expect(pm.response.json().status).to.eql('ok'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/health",
+              "host": ["{{baseUrl}}"],
+              "path": ["health"]
+            }
+          }
+        },
+        {
+          "name": "GET / - Service Info",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Has service name', () => pm.expect(pm.response.json()).to.have.property('service'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/",
+              "host": ["{{baseUrl}}"],
+              "path": [""]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "02 - Auth",
+      "item": [
+        {
+          "name": "POST /auth/register - Owner (consent: true)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 201 or 409 (already registered)', () => {",
+                  "  pm.expect([201, 409]).to.include(pm.response.code);",
+                  "});",
+                  "if (pm.response.code === 201) {",
+                  "  const data = pm.response.json();",
+                  "  if (data.access_token) pm.environment.set('accessToken', data.access_token);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Origin", "value": "{{webOrigin}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"{{ownerUser}}\",\n  \"password\": \"{{ownerPass}}\",\n  \"consent\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/auth/register",
+              "host": ["{{baseUrl}}"],
+              "path": ["auth", "register"]
+            }
+          }
+        },
+        {
+          "name": "POST /auth/register - Negative: consent=false (400)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 400 when consent is not true', () => pm.response.to.have.status(400));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Origin", "value": "{{webOrigin}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"{{ownerUser}}_noconsent\",\n  \"password\": \"{{ownerPass}}\",\n  \"consent\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/auth/register",
+              "host": ["{{baseUrl}}"],
+              "path": ["auth", "register"]
+            },
+            "description": "Lưu ý: route auth.js kiểm `if (consent !== undefined && consent !== true)` nên gửi `consent: false` trả 400."
+          }
+        },
+        {
+          "name": "POST /auth/login - Owner (save accessToken)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 200', () => pm.response.to.have.status(200));",
+                  "const data = pm.response.json();",
+                  "pm.test('Returns access_token', () => pm.expect(data).to.have.property('access_token'));",
+                  "pm.environment.set('accessToken', data.access_token);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Origin", "value": "{{webOrigin}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"{{ownerUser}}\",\n  \"password\": \"{{ownerPass}}\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/auth/login",
+              "host": ["{{baseUrl}}"],
+              "path": ["auth", "login"]
+            }
+          }
+        },
+        {
+          "name": "GET /auth/me - Current User",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Has user object', () => pm.expect(pm.response.json()).to.have.property('user'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/auth/me",
+              "host": ["{{baseUrl}}"],
+              "path": ["auth", "me"]
+            }
+          }
+        },
+        {
+          "name": "POST /auth/login - Negative: wrong password (401)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 401 on wrong password', () => pm.response.to.have.status(401));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Origin", "value": "{{webOrigin}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"{{ownerUser}}\",\n  \"password\": \"WRONG_PASSWORD_TEST\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/auth/login",
+              "host": ["{{baseUrl}}"],
+              "path": ["auth", "login"]
+            }
+          }
+        },
+        {
+          "name": "POST /auth/refresh - Valid Origin",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 200', () => pm.response.to.have.status(200));",
+                  "const data = pm.response.json();",
+                  "if (data.access_token) pm.environment.set('accessToken', data.access_token);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [
+              { "key": "Origin", "value": "{{webOrigin}}" }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/refresh",
+              "host": ["{{baseUrl}}"],
+              "path": ["auth", "refresh"]
+            }
+          }
+        },
+        {
+          "name": "POST /auth/refresh - Negative: foreign Origin (403)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 403 on disallowed Origin', () => pm.response.to.have.status(403));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [
+              { "key": "Origin", "value": "https://evil.example" }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/refresh",
+              "host": ["{{baseUrl}}"],
+              "path": ["auth", "refresh"]
+            }
+          }
+        },
+        {
+          "name": "POST /auth/logout - Negative: foreign Origin (403)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 403 on disallowed Origin', () => pm.response.to.have.status(403));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [
+              { "key": "Origin", "value": "https://evil.example" }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/logout",
+              "host": ["{{baseUrl}}"],
+              "path": ["auth", "logout"]
+            }
+          }
+        },
+        {
+          "name": "POST /auth/logout - Valid Origin (204)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 204', () => pm.response.to.have.status(204));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [
+              { "key": "Origin", "value": "{{webOrigin}}" }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/logout",
+              "host": ["{{baseUrl}}"],
+              "path": ["auth", "logout"]
+            },
+            "description": "Chạy cuối cùng nếu muốn kết thúc phiên; sau đó chạy lại POST /auth/login trước các mục 03-05."
+          }
+        }
+      ]
+    },
+    {
+      "name": "03 - Gateways & RBAC Members",
+      "item": [
+        {
+          "name": "GET /api/v1/gateways - List Gateways",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Returns array', () => pm.expect(pm.response.json()).to.be.an('array'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/gateways",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "gateways"]
+            }
+          }
+        },
+        {
+          "name": "POST /api/v1/gateways - Create Gateway",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 201 or 409', () => pm.expect([201, 409]).to.include(pm.response.code));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"id\": \"{{gatewayId}}\",\n  \"name\": \"SmartClock Lab Gateway\",\n  \"timezone\": \"Asia/Ho_Chi_Minh\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/gateways",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "gateways"]
+            }
+          }
+        },
+        {
+          "name": "POST /api/v1/gateways/claim - Pair IMEI + PIN",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 200/400/404 (requires valid Luhn IMEI + active claim_pin)', () => {",
+                  "  pm.expect([200, 400, 404]).to.include(pm.response.code);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"imei\": \"{{imei}}\",\n  \"claim_pin\": \"{{claimPin}}\",\n  \"name\": \"SmartClock Paired\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/gateways/claim",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "gateways", "claim"]
+            }
+          }
+        },
+        {
+          "name": "GET /api/v1/gateways/:gatewayId - Get Gateway",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Has role field', () => pm.expect(pm.response.json()).to.have.property('role'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/gateways/{{gatewayId}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "gateways", "{{gatewayId}}"]
+            }
+          }
+        },
+        {
+          "name": "PUT /api/v1/gateways/:gatewayId - Update Gateway",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"SmartClock Lab Gateway\",\n  \"timezone\": \"Asia/Ho_Chi_Minh\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/gateways/{{gatewayId}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "gateways", "{{gatewayId}}"]
+            }
+          }
+        },
+        {
+          "name": "GET /api/v1/gateways/:gatewayId/members - List Members",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Returns array', () => pm.expect(pm.response.json()).to.be.an('array'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/gateways/{{gatewayId}}/members",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "gateways", "{{gatewayId}}", "members"]
+            }
+          }
+        },
+        {
+          "name": "POST /api/v1/gateways/:gatewayId/members - Add Viewer (201)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 201', () => pm.response.to.have.status(201));",
+                  "const data = pm.response.json();",
+                  "if (data.user_id) pm.environment.set('viewerUserId', String(data.user_id));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"{{viewerUser}}\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/gateways/{{gatewayId}}/members",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "gateways", "{{gatewayId}}", "members"]
+            }
+          }
+        },
+        {
+          "name": "POST /api/v1/gateways/:gatewayId/members - Negative: Duplicate (409)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 409 when viewer already exists', () => pm.response.to.have.status(409));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"{{viewerUser}}\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/gateways/{{gatewayId}}/members",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "gateways", "{{gatewayId}}", "members"]
+            }
+          }
+        },
+        {
+          "name": "POST /auth/login - Viewer (save viewerToken)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 200', () => pm.response.to.have.status(200));",
+                  "const data = pm.response.json();",
+                  "pm.collectionVariables.set('viewerToken', data.access_token);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Origin", "value": "{{webOrigin}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"{{viewerUser}}\",\n  \"password\": \"{{viewerPass}}\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/auth/login",
+              "host": ["{{baseUrl}}"],
+              "path": ["auth", "login"]
+            }
+          }
+        },
+        {
+          "name": "POST /api/v1/gateways/:gatewayId/devices - Negative: Viewer Write (403)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 403 for viewer write attempt', () => pm.response.to.have.status(403));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                { "key": "token", "value": "{{viewerToken}}", "type": "string" }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"device_id\": \"viewer_forbidden_dev\",\n  \"name\": \"Should Fail\",\n  \"device_type\": \"sensor\",\n  \"protocol\": \"mqtt\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/gateways/{{gatewayId}}/devices",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "gateways", "{{gatewayId}}", "devices"]
+            }
+          }
+        },
+        {
+          "name": "DELETE /api/v1/gateways/:gatewayId/members/:viewerUserId - Revoke Viewer (204)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 204', () => pm.response.to.have.status(204));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/gateways/{{gatewayId}}/members/{{viewerUserId}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "gateways", "{{gatewayId}}", "members", "{{viewerUserId}}"]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "04 - Devices & Telemetry",
+      "item": [
+        {
+          "name": "GET /api/v1/gateways/:gatewayId/devices - List Devices",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Returns array', () => pm.expect(pm.response.json()).to.be.an('array'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/gateways/{{gatewayId}}/devices",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "gateways", "{{gatewayId}}", "devices"]
+            }
+          }
+        },
+        {
+          "name": "GET /api/v1/gateways/:gatewayId/devices/discovered - Discovered BLE",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Returns array', () => pm.expect(pm.response.json()).to.be.an('array'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/gateways/{{gatewayId}}/devices/discovered",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "gateways", "{{gatewayId}}", "devices", "discovered"]
+            }
+          }
+        },
+        {
+          "name": "POST /api/v1/gateways/:gatewayId/devices - Create Device",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 201 or 409', () => pm.expect([201, 409]).to.include(pm.response.code));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"device_id\": \"{{deviceId}}\",\n  \"name\": \"Lab Sensor\",\n  \"device_type\": \"sensor\",\n  \"protocol\": \"mqtt\",\n  \"mqtt_topic\": \"smartclock/{{gatewayId}}/sensor/{{deviceId}}\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/gateways/{{gatewayId}}/devices",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "gateways", "{{gatewayId}}", "devices"]
+            }
+          }
+        },
+        {
+          "name": "POST /api/v1/gateways/:gatewayId/devices/:deviceId/command - Send Command",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 200 or 202', () => pm.expect([200, 202]).to.include(pm.response.code));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"command\": \"ON\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/gateways/{{gatewayId}}/devices/{{deviceId}}/command",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "gateways", "{{gatewayId}}", "devices", "{{deviceId}}", "command"]
+            }
+          }
+        },
+        {
+          "name": "GET /api/v1/gateways/:gatewayId/devices/:deviceId/telemetry - Query",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Returns array', () => pm.expect(pm.response.json()).to.be.an('array'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/gateways/{{gatewayId}}/devices/{{deviceId}}/telemetry?limit=20&offset=0",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "gateways", "{{gatewayId}}", "devices", "{{deviceId}}", "telemetry"],
+              "query": [
+                { "key": "limit", "value": "20" },
+                { "key": "offset", "value": "0" }
+              ]
+            }
+          }
+        },
+        {
+          "name": "POST /api/v1/gateways/:gatewayId/telemetry/backfill - Valid (200)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set('sampleTimestampIso', new Date(Date.now() - 60000).toISOString());"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 200', () => pm.response.to.have.status(200));",
+                  "const data = pm.response.json();",
+                  "pm.test('success === true', () => pm.expect(data.success).to.eql(true));",
+                  "pm.test('total_received === 2', () => pm.expect(data.total_received).to.eql(2));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"records\": [\n    {\n      \"device_id\": \"{{deviceId}}\",\n      \"value\": 26.5,\n      \"unit\": \"°C\",\n      \"recorded_at\": \"{{sampleTimestampIso}}\"\n    },\n    {\n      \"device_id\": \"{{deviceId}}\",\n      \"value\": 61.0,\n      \"unit\": \"%\",\n      \"recorded_at\": \"{{sampleTimestampIso}}\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/gateways/{{gatewayId}}/telemetry/backfill",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "gateways", "{{gatewayId}}", "telemetry", "backfill"]
+            }
+          }
+        },
+        {
+          "name": "POST /api/v1/gateways/:gatewayId/telemetry/backfill - Negative: Invalid Payload (400)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 400 on out-of-range value / invalid unit', () => pm.response.to.have.status(400));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"records\": [\n    {\n      \"device_id\": \"{{deviceId}}\",\n      \"value\": 999,\n      \"unit\": \"°C\",\n      \"recorded_at\": \"{{sampleTimestampIso}}\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/gateways/{{gatewayId}}/telemetry/backfill",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "gateways", "{{gatewayId}}", "telemetry", "backfill"]
+            }
+          }
+        },
+        {
+          "name": "POST /api/v1/gateways/:gatewayId/telemetry/backfill - Negative: Batch > 100 (413)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const dev = pm.environment.get('deviceId') || 'sim_sensor';",
+                  "const base = Math.floor(Date.now() / 1000) - 200;",
+                  "const records = [];",
+                  "for (let i = 0; i < 101; i++) {",
+                  "  records.push({ device_id: dev, value: 25, unit: '°C', timestamp: base + i });",
+                  "}",
+                  "pm.collectionVariables.set('backfillLargeBody', JSON.stringify({ records }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 413 when batch exceeds LIMITS.maxBatch (100)', () => pm.response.to.have.status(413));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{{backfillLargeBody}}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/gateways/{{gatewayId}}/telemetry/backfill",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "gateways", "{{gatewayId}}", "telemetry", "backfill"]
+            },
+            "description": "Khớp `validation/telemetry.js`: LIMITS.maxBatch = 100, vượt quá trả HTTP 413 PAYLOAD_TOO_LARGE."
+          }
+        }
+      ]
+    },
+    {
+      "name": "05 - Rules, Schedules, Alerts, Audit & Account",
+      "item": [
+        {
+          "name": "GET /api/v1/gateways/:gatewayId/rules - List Rules",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/gateways/{{gatewayId}}/rules",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "gateways", "{{gatewayId}}", "rules"]
+            }
+          }
+        },
+        {
+          "name": "POST /api/v1/gateways/:gatewayId/rules - Create Rule",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 201', () => pm.response.to.have.status(201));",
+                  "const data = pm.response.json();",
+                  "if (data.id !== undefined) pm.environment.set('ruleId', String(data.id));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"sensor_device_id\": \"{{deviceId}}\",\n  \"metric\": \"temperature\",\n  \"condition_type\": \"gt\",\n  \"threshold\": 32.0,\n  \"hysteresis\": 0.5,\n  \"cooldown_s\": 60,\n  \"target_device_id\": \"{{deviceId}}\",\n  \"action_command\": \"ON\",\n  \"enabled\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/gateways/{{gatewayId}}/rules",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "gateways", "{{gatewayId}}", "rules"]
+            }
+          }
+        },
+        {
+          "name": "DELETE /api/v1/gateways/:gatewayId/rules/:ruleId - Delete Rule",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 200 or 204', () => pm.expect([200, 204]).to.include(pm.response.code));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/gateways/{{gatewayId}}/rules/{{ruleId}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "gateways", "{{gatewayId}}", "rules", "{{ruleId}}"]
+            }
+          }
+        },
+        {
+          "name": "GET /api/v1/gateways/:gatewayId/schedules - List Schedules",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/gateways/{{gatewayId}}/schedules",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "gateways", "{{gatewayId}}", "schedules"]
+            }
+          }
+        },
+        {
+          "name": "POST /api/v1/gateways/:gatewayId/schedules - Create Schedule",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 201', () => pm.response.to.have.status(201));",
+                  "const data = pm.response.json();",
+                  "if (data.id !== undefined) pm.environment.set('scheduleId', String(data.id));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"type\": \"alarm\",\n  \"hour\": 7,\n  \"minute\": 30,\n  \"enabled\": true,\n  \"title\": \"Postman Test Alarm\",\n  \"buzzer\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/gateways/{{gatewayId}}/schedules",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "gateways", "{{gatewayId}}", "schedules"]
+            }
+          }
+        },
+        {
+          "name": "PATCH /api/v1/gateways/:gatewayId/schedules/:scheduleId/toggle - Toggle",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PATCH",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"enabled\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/gateways/{{gatewayId}}/schedules/{{scheduleId}}/toggle",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "gateways", "{{gatewayId}}", "schedules", "{{scheduleId}}", "toggle"]
+            }
+          }
+        },
+        {
+          "name": "DELETE /api/v1/gateways/:gatewayId/schedules/:scheduleId - Delete Schedule",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 200 or 204', () => pm.expect([200, 204]).to.include(pm.response.code));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/gateways/{{gatewayId}}/schedules/{{scheduleId}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "gateways", "{{gatewayId}}", "schedules", "{{scheduleId}}"]
+            }
+          }
+        },
+        {
+          "name": "GET /api/v1/gateways/:gatewayId/events - List Events",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/gateways/{{gatewayId}}/events?limit=20",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "gateways", "{{gatewayId}}", "events"],
+              "query": [
+                { "key": "limit", "value": "20" }
+              ]
+            }
+          }
+        },
+        {
+          "name": "GET /api/v1/alerts - All Accessible Alerts",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Returns array', () => pm.expect(pm.response.json()).to.be.an('array'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/alerts",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "alerts"]
+            }
+          }
+        },
+        {
+          "name": "GET /api/v1/gateways/:gatewayId/alerts - Gateway Alerts",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/gateways/{{gatewayId}}/alerts",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "gateways", "{{gatewayId}}", "alerts"]
+            }
+          }
+        },
+        {
+          "name": "GET /api/v1/gateways/:gatewayId/alert-rules - List Alert Rules",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/gateways/{{gatewayId}}/alert-rules",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "gateways", "{{gatewayId}}", "alert-rules"]
+            }
+          }
+        },
+        {
+          "name": "POST /api/v1/gateways/:gatewayId/alert-rules - Create Alert Rule",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 201', () => pm.response.to.have.status(201));",
+                  "const data = pm.response.json();",
+                  "if (data.id !== undefined) pm.environment.set('alertRuleId', String(data.id));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"device_id\": \"{{deviceId}}\",\n  \"metric\": \"temperature\",\n  \"condition\": \"gt\",\n  \"threshold\": 35,\n  \"hysteresis\": 0.5,\n  \"close_delay_s\": 60,\n  \"severity\": \"warning\",\n  \"enabled\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/gateways/{{gatewayId}}/alert-rules",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "gateways", "{{gatewayId}}", "alert-rules"]
+            }
+          }
+        },
+        {
+          "name": "DELETE /api/v1/gateways/:gatewayId/alert-rules/:alertRuleId - Delete Alert Rule",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 204', () => pm.response.to.have.status(204));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/gateways/{{gatewayId}}/alert-rules/{{alertRuleId}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "gateways", "{{gatewayId}}", "alert-rules", "{{alertRuleId}}"]
+            }
+          }
+        },
+        {
+          "name": "GET /api/v1/audit-log - Read Audit Log",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Returns array', () => pm.expect(pm.response.json()).to.be.an('array'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/audit-log",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "audit-log"]
+            }
+          }
+        },
+        {
+          "name": "POST /api/v1/audit-log - Negative: Read-only (405)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 405 Method Not Allowed', () => pm.response.to.have.status(405));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/audit-log",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "audit-log"]
+            }
+          }
+        },
+        {
+          "name": "DELETE /api/v1/account - Negative: Wrong Password (403)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 403 INVALID_PASSWORD', () => pm.response.to.have.status(403));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"password\": \"WRONG_PASSWORD_TEST\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/account",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "account"]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
