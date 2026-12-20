@@ -518,10 +518,15 @@ static void stop_softap_internal(void)
 {
     if (!s_ap_on) return;
     stop_dns_only();
-    esp_wifi_set_mode(WIFI_MODE_STA);   // STA link and the web server on the LAN IP stay up
+    esp_wifi_set_mode(WIFI_MODE_STA);   // STA link stays up; web server stays up only when web_lan_enabled
     s_ap_on = false;
     s_in_softap_mode = false;
     ESP_LOGI(TAG, "[PROVISIONING] SoftAP OFF (WP-08)");
+    const gateway_config_t *cfg = config_manager_get();
+    if (cfg && !cfg->web_lan_enabled) {
+        ESP_LOGI(TAG, "[PROVISIONING] Web LAN disabled & SoftAP OFF -> stopping HTTP server");
+        web_server_stop();
+    }
 }
 
 /** WP-08 decision, evaluated every tick. */

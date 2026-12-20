@@ -9,7 +9,11 @@
 #include "config_manager.h"
 #include "esp_crt_bundle.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "mbedtls/x509_crt.h"
 #include "cJSON.h"
+#include "mqtt_cmd_guard.h"
 #include "relay_controller.h"
 #include "scheduler.h"
 #include "rule_engine.h"
@@ -46,6 +50,80 @@ static char s_unclaim_sub_topic[80] = {0};
 static char s_announce_topic[80] = {0};
 static mqtt_adapter_puback_cb_t s_puback_cb = NULL;
 
+#define MQTT_NTP_WAIT_TIMEOUT_US  (20ULL * 1000000ULL)
+#define MQTT_CERT_BUILD_YEAR      2026
+#define MQTT_CERT_BUILD_MON       12
+#define MQTT_CERT_BUILD_DAY       19
+
+static volatile bool s_ntp_fallback_active = false;
+static bool s_mqtt_waiting_for_time = false;
+static bool s_mqtt_started = false;
+static esp_timer_handle_t s_ntp_wait_timer = NULL;
+static SemaphoreHandle_t s_mqtt_time_mutex = NULL;
+
+extern int esp_crt_verify_callback(void *buf, mbedtls_x509_crt *crt, int depth, uint32_t *flags);
+
+static bool cert_valid_to_ge_build_date(const mbedtls_x509_crt *crt)
+{
+    if (crt == NULL) return false;
+    const mbedtls_x509_time *vt = &crt->valid_to;
+    if (vt->year != MQTT_CERT_BUILD_YEAR) return vt->year > MQTT_CERT_BUILD_YEAR;
+    if (vt->mon  != MQTT_CERT_BUILD_MON)  return vt->mon  > MQTT_CERT_BUILD_MON;
+    return vt->day >= MQTT_CERT_BUILD_DAY;
+}
+
+static int mqtt_crt_verify_cb(void *buf, mbedtls_x509_crt *crt, int depth, uint32_t *flags)
+{
+    if (s_ntp_fallback_active && !rtc_is_valid() && flags != NULL && crt != NULL) {
+        if (!cert_valid_to_ge_build_date(crt)) {
+            // Reject certs whose valid_to predates firmware build date even when wall clock is 1970
+            *flags |= MBEDTLS_X509_BADCERT_EXPIRED;
+        } else if ((*flags & MBEDTLS_X509_BADCERT_FUTURE) != 0) {
+            *flags &= ~((uint32_t)MBEDTLS_X509_BADCERT_FUTURE);
+        }
+    }
+    return esp_crt_verify_callback(buf, crt, depth, flags);
+}
+
+static esp_err_t mqtt_crt_bundle_attach(void *conf)
+{
+    esp_err_t ret = esp_crt_bundle_attach(conf);
+    if (ret == ESP_OK && conf != NULL) {
+        mbedtls_ssl_conf_verify((mbedtls_ssl_config *)conf, mqtt_crt_verify_cb, NULL);
+    }
+    return ret;
+}
+
+static void ntp_wait_timeout_cb(void *arg)
+{
+    (void)arg;
+    bool should_start = false;
+    bool fallback_activated = false;
+
+    if (s_mqtt_time_mutex != NULL) xSemaphoreTake(s_mqtt_time_mutex, portMAX_DELAY);
+    if (s_mqtt_waiting_for_time && s_client != NULL && !s_manual_disconnect) {
+        s_mqtt_waiting_for_time = false;
+        if (rtc_is_valid()) {
+            s_ntp_fallback_active = false;
+        } else {
+            s_ntp_fallback_active = true;
+            fallback_activated = true;
+        }
+        s_mqtt_started = true;
+        should_start = true;
+    }
+    if (s_mqtt_time_mutex != NULL) xSemaphoreGive(s_mqtt_time_mutex);
+
+    if (fallback_activated) {
+        ESP_LOGW(TAG, "[MQTT-TIME] FALLBACK: NTP timeout after 20s! Starting MQTTS with build-floor cert check (live 'ts' omitted until NTP recovers)");
+    } else if (should_start) {
+        ESP_LOGI(TAG, "[MQTT-TIME] Clock became valid before fallback; starting MQTTS with full X.509 time verification");
+    }
+    if (should_start) {
+        esp_mqtt_client_start(s_client);
+    }
+}
+
 static void publish_gateway_announce(void)
 {
     if (s_client == NULL || !s_is_connected || s_announce_topic[0] == '\0') {
@@ -74,8 +152,81 @@ static void publish_gateway_announce(void)
 static void on_wifi_connected(const gateway_event_t *evt)
 {
     (void)evt;
-    if (s_client != NULL && !s_manual_disconnect) {
-        ESP_LOGI(TAG, "Wi-Fi UP: Starting/restarting MQTT client...");
+    if (s_client == NULL || s_manual_disconnect) {
+        return;
+    }
+
+    bool start_now = false;
+    if (s_mqtt_time_mutex != NULL) xSemaphoreTake(s_mqtt_time_mutex, portMAX_DELAY);
+    if (rtc_is_valid()) {
+        s_ntp_fallback_active = false;
+        s_mqtt_waiting_for_time = false;
+        if (s_ntp_wait_timer != NULL) {
+            esp_timer_stop(s_ntp_wait_timer);
+        }
+        s_mqtt_started = true;
+        start_now = true;
+    } else {
+        s_ntp_fallback_active = false;
+        s_mqtt_waiting_for_time = true;
+        if (s_ntp_wait_timer == NULL) {
+            const esp_timer_create_args_t args = {
+                .callback = ntp_wait_timeout_cb,
+                .name = "mqtt_ntp_wait"
+            };
+            esp_timer_create(&args, &s_ntp_wait_timer);
+        }
+        if (s_ntp_wait_timer != NULL) {
+            esp_timer_stop(s_ntp_wait_timer);
+            esp_timer_start_once(s_ntp_wait_timer, MQTT_NTP_WAIT_TIMEOUT_US);
+        } else {
+            // Timer allocation failure fallback: never deadlock offline
+            s_mqtt_waiting_for_time = false;
+            s_ntp_fallback_active = true;
+            s_mqtt_started = true;
+            start_now = true;
+        }
+    }
+    if (s_mqtt_time_mutex != NULL) xSemaphoreGive(s_mqtt_time_mutex);
+
+    if (start_now) {
+        if (s_ntp_fallback_active) {
+            ESP_LOGW(TAG, "[MQTT-TIME] FALLBACK: NTP wait timer unavailable! Starting MQTTS with build-floor cert check");
+        } else {
+            ESP_LOGI(TAG, "Wi-Fi UP: Starting/restarting MQTT client...");
+        }
+        esp_mqtt_client_start(s_client);
+    } else {
+        ESP_LOGW(TAG, "[MQTT-TIME] Clock untrusted: deferring MQTTS up to 20s for NTP...");
+    }
+}
+
+static void on_time_synced(const gateway_event_t *evt)
+{
+    (void)evt;
+    bool was_fallback = false;
+    bool start_now = false;
+
+    if (s_mqtt_time_mutex != NULL) xSemaphoreTake(s_mqtt_time_mutex, portMAX_DELAY);
+    was_fallback = s_ntp_fallback_active;
+    s_ntp_fallback_active = false;
+    if (s_ntp_wait_timer != NULL) {
+        esp_timer_stop(s_ntp_wait_timer);
+    }
+    if (s_mqtt_waiting_for_time && s_client != NULL && !s_manual_disconnect) {
+        s_mqtt_waiting_for_time = false;
+        s_mqtt_started = true;
+        start_now = true;
+    } else {
+        s_mqtt_waiting_for_time = false;
+    }
+    if (s_mqtt_time_mutex != NULL) xSemaphoreGive(s_mqtt_time_mutex);
+
+    if (was_fallback) {
+        ESP_LOGI(TAG, "[MQTT-TIME] NTP recovered: fallback disabled, full X.509 verification restored");
+    }
+    if (start_now) {
+        ESP_LOGI(TAG, "[MQTT-TIME] Clock synced via NTP/RTC; starting MQTTS with full X.509 time verification");
         esp_mqtt_client_start(s_client);
     }
 }
@@ -83,7 +234,21 @@ static void on_wifi_connected(const gateway_event_t *evt)
 static void on_wifi_lost(const gateway_event_t *evt)
 {
     (void)evt;
-    if (s_client != NULL && s_is_connected) {
+    bool need_stop = false;
+
+    if (s_mqtt_time_mutex != NULL) xSemaphoreTake(s_mqtt_time_mutex, portMAX_DELAY);
+    if (s_ntp_wait_timer != NULL) {
+        esp_timer_stop(s_ntp_wait_timer);
+    }
+    s_mqtt_waiting_for_time = false;
+    s_ntp_fallback_active = false;
+    if (s_client != NULL && (s_is_connected || s_mqtt_started)) {
+        need_stop = true;
+    }
+    s_mqtt_started = false;
+    if (s_mqtt_time_mutex != NULL) xSemaphoreGive(s_mqtt_time_mutex);
+
+    if (need_stop) {
         ESP_LOGW(TAG, "Wi-Fi DOWN: Stopping MQTT client...");
         esp_mqtt_client_stop(s_client);
         s_is_connected = false;
@@ -105,80 +270,42 @@ static void process_mqtt_message(const char *topic, const char *data)
             strncpy(target_dev, p_dev, dev_len);
         }
 
-        device_command_req_t *req = (device_command_req_t *)malloc(sizeof(device_command_req_t));
-        if (req != NULL) {
-            memset(req, 0, sizeof(device_command_req_t));
-            strncpy(req->target_device_id, target_dev, sizeof(req->target_device_id) - 1);
-            req->ttl_seconds = 60;
-            req->timestamp = (uint32_t)(esp_timer_get_time() / 1000000ULL);
+        mqtt_cmd_eval_result_t eval;
+        mqtt_cmd_guard_evaluate(target_dev,
+                                data,
+                                s_rx_retain,
+                                rtc_is_valid(),
+                                (uint32_t)time(NULL),
+                                esp_timer_get_time() / 1000LL,
+                                &eval);
 
-            cJSON *json = cJSON_Parse(data);
-            if (json != NULL) {
-                cJSON *j_cmd = cJSON_GetObjectItem(json, "command");
-                cJSON *j_act = cJSON_GetObjectItem(json, "action");
-                cJSON *j_id = cJSON_GetObjectItem(json, "command_id");
-                cJSON *j_target = cJSON_GetObjectItem(json, "target_device_id");
-                cJSON *j_ttl = cJSON_GetObjectItem(json, "ttl_seconds");
-                cJSON *j_issued = cJSON_GetObjectItem(json, "issued_at");
-                if (!j_issued) j_issued = cJSON_GetObjectItem(json, "timestamp");
-                if (j_issued && cJSON_IsNumber(j_issued) && j_issued->valuedouble > 0) {
-                    req->timestamp = (uint32_t)j_issued->valuedouble;   // epoch the cloud issued the command
-                } else {
-                    req->timestamp = 0;
-                }
-
-                if (j_cmd && cJSON_IsString(j_cmd)) {
-                    strncpy(req->action, j_cmd->valuestring, sizeof(req->action) - 1);
-                } else if (j_act && cJSON_IsString(j_act)) {
-                    strncpy(req->action, j_act->valuestring, sizeof(req->action) - 1);
-                }
-                if (j_id && cJSON_IsString(j_id)) {
-                    strncpy(req->command_id, j_id->valuestring, sizeof(req->command_id) - 1);
-                }
-                if (j_target && cJSON_IsString(j_target)) {
-                    strncpy(req->target_device_id, j_target->valuestring, sizeof(req->target_device_id) - 1);
-                }
-                if (j_ttl && cJSON_IsNumber(j_ttl)) {
-                    req->ttl_seconds = (uint32_t)j_ttl->valueint;
-                }
-                cJSON_Delete(json);
-            } else {
-                strncpy(req->action, data, sizeof(req->action) - 1);
-                snprintf(req->command_id, sizeof(req->command_id), "cmd_%lu", (unsigned long)req->timestamp);
-            }
-
-            // FSD MA-04: reject a command that has outlived its TTL — only when our clock is trusted.
-            if (req->action[0] != '\0' && req->timestamp > 0) {
-                if (!rtc_is_valid()) {
-                    ESP_LOGW(TAG, "Command %s: clock untrusted, TTL not checked", req->command_id);
-                } else {
-                    time_t now = time(NULL);
-                    if ((int64_t)now > (int64_t)req->timestamp + (int64_t)req->ttl_seconds) {
-                        ESP_LOGW(TAG, "Command %s EXPIRED (issued %lu, ttl %lu s, now %lld)", req->command_id,
-                                 (unsigned long)req->timestamp, (unsigned long)req->ttl_seconds, (long long)now);
-                        command_ack_t *ack = (command_ack_t *)calloc(1, sizeof(command_ack_t));
-                        if (ack != NULL) {
-                            strncpy(ack->command_id, req->command_id, sizeof(ack->command_id) - 1);
-                            strncpy(ack->target_device_id, req->target_device_id, sizeof(ack->target_device_id) - 1);
-                            ack->success = false;
-                            ack->error_code = 3;   // EXPIRED
-                            strncpy(ack->message, "EXPIRED", sizeof(ack->message) - 1);
-                            ack->executed_at = (uint32_t)now;
-                            event_bus_post(EVT_COMMAND_RESPONSE, ack, sizeof(command_ack_t), false);
-                        }
-                        free(req);
-                        return;
-                    }
-                }
-            }
-
-            if (req->action[0] != '\0') {
+        if (eval.verdict == MQTT_CMD_VERDICT_DISPATCH) {
+            device_command_req_t *req = (device_command_req_t *)malloc(sizeof(device_command_req_t));
+            if (req != NULL) {
+                *req = eval.req;
                 ESP_LOGI(TAG, "Dispatched device command: target='%s', action='%s', cmd_id='%s'",
                          req->target_device_id, req->action, req->command_id);
                 event_bus_post(EVT_DEVICE_COMMAND_REQUEST, req, sizeof(device_command_req_t), false);
-            } else {
-                free(req);
             }
+        } else if (eval.verdict == MQTT_CMD_VERDICT_REPLAY_ACK ||
+                   eval.verdict == MQTT_CMD_VERDICT_REJECT_ACK) {
+            const char *ack_target = eval.ack.target_device_id[0] ? eval.ack.target_device_id : target_dev;
+            if (ack_target[0] == '\0') ack_target = "unknown";
+            char sub_topic[128];
+            snprintf(sub_topic, sizeof(sub_topic), "device/%s/command_ack", ack_target);
+            char *ack_json = mqtt_cmd_guard_format_ack_json(&eval.ack,
+                                                            eval.has_relay_state,
+                                                            eval.relay_id,
+                                                            eval.relay_state);
+            if (ack_json != NULL) {
+                ESP_LOGW(TAG, "%s command '%s' (%s): publishing ACK to '%s'",
+                         eval.verdict == MQTT_CMD_VERDICT_REPLAY_ACK ? "Duplicate" : "Rejected",
+                         eval.ack.command_id, eval.ack.message, sub_topic);
+                mqtt_adapter_publish(sub_topic, ack_json);
+                cJSON_free(ack_json);
+            }
+        } else {
+            ESP_LOGW(TAG, "Dropped duplicate IN_FLIGHT command on '%s'", topic);
         }
     } else if (strstr(topic, "/config/schedule") != NULL) {
         if (s_ignore_retained_config && s_rx_retain) {
@@ -397,27 +524,23 @@ static void on_command_response(const gateway_event_t *evt)
 {
     if (evt != NULL && evt->data != NULL && evt->len >= sizeof(command_ack_t)) {
         const command_ack_t *ack = (const command_ack_t *)evt->data;
+        int relay_id = 0;
+        bool has_relay_state = false;
+        bool relay_state = false;
+        if (sscanf(ack->target_device_id, "relay_%d", &relay_id) == 1 &&
+            relay_id >= 1 && relay_id <= RELAY_COUNT) {
+            has_relay_state = true;
+            relay_state = relay_controller_get_state(relay_id);
+        }
+
+        mqtt_cmd_guard_complete(ack, has_relay_state, relay_id, relay_state);
+
         char sub_topic[128];
         snprintf(sub_topic, sizeof(sub_topic), "device/%s/command_ack", ack->target_device_id);
-        cJSON *root = cJSON_CreateObject();
-        if (root != NULL) {
-            int relay_id = 0;
-            cJSON_AddStringToObject(root, "command_id", ack->command_id);
-            if (sscanf(ack->target_device_id, "relay_%d", &relay_id) == 1 &&
-                relay_id >= 1 && relay_id <= RELAY_COUNT) {
-                cJSON_AddNumberToObject(root, "relay_id", relay_id);
-                cJSON_AddStringToObject(root, "state", relay_controller_get_state(relay_id) ? "ON" : "OFF");
-            }
-            cJSON_AddBoolToObject(root, "success", ack->success);
-            cJSON_AddNumberToObject(root, "error_code", ack->error_code);
-            cJSON_AddStringToObject(root, "message", ack->message);
-            cJSON_AddNumberToObject(root, "executed_at", (double)ack->executed_at);
-            char *str = cJSON_PrintUnformatted(root);
-            cJSON_Delete(root);
-            if (str != NULL) {
-                mqtt_adapter_publish(sub_topic, str);
-                cJSON_free(str);
-            }
+        char *str = mqtt_cmd_guard_format_ack_json(ack, has_relay_state, relay_id, relay_state);
+        if (str != NULL) {
+            mqtt_adapter_publish(sub_topic, str);
+            cJSON_free(str);
         }
     }
 }
@@ -470,7 +593,7 @@ void mqtt_adapter_init(const char *broker_uri, const char *gateway_id, const cha
                 .uri = s_broker_uri,
             },
             .verification = {
-                .crt_bundle_attach = esp_crt_bundle_attach,
+                .crt_bundle_attach = mqtt_crt_bundle_attach,
             },
         },
         .credentials = {
@@ -495,6 +618,11 @@ void mqtt_adapter_init(const char *broker_uri, const char *gateway_id, const cha
         },
     };
 
+    if (s_mqtt_time_mutex == NULL) {
+        s_mqtt_time_mutex = xSemaphoreCreateMutex();
+    }
+    mqtt_cmd_guard_init();
+
     s_client = esp_mqtt_client_init(&mqtt_cfg);
     if (s_client == NULL) {
         ESP_LOGE(TAG, "Failed to initialize MQTT client");
@@ -507,6 +635,7 @@ void mqtt_adapter_init(const char *broker_uri, const char *gateway_id, const cha
     // Dang ky Event Bus handlers de tu dong bat/tat khi co/mat Wi-Fi
     event_bus_register_handler(EVT_WIFI_CONNECTED, on_wifi_connected);
     event_bus_register_handler(EVT_WIFI_LOST, on_wifi_lost);
+    event_bus_register_handler(EVT_TIME_SYNCED, on_time_synced);
     event_bus_register_handler(EVT_COMMAND_RESPONSE, on_command_response);
     event_bus_register_handler(EVT_RELAY_STATE_CHANGED, on_relay_state_changed);
 }
@@ -567,6 +696,15 @@ bool mqtt_adapter_is_connected(void)
 void mqtt_adapter_disconnect(void)
 {
     s_manual_disconnect = true;
+    if (s_mqtt_time_mutex != NULL) xSemaphoreTake(s_mqtt_time_mutex, portMAX_DELAY);
+    if (s_ntp_wait_timer != NULL) {
+        esp_timer_stop(s_ntp_wait_timer);
+    }
+    s_mqtt_waiting_for_time = false;
+    s_ntp_fallback_active = false;
+    s_mqtt_started = false;
+    if (s_mqtt_time_mutex != NULL) xSemaphoreGive(s_mqtt_time_mutex);
+
     if (s_client != NULL) {
         esp_mqtt_client_stop(s_client);
     }
@@ -586,6 +724,6 @@ void mqtt_adapter_reconnect(void)
     s_manual_disconnect = false;
     if (s_client != NULL && !s_is_connected) {
         ESP_LOGI(TAG, "MQTT manual reconnect triggered");
-        esp_mqtt_client_start(s_client);
+        on_wifi_connected(NULL);
     }
 }

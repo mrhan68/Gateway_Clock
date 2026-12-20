@@ -199,6 +199,7 @@ static void set_default_config(void)
     s_active_config.saved_wifi_count = 0;
     memset(s_active_config.saved_wifi, 0, sizeof(s_active_config.saved_wifi));
     s_active_config.api_key[0] = '\0';
+    s_active_config.web_lan_enabled = true;
 }
 
 esp_err_t config_manager_load_from_file(const char *filepath)
@@ -418,6 +419,13 @@ esp_err_t config_manager_init(void)
 
     nvs_get_u16(handle, "mqtt_interval", &s_active_config.mqtt_telemetry_interval_s);
 
+    uint8_t web_lan_en = 1;
+    if (nvs_get_u8(handle, "web_lan_en", &web_lan_en) == ESP_OK) {
+        s_active_config.web_lan_enabled = (web_lan_en != 0);
+    } else {
+        s_active_config.web_lan_enabled = true;
+    }
+
     // Đọc API Key (FR-SEC-02)
     len = sizeof(s_active_config.api_key);
     if (nvs_get_str(handle, "api_key", s_active_config.api_key, &len) != ESP_OK || s_active_config.api_key[0] == '\0') {
@@ -618,6 +626,7 @@ esp_err_t config_manager_factory_reset(void)
     s_active_config.softap_password[0] = '\0';
     s_active_config.saved_wifi_count = 0;
     memset(s_active_config.saved_wifi, 0, sizeof(s_active_config.saved_wifi));
+    s_active_config.web_lan_enabled = true;
 
     // New secrets: whoever had the old PIN / API key loses access
     generate_api_key(s_active_config.api_key, sizeof(s_active_config.api_key));
@@ -698,6 +707,12 @@ esp_err_t config_manager_set_api_key(const char *key)
     return config_manager_save();
 }
 
+esp_err_t config_manager_set_web_lan_enabled(bool enabled)
+{
+    s_active_config.web_lan_enabled = enabled;
+    return config_manager_save();
+}
+
 esp_err_t config_manager_save(void)
 {
     nvs_handle_t handle;
@@ -735,6 +750,7 @@ esp_err_t config_manager_save(void)
     nvs_set_str(handle, "softap_pass", s_active_config.softap_password);
     nvs_set_str(handle, "mqtt_uri", s_active_config.mqtt_broker_uri);
     nvs_set_u16(handle, "mqtt_interval", s_active_config.mqtt_telemetry_interval_s);
+    nvs_set_u8(handle, "web_lan_en", s_active_config.web_lan_enabled ? 1 : 0);
 
     if (s_active_config.api_key[0] != '\0') {
         nvs_set_str(handle, "api_key", s_active_config.api_key);
@@ -771,5 +787,6 @@ void config_manager_print(void)
     printf("MQTT Broker URI  : %s\n", s_active_config.mqtt_broker_uri);
     printf("MQTT Interval    : %u s\n", s_active_config.mqtt_telemetry_interval_s);
     printf("API Key          : %s\n", s_active_config.api_key[0] ? s_active_config.api_key : "(none)");
+    printf("Web LAN          : %s\n", s_active_config.web_lan_enabled ? "enabled" : "disabled");
     printf("=========================================\n\n");
 }

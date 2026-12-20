@@ -1,9 +1,9 @@
 # Functional Specification Document (FSD)
 # Smart Clock as Edge IoT Gateway
 
-**Phiên bản:** 1.3.3 (mục tiêu firmware 2.3.3: SD-11 hàng đợi sync cấp phát trước đủ cỡ, SD-03 và SD-06 sửa; kế thừa v1.3.2 — mục tiêu firmware 2.3.2: SD-10 hàng đợi sync không dùng được khi thẻ đang mount; kế thừa v1.3.1 — SD-09 lỗi I/O thẻ nhớ, mục tiêu firmware 2.3.1 — và v1.3 — mô hình cảm biến Đợt 3, mục tiêu firmware 2.3.0; trạng thái code vẫn theo firmware 2.2.1 cho tới khi các mục tiêu này được flash và kiểm; xem "Thay đổi v1.3.3", "Thay đổi v1.3.2", "Thay đổi v1.3.1" và "Thay đổi v1.3" ở §0)  
+**Phiên bản:** 1.4.0 (mục tiêu firmware 2.4.0: Đợt 2 bảo mật & độ tin cậy — VD-08/VD-28 telemetry `v` + `ts`, VD-26 khử trùng lệnh + TTL an toàn, VD-05 xác thực thời gian X.509 + chờ NTP 20 s, VD-09 bắt buộc API key cho `/api/*` trên LAN + tắt/bật web LAN, VD-06 OTA ký ECDSA-P256 + rollback + chống hạ cấp; kế thừa v1.3.3 — fw 2.3.3 SD-11, v1.3.2 — SD-10, v1.3.1 — SD-09, v1.3 — fw 2.3.0; xem "Thay đổi v1.4.0" ở §0)  
 **Ngày tạo:** 2026-08-14  
-**Sửa đổi:** 2026-12-13 — đối soát toàn bộ với code, xem `report/Doi_Soat_FSD_Code.md`; 2026-12-14 — v1.3 mô hình cảm biến (Đợt 3); 2026-12-17 — v1.3.1 SD-09 (lỗi I/O thẻ nhớ khi đang mount); 2026-12-18 — v1.3.2 SD-10 (hàng đợi sync không dùng được khi thẻ đang mount); 2026-12-19 — v1.3.3 SD-11 (hàng đợi cấp phát trước, SD-03/SD-06 sửa)  
+**Sửa đổi:** 2026-12-13 — đối soát toàn bộ với code, xem `report/Doi_Soat_FSD_Code.md`; 2026-12-14 — v1.3 mô hình cảm biến (Đợt 3); 2026-12-17 — v1.3.1 SD-09; 2026-12-18 — v1.3.2 SD-10; 2026-12-19 — v1.3.3 SD-11; 2026-12-20 — v1.4.0 Đợt 2 (fw 2.4.0, VD-05/06/08/09/26/28)  
 **Dự án:** Xây dựng đồng hồ thông minh tích hợp Edge IoT Gateway và hệ thống điều khiển tự động hóa  
 
 ---
@@ -95,6 +95,18 @@ Nguồn: yêu cầu SD-11 (mục tiêu fw 2.3.3). Ngày 2026-12-19, rút thẻ t
 | 5 | Cập nhật FR-SD-02 (drain hết thì kích thước file không đổi), thêm FR-SD-05 cho SD-11; FR-SD-03, FR-SD-04, SD-09 và SD-10 nhất quán: nhánh `PREALLOC FAILED` do errno nhóm thẻ đi đường SD-09 | §4.11.5 |
 | 6 | Ngoài phạm vi: không sửa chữa FAT đã hỏng; không loại bỏ rủi ro hỏng FAT khi mất điện; file queue hiện có không bị xoá khi nới cỡ | — |
 
+
+### Thay đổi v1.4.0 (2026-12-20) — Đợt 2, fw 2.4.0 (VD-05, VD-06, VD-08, VD-09, VD-26, VD-28)
+
+Nguồn: mã nguồn Đợt 2 hiện hành (`PROJECT_VER "2.4.0"`). Mọi hạng mục dưới đây đã có code tương ứng trong working tree và giữ trạng thái chờ nghiệm thu phần cứng/E2E trên board.
+
+| # | Hạng mục | Thay đổi chính | Mục |
+|---|---|---|---|
+| 1 | **VD-08 + VD-28** | Live telemetry (`uplink.c`) luôn có `"v":1` và chỉ gắn `"ts"` (UTC epoch) khi `rtc_is_valid()`; backend (`broker.js`) ưu tiên `ts` (`data.ts ?? data.timestamp`), kiểm tra qua `parseTimestamp`/`checkTimestamp` rồi mới dùng làm `recordedAt` | §4.6.2, §4.6.7 FR-MQTT-07, §9.2 |
+| 2 | **VD-26** | Khử trùng lệnh MQTT qua ring buffer 16 phần tử (`mqtt_cmd_guard.{c,h}`): trả lại ACK cũ nếu `ack_ready`, bỏ qua âm thầm nếu đang `IN_FLIGHT` < 5 s, từ chối retained/invalid (`error_code=2`); TTL an toàn khi chưa có giờ tin cậy (neo tương đối theo `issued_at` lệnh đầu + `mono_now_ms/1000`, `max_future_s=300`) | §4.6.2 MA-04, §4.6.7 FR-MQTT-03/FR-MQTT-08, §9.2 |
+| 3 | **VD-05** | Bật `CONFIG_MBEDTLS_HAVE_TIME_DATE=y`; khi chưa có giờ tin cậy, hoãn `esp_mqtt_client_start()` tối đa 20 s chờ NTP rồi fallback vẫn nối MQTTS nhưng chặn cert có `valid_to` trước ngày build (`2026-12-19`); thêm `time invalidate` CLI để kiểm thử | §4.6.2 MA-01, §4.6.7 FR-MQTT-09, §12.4.1 |
+| 4 | **VD-09** | Bắt buộc header `X-API-Key` cho mọi `/api/*` trên LAN (ngoại trừ SoftAP khi provisioning); lưu key trong `localStorage.k` của Dashboard LAN; thêm `POST /api/system/web_lan` (`{"enabled":true\|false}`) và CLI `config set weblan <on\|off>` (NVS `web_lan_en`) | §4.12.3, §4.12.4, §4.12.5 FR-CFG-03, §12.4.1 FR-SEC-02 |
+| 5 | **VD-06** | OTA ký số **ECDSA-P256 SHA-256** với trailer cố định **128 byte `SOTA`** (`ota_verify.{c,h}`, `scripts/ota/sign_firmware.py`), chống hạ cấp bằng `ota_semver_compare()` (`409 Conflict`), bật `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`, `supervisor_task` gọi `esp_ota_mark_app_valid_cancel_rollback()` sau 120 s ổn định với đủ 7/7 task sống và không ở Safe Mode | §4.12.4, §4.13.0 SUP-07, §12.4.1 FR-SEC-05 |
 
 ---
 
@@ -1129,7 +1141,9 @@ Protocol Adapter phía MQTT — giao tiếp với Backend và các thiết bị 
 
 #### 4.6.2 Chức năng
 
-**MA-01 — Kết nối TLS + LWT.** esp-mqtt qua `mqtts://` (CA bundle), user/password; LWT `gateway/{id}/status` = `offline`, QoS 1, retained. Kết nối thành công → publish `online` retained. `[implemented]`
+**MA-01 — Kết nối TLS + LWT + Xác thực thời gian X.509 (VD-05).** esp-mqtt qua `mqtts://` (CA bundle), user/password; LWT `gateway/{id}/status` = `offline`, QoS 1, retained. Kết nối thành công → publish `online` retained. `[implemented]`
+- Bật `CONFIG_MBEDTLS_HAVE_TIME_DATE=y` (`sdkconfig.defaults`). Khi `EVT_WIFI_CONNECTED` xảy ra mà `!rtc_is_valid()`, hoãn `esp_mqtt_client_start()` tối đa **20 s** (`MQTT_NTP_WAIT_TIMEOUT_US`) chờ `EVT_TIME_SYNCED`.
+- Nếu NTP đồng bộ kịp trước 20 s: nối MQTTS với kiểm tra ngày giờ X.509 đầy đủ. Nếu quá 20 s (hoặc không tạo được timer): kích hoạt fallback (`s_ntp_fallback_active = true`), vẫn nối MQTTS nhưng `mqtt_crt_verify_cb()` **chặn** mọi cert có `valid_to` trước ngày build (`2026-12-19`, bật cờ `MBEDTLS_X509_BADCERT_EXPIRED`) và chỉ bỏ cờ `MBEDTLS_X509_BADCERT_FUTURE` khi đồng hồ vẫn ở 1970. Khi `EVT_TIME_SYNCED` về sau đó, tắt fallback và khôi phục kiểm tra X.509 đầy đủ.
 - Tài khoản MQTT hiện **dùng chung cho mọi gateway** → một gateway bị lộ secret thì đọc/ghi được topic của mọi gateway. Credential riêng từng gateway + ACL trên broker: `[deferred]` (tác động cao; đối soát 1.2, 8.2, 8.9, 12.6).
 
 **MA-02 — Publish không chặn.** Mọi publish từ handler event bus dùng `esp_mqtt_client_enqueue()`; không handler nào gọi `esp_mqtt_client_publish()` (chặn tới khi gửi xong socket).
@@ -1139,9 +1153,11 @@ Protocol Adapter phía MQTT — giao tiếp với Backend và các thiết bị 
 - Lý do: v1.0 tự mâu thuẫn (§4.6.3 QoS 1, §4.6.8 QoS 0, §9.3 cấm QoS 0); số đo cũ vô giá trị khi đã có số mới, còn sự kiện thì không được mất.
 - `[implemented]` — `mqtt_adapter_publish_ex(…, qos, retain)`; telemetry QoS 0 (Đợt 2, fw 2.2.0)
 
-**MA-04 — Lệnh hết hạn bị từ chối.** Lệnh `device/{did}/command` có `ttl_seconds` và `issued_at` (epoch); nếu giờ gateway tin cậy và `now > issued_at + ttl_seconds` → không thực thi, ACK `success=false`, `error="EXPIRED"`. Giờ chưa tin cậy → thực thi (không đánh giá được TTL) và ghi log.
-- Lý do: lệnh tới muộn sau khi mạng chập chờn (vd "bật sưởi" gửi 10 phút trước) không còn phản ánh ý định người dùng.
-- `[implemented]` — đọc `issued_at` (hoặc `timestamp`); quá hạn → ACK `error_code=3`, `"EXPIRED"` (Đợt 2, fw 2.2.0)
+**MA-04 — Khử trùng `command_id` & TTL an toàn (VD-26).** Thực hiện qua module thuần host-testable `mqtt_cmd_guard.{c,h}`:
+- **Khử trùng lệnh:** ring buffer **16 slot** (`MQTT_CMD_GUARD_RING_SIZE = 16`). Lệnh trùng `command_id` khi slot đã có ACK (`ack_ready = true`) → phát lại đúng ACK cũ (`MQTT_CMD_VERDICT_REPLAY_ACK`), không thực thi lại. Lệnh trùng khi đang `IN_FLIGHT` < **5 s** (`MQTT_CMD_GUARD_INFLIGHT_WINDOW_MS`) → bỏ qua âm thầm (`MQTT_CMD_VERDICT_DROP_INFLIGHT`). `mqtt_cmd_guard_complete()` bỏ qua sentinel `"cmd-webui"` và ID lạ để thao tác cục bộ không chiếm/đẩy slot MQTT.
+- **Kiểm tra hợp lệ:** từ chối bản tin `retained`, thiếu/rỗng `command_id`/`action`/`target_device_id`, hoặc `issued_at`/`timestamp` < `1704067200` (2024-01-01 UTC) → ACK `success=false`, `error_code=2`, `"INVALID_CMD"`.
+- **TTL & đồng hồ chưa tin cậy:** `ttl_seconds` kẹp trong `[1, 300]` s (mặc định `60` s), độ lệch tương lai tối đa `300` s (`MQTT_CMD_GUARD_MAX_FUTURE_S`). Khi `rtc_is_valid()` → so với `wall_now_s` (xoá neo cũ). Khi chưa có giờ tin cậy → neo tương đối theo `issued_at` của lệnh hợp lệ đầu tiên và đồng hồ đơn điệu (`mono_now_ms / 1000`), chỉ tiến neo về phía trước trong cửa sổ `300` s. Quá hạn hoặc lệch tương lai > 300 s → ACK `success=false`, `error_code=3`, `"EXPIRED"`, đồng thời lưu ACK vào ring để khử trùng.
+- `[implemented]` — `mqtt_cmd_guard.{c,h}` (Đợt 2, fw 2.4.0)
 
 **MA-05 — Announce không chứa bí mật.** `gateway/{id}/announce` (retained) chứa `gateway_id`, `imei`, `mac`, `fw_version`, `reset_reason` — **không** chứa claim PIN dạng rõ. Backend xác thực PIN bằng `claim_pin_hash = SHA-256(pin ‖ imei)` có trong announce.
 - Lý do: mọi client có tài khoản MQTT chung đọc được retained announce → đọc được PIN → claim gateway của người khác.
@@ -1157,8 +1173,7 @@ Protocol Adapter phía MQTT — giao tiếp với Backend và các thiết bị 
 
 **MA-08 — Thử kết nối lại** mỗi ~10 s (mặc định esp-mqtt), không dưới 5 s. `[implemented]`. Backoff mũ + jitter của v1.0 chỉ có ý nghĩa với đội thiết bị lớn → bỏ.
 
-**MA-09 — Tách số đo và sức khoẻ hệ thống.** Số đo cảm biến ở `telemetry` (`device_id`, `temperature`, `humidity?`, `valid`, `measured_at`), sức khoẻ hệ thống ở `health` *(mới)* (`uptime_s`, `free_heap`, `largest_free_block`, `ip`, `rtc_valid`, `rssi`). Không trộn hai loại trên một topic.
-- `[deviation]` — đối soát 8.6, Đợt 3
+**MA-09 — Phiên bản schema & dấu thời gian live telemetry (VD-08, VD-28).** Payload `telemetry` trực tiếp (`uplink.c`) luôn có trường `"v":1`; trường `"ts"` (UTC epoch) **chỉ** gắn khi `rtc_is_valid()` là `true`, bỏ `"ts"` khi đồng hồ chưa tin cậy. Trường `"humidity"` vắng mặt khi không có độ ẩm (BA-05). Backend (`website/backend/src/mqtt/broker.js`) đọc `rawTs = data.ts ?? data.timestamp`, kiểm tra bằng `parseTimestamp`/`checkTimestamp` rồi dùng làm `recordedAt` (từ chối nếu `ts` sai định dạng/ngoài biên); nếu vắng `ts` thì dùng giờ server `now`. Việc tách riêng topic `health` (`uptime_s`, `free_heap`, `largest_free_block`, `ip`, `rtc_valid`, `rssi`): `[deviation]` — đối soát 8.6, Đợt 3.
 
 #### 4.6.3 API
 
@@ -1256,8 +1271,41 @@ Web App                Backend              MQTT Broker          Gateway (mqtt_a
 - **Stimulus:** chặn upload của gateway (giới hạn băng thông router hoặc rút dây WAN khi Wi-Fi vẫn còn), đồng thời bấm nút GPIO 4 liên tục và bật/tắt relay từ web local.
 - **Expected:** trang OLED đổi trong ≤ 300 ms mỗi lần bấm; relay phản hồi trong ≤ 300 ms.
 
-**FR-MQTT-03 — Lệnh hết hạn (MA-04)**
-- **Tier:** host (parse + kiểm tra TTL) — test: missing; manual: `mqtt pub` một lệnh có `issued_at` cũ 120 s, `ttl_seconds` 30 → ACK `EXPIRED`, relay không đổi.
+**FR-MQTT-03 — Lệnh hết hạn & Khử trùng lệnh (MA-04, VD-26)**
+- **Tier:** host (`mqtt_cmd_guard`) + manual
+- **Preconditions:** Gateway đã kết nối MQTT; một cảm biến/relay (`relay_1`) đang ở trạng thái OFF; `mqtt_cmd_guard` ring rỗng.
+- **Stimulus:** (a) Gửi lệnh có `issued_at` cũ 120 s, `ttl_seconds` 30; (b) Gửi 2 lần cùng `command_id` hợp lệ cách nhau 1 s (khi chưa ACK và sau khi đã ACK); (c) Gửi lệnh `retained=true`; (d) Khi `rtc_is_valid()=false` (sau `time invalidate`), gửi lệnh neo `T0`, rồi gửi lệnh `T0 - 120` với `ttl_seconds=30`.
+- **Expected observation:** (a) ACK `success=false`, `error_code=3`, `message="EXPIRED"`, relay không đổi; (b) Lần 2 khi đang `IN_FLIGHT` < 5 s bị bỏ qua âm thầm, sau khi có ACK thì phát lại ACK cũ y nguyên và relay chỉ đổi 1 lần; (c) Lệnh retained nhận ACK `error_code=2`, `message="INVALID_CMD"`; (d) Lệnh `T0 - 120` bị từ chối `EXPIRED` dựa trên neo tương đối.
+- **Timing / tolerance:** Cửa sổ `IN_FLIGHT` = 5 s ± 100 ms; dung lượng ring = 16 lệnh gần nhất; `ttl_seconds` kẹp `[1, 300]` s; độ lệch tương lai tối đa `300` s.
+- **Prohibited outcomes:** Thực thi lặp cùng một `command_id`; thực thi lệnh retained hoặc lệnh hết hạn; thao tác `cmd-webui` chiếm slot làm rớt lịch sử khử trùng MQTT.
+- **Operator instructions:**
+  1. Gửi lệnh JSON hợp lệ `command_id="cmd-dup-1"` tới `gateway/<gw_id>/device/relay_1/command`, xác nhận relay đổi trạng thái và có ACK.
+  2. Gửi lại đúng payload `command_id="cmd-dup-1"`, xác nhận serial log `Duplicate command 'cmd-dup-1'` và nhận ACK cũ mà relay không nháy.
+  3. Gửi lệnh `issued_at = now - 120`, `ttl_seconds = 30`, xác nhận ACK có `"error_code":3,"message":"EXPIRED"`.
+
+**FR-MQTT-07 — Live telemetry `v` + `ts` và backend ưu tiên `ts` (VD-08, VD-28)**
+- **Tier:** host (C host test `uplink.c` + Jest backend `telemetry_validation.test.js`) + manual
+- **Preconditions:** Gateway kết nối MQTT broker; backend đang subscribe `gateway/+/telemetry`.
+- **Stimulus:** (a) Khi `rtc_is_valid()=true`, phát sự kiện `EVT_BLE_DEVICE_DATA` (có và không có độ ẩm) và chờ telemetry định kỳ; (b) Gọi `time invalidate` (`rtc_is_valid()=false`), phát sự kiện BLE; (c) Backend nhận bản tin có `"ts"` hợp lệ khác giờ server 30 s, và một bản tin có `"ts"` sai kiểu/ngoài biên.
+- **Expected observation:** (a) Mọi payload trực tiếp đều có `"v":1` và `"ts":<epoch_utc>`; không có `"humidity"` khi `!has_humidity`; (b) Payload vẫn có `"v":1` nhưng **vắng** trường `"ts"`; (c) Backend lưu `recordedAt` đúng bằng `"ts"` hợp lệ; từ chối và log cảnh báo nếu `"ts"` không hợp lệ; dùng `now` nếu vắng `"ts"`.
+- **Timing / tolerance:** Payload BLE ≤ 256 byte, payload định kỳ ≤ 288 byte, không cắt cụt JSON; `ts` BLE chấp nhận `>= 1704067200`.
+- **Prohibited outcomes:** Bịa `"humidity":60`, gửi `"ts"` khi `!rtc_is_valid()`, hoặc backend bỏ qua `"ts"` hợp lệ và ghi đè bằng `now`.
+- **Operator instructions:**
+  1. Subscribe `gateway/<gw_id>/telemetry` bằng MQTTX, xác nhận bản tin định kỳ và BLE có `"v":1` và `"ts"` khớp UTC hiện tại.
+  2. Chạy `time invalidate` trên Serial CLI, đợi bản tin tiếp theo, xác nhận `"v":1` còn và `"ts"` đã bị bỏ.
+  3. Chạy `time sync` để khôi phục RTC.
+
+**FR-MQTT-09 — Xác thực thời gian X.509 & chờ NTP tối đa 20 s (VD-05)**
+- **Tier:** target / manual
+- **Preconditions:** Firmware bật `CONFIG_MBEDTLS_HAVE_TIME_DATE=y`; gateway có cấu hình Wi-Fi.
+- **Stimulus:** (a) Chạy `time invalidate` rồi `reboot` trong khi router vẫn có NTP; (b) Chặn UDP port 123 (NTP) trên router, chạy `time invalidate` rồi `reboot`; (c) Thử kết nối broker/server dùng cert có `valid_to` trước `2026-12-19` khi đang fallback.
+- **Expected observation:** (a) Serial log `[MQTT-TIME] Clock untrusted: deferring MQTTS up to 20s for NTP...`, sau khi NTP xong log `Clock synced via NTP/RTC; starting MQTTS with full X.509 time verification`; (b) Đúng sau 20 s log `[MQTT-TIME] FALLBACK: NTP timeout after 20s! Starting MQTTS with build-floor cert check` và vẫn kết nối thành công; (c) Cert có `valid_to` trước ngày build bị từ chối với `MBEDTLS_X509_BADCERT_EXPIRED`.
+- **Timing / tolerance:** Thời gian chờ NTP tối đa: 20 s ± 1 s.
+- **Prohibited outcomes:** Treo offline vĩnh viễn khi mất NTP; chấp nhận chứng chỉ đã hết hạn trước ngày build firmware.
+- **Operator instructions:**
+  1. Mở Serial Monitor 115200 baud, gõ `time invalidate` rồi `reboot`.
+  2. Trường hợp chặn NTP: bấm đồng hồ, xác nhận sau ~20 s xuất hiện log `FALLBACK: NTP timeout after 20s!` và tiếp theo `[MQTT] Connected to broker`.
+  3. Mở lại NTP, xác nhận log `[MQTT-TIME] NTP recovered: fallback disabled`.
 
 **FR-MQTT-06 — Lệnh cloud và thử lại (MA-07, MA-08)**
 - **Tier:** manual · **Stimulus:** bật relay_4 từ web cloud; sau đó tắt router 30 s.
@@ -1995,7 +2043,7 @@ Chịu trách nhiệm lưu trữ, quản lý và cập nhật toàn bộ tham s�
 
 #### 4.12.3 Serial CLI (USB Serial/JTAG, `/dev/ttyACM0`)
 
-Bảng đầy đủ là output của lệnh `help` (`serial_cli.c:53–101`); FSD không chép lại để tránh lệch. Các nhóm: `status`, `time [set|sync]`, `sd status|mount`, `ble status|start|stop|reg|test`, `wifi status|scan|select|connect|reset`, `mqtt status|pub`, `config show|reset-pin|import|set wifi|set mqtt <uri> [interval_s]|set apikey|set gwid`, `rule list|add|test|delete|clear`, `schedule list|add|test|clear`, `alarm dismiss|snooze`, `screen`, `relay status|on|off|emergency`, `rgb`, `cmd send`, `test freeze|burst`, `system factory-reset`, `reboot`.
+Bảng đầy đủ là output của lệnh `help` (`serial_cli.c:53–101`); FSD không chép lại để tránh lệch. Các nhóm: `status`, `time [set|sync|invalidate]`, `sd status|mount`, `ble status|start|stop|reg|test`, `wifi status|scan|select|connect|reset`, `mqtt status|pub`, `config show|reset-pin|import|set wifi|set mqtt <uri> [interval_s]|set apikey|set gwid|set weblan <on|off>`, `rule list|add|test|delete|clear`, `schedule list|add|test|clear`, `alarm dismiss|snooze`, `screen`, `relay status|on|off|emergency`, `rgb`, `cmd send`, `test freeze|burst`, `system factory-reset`, `reboot`.
 
 **CFG-01 — `ble reg` lưu bền.** `ble reg <device_id> [mac]` ghi vào bảng cảm biến với `origin = local` **và** storage (§4.5 BA-01, BA-11). `[deviation]` — hiện chỉ RAM; đối soát 4.12.6; mục tiêu fw 2.3.0 · contract: FR-BLE-04, FR-BLE-08
 
@@ -2005,23 +2053,23 @@ Bảng đầy đủ là output của lệnh `help` (`serial_cli.c:53–101`); FS
 
 | Phương thức | Endpoint | Xác thực |
 |---|---|---|
-| GET | `/`, `/api/status`, `/api/telemetry`, `/api/devices`, `/api/rules`, `/api/schedules`, `/scan` | không |
-| POST | `/api/relay`, `/api/rules`, `/api/rules/test`, `/api/schedules`, `/api/alarm`, `/api/time`, `/api/mqtt/control`, `/api/softap/set_password` | API key |
-| DELETE | `/api/rules`, `/api/schedules` | API key |
-| GET/POST | `/api/wifi/saved`, `/api/wifi/save`, `/api/wifi/delete`, `/api/wifi/connect`, `/save` | API key **hoặc** client đang ở SoftAP |
-| POST | `/api/system/reboot`, `/api/system/factory_reset` (body `{"confirm":true}`, reset xưởng §4.4 WP-07), `/api/system/ota` | API key |
+| GET | `/` (HTML Dashboard / Setup), `/hotspot-detect.html`, `/generate_204`, `/gen_204`, `/connecttest.txt`, `/ncsi.txt` | không (chặn 403 trên LAN nếu `web_lan_enabled=false`) |
+| GET | `/api/status` | API key trên LAN (SoftAP được miễn **chỉ** khi chưa cấu hình Wi-Fi) |
+| GET | `/api/telemetry`, `/api/devices`, `/api/sensors`, `/api/rules`, `/api/schedules` | **API key bắt buộc** (VD-09) |
+| POST | `/api/relay`, `/api/sensors/register`, `/api/rules`, `/api/rules/test`, `/api/schedules`, `/api/alarm`, `/api/time`, `/api/mqtt/control`, `/api/softap/set_password` | API key |
+| DELETE | `/api/sensors`, `/api/rules`, `/api/schedules` | API key |
+| GET/POST | `/scan`, `/api/wifi/saved`, `/api/wifi/save`, `/api/wifi/delete`, `/api/wifi/connect`, `/save` | API key **hoặc** client đang ở SoftAP (`POST /save` mở khi chưa cấu hình Wi-Fi) |
+| POST | `/api/system/reboot`, `/api/system/factory_reset` (body `{"confirm":true}`, §4.4 WP-07), `/api/system/web_lan` (body `{"enabled":true\|false}`, VD-09), `/api/system/ota` (trailer `SOTA` 128 B ký ECDSA-P256, VD-06) | API key |
 
-API key gửi qua header `X-API-Key`, 8–32 ký tự, so sánh thời gian hằng.
+API key gửi qua header `X-API-Key`, 8–32 ký tự, so sánh thời gian hằng (`constant_time_eq()`). Trang Dashboard LAN lưu key trong `localStorage.k`, tự gửi kèm header `X-API-Key` và bật `prompt()` yêu cầu nhập lại nếu gặp HTTP `401`.
 
 **CFG-03 — Dữ liệu bí mật cần có mặt vật lý hoặc API key.** `GET /api/status` chỉ trả `claim_pin` khi client kết nối qua SoftAP hoặc gửi API key đúng. Không có → trường bị bỏ.
-- Lý do: bất kỳ thiết bị nào trong mạng LAN (khách, thiết bị IoT bị chiếm) hiện đọc được PIN → claim gateway trên cloud trước chủ nhà.
-- `[implemented]` — `has_valid_api_key()` (Đợt 2, fw 2.2.0); kiểm trên board: không key → không có `claim_pin`, có key → có
+- `[implemented]` — `has_valid_api_key()` (Đợt 2, fw 2.2.0 / 2.4.0)
 
 **CFG-04 — Không để lại bí mật dạng rõ trên thẻ SD.** Sau khi nạp `/sdcard/config.json` thành công vào NVS → **xoá** file (không đổi tên `.bak`). Nạp thất bại → giữ nguyên file, log lỗi.
-- Lý do: file `.bak` chứa mật khẩu Wi-Fi, API key, mật khẩu MQTT dạng rõ; ai rút thẻ cũng đọc được.
 - `[implemented]` — `config_manager.c` xoá file sau khi nạp, xoá luôn `config.json.bak` cũ (Đợt 2, fw 2.2.0)
 
-**CFG-05 — GET không xác thực chỉ trả dữ liệu không nhạy cảm.** Danh sách rule/lịch/cảm biến và telemetry được coi là không nhạy cảm trong LAN gia đình (chấp nhận rủi ro, ghi rõ). Mọi thao tác ghi cần API key. `[implemented]`
+**CFG-05 — Bắt buộc API key cho mọi `/api/*` trên LAN & nút tắt/bật Web LAN (VD-09).** Mọi endpoint `/api/*` khi truy cập từ LAN đều gọi `check_api_auth(req)` (trả `401` nếu thiếu/sai `X-API-Key`, `403` `{"error":"Web LAN disabled"}` nếu `web_lan_enabled=false`). Hỗ trợ bật/tắt qua `POST /api/system/web_lan` (`{"enabled":true|false}`) và CLI `config set weblan <on|off>`, lưu NVS key `web_lan_en` (mặc định `true`). Khi tắt mà không ở chế độ SoftAP, HTTP server tự dừng sau độ trễ ngắn. `[implemented]` — fw 2.4.0
 
 #### 4.12.5 Verification Contracts — Config Manager & Local Web Server
 
@@ -2046,6 +2094,19 @@ API key gửi qua header `X-API-Key`, 8–32 ký tự, so sánh thời gian hằ
   3. Gõ `ble reg sensor_balcony 22:33:44:55:66:77` và xác nhận kết quả thành công.
   4. Gõ `ble status` thấy cảm biến `sensor_balcony` xuất hiện trong danh sách giám sát.
 
+**Verification Contract — FR-CFG-03: Bắt buộc API key mọi `/api/*` trên LAN & tắt/bật Web LAN (VD-09)**
+- **Tier:** target / manual
+- **Preconditions:** Gateway đã kết nối Wi-Fi LAN (biết IP, vd `192.168.1.50`) và có API key (lấy qua `config show` trên Serial CLI).
+- **Stimulus:** (a) Gọi `GET /api/status`, `GET /api/telemetry`, `GET /api/rules`, `GET /api/devices` không kèm `X-API-Key`; (b) Mở Dashboard LAN trên trình duyệt và nhập API key; (c) Gọi `POST /api/system/web_lan` body `{"enabled":false}` kèm API key (hoặc `config set weblan off` trên CLI); (d) Gọi `config set weblan on`.
+- **Expected observation:** (a) Tất cả trả HTTP `401 Unauthorized`; (b) Trình duyệt lưu key vào `localStorage.k`, tải lại trang tự gắn `X-API-Key` và hiển thị đầy đủ dữ liệu; (c) Trả `{"status":"ok","web_lan_enabled":false}`, lưu NVS `web_lan_en=0`, sau đó truy cập LAN nhận `403` hoặc connection refused (sau khi server dừng); (d) Sau `weblan on`, web LAN hoạt động trở lại bình thường.
+- **Timing / tolerance:** Phản hồi `401`/`403` ≤ 200 ms; giữ trạng thái qua reboot.
+- **Prohibited outcomes:** Bất kỳ endpoint `/api/*` nào trên LAN trả `200` khi không có `X-API-Key` hợp lệ; mất giá trị `web_lan_en` sau khi reboot.
+- **Operator instructions:**
+  1. Từ máy tính cùng LAN: `curl -i http://<ip>/api/status` và `curl -i http://<ip>/api/telemetry` → xác nhận đều trả `401`.
+  2. Thêm `-H "X-API-Key: <key>"` → xác nhận trả `200` và có dữ liệu JSON.
+  3. Mở `http://<ip>/` trên trình duyệt, nhập API key khi được hỏi, tải lại trang (F5) và xác nhận không phải nhập lại (`localStorage.k`).
+  4. Chạy `config set weblan off` trên Serial CLI, thử `curl http://<ip>/api/status` → xác nhận bị từ chối; sau đó chạy `config set weblan on` để bật lại.
+
 ---
 
 ### 4.13 Module: Task Supervisor & Watchdog (`supervisor.h/.c`)
@@ -2060,6 +2121,7 @@ API key gửi qua header `X-API-Key`, 8–32 ký tự, so sánh thời gian hằ
 | SUP-04 | **Ghi mọi lý do reset:** lúc boot đọc `esp_reset_reason()` (panic, brownout, TWDT, supervisor…), in `[BOOT] reset_reason=<...>`, đưa vào `announce` và `crash.log` (§4.11 SD-05) | `[implemented]` — announce có `reset_reason`; board: `test freeze event_bus` → `reset_reason=supervisor task=event_bus` trong `crash.log` (Đợt 2, fw 2.2.0) |
 | SUP-05 | **Chống bootloop tối giản:** đếm số lần reset bất thường liên tiếp (RTC memory, xoá sau 120 s chạy ổn định). ≥ 3 → boot ở chế độ an toàn: **không nạp** rule/lịch từ storage, relay giữ LOW, Wi-Fi/MQTT/web vẫn chạy để sửa cấu hình; OLED hiện `SAFE MODE` | `[implemented]` — RTC_NOINIT, xoá sau 120 s (Đợt 2, fw 2.2.0) |
 | SUP-06 | Mặt nạ động khi thiếu SD/OLED | `[dropped]` **Bỏ** — `sd_log_task`, `display_task` vẫn chạy và báo nhịp tim khi thiếu phần cứng (đối soát 4.13.3) |
+| SUP-07 | **Xác nhận OTA hợp lệ sau ổn định (VD-06):** sau `120 s` (`BOOTLOOP_STABLE_S`), `!s_safe_mode` và cả 7/7 task đều sống (`alive_m == 0x7F`), nếu partition đang chạy có trạng thái `ESP_OTA_IMG_PENDING_VERIFY` → gọi `esp_ota_mark_app_valid_cancel_rollback()`. Ngược lại (crash/TWDT/stall trong 120 s đầu) → bootloader tự rollback về slot cũ | `[implemented]` (Đợt 2, fw 2.4.0) |
 
 Các mô tả bên dưới (từ v1.0) chỉ còn giá trị tham khảo ở những điểm không mâu thuẫn với bảng trên. Log thật: `[SYS HEALTH] Active: 0x7F | Alive: 0x7F` và `[SUP] CRASH DUMP DETECTED FROM PREVIOUS RUN!`.
 
@@ -2994,12 +3056,12 @@ Bảng topic chuẩn (hướng, QoS, retain, trạng thái) nằm **duy nhất**
 
 Tất cả payload là JSON UTF-8.
 
-**`telemetry`** (GW → cloud, QoS 0) — §4.6 MA-09:
+**`telemetry`** (GW → cloud, QoS 0) — §4.6 MA-09 (VD-08, VD-28):
 ```json
-{"device_id": "sensor_temp_01", "temperature": 28.5, "humidity": 61.0,
- "valid": true, "measured_at": 1765612800, "time_trusted": true, "source": "ble"}
+{"v": 1, "device_id": "sensor_temp_01", "temperature": 28.50, "humidity": 61.00,
+ "ts": 1765612800, "uptime_s": 86400, "valid": true}
 ```
-`humidity` vắng mặt khi cảm biến không đo (§4.5 BA-05). `source` = `test` cho dữ liệu bơm từ CLI.
+`v` luôn bằng `1`. `humidity` vắng mặt khi cảm biến không đo (§4.5 BA-05). `ts` (UTC epoch) **chỉ** có mặt khi `rtc_is_valid() == true` và bị bỏ khi đồng hồ chưa tin cậy. Bản tin định kỳ gateway: `{"v":1[,"ts":...],"uptime_s":...,"free_heap":...,"ip":"...","rtc_time":"..."[,"temperature":...,"humidity":...]}`. Backend (`broker.js`) ưu tiên `data.ts ?? data.timestamp` làm `recordedAt` sau khi kiểm tra hợp lệ; từ chối bản tin nếu `ts` sai định dạng/ngoài biên.
 
 **`config/devices`** (cloud → GW, QoS 1, **retained**; v1.3, BA-11, BE-19) — `[deviation]` mục tiêu fw 2.3.0:
 ```json
@@ -3033,7 +3095,7 @@ Một đối tượng cho mỗi bản tin; `humidity` vắng khi gói không có
 {"command_id": "550e8400-...", "success": false, "error_code": 3,
  "message": "Cannot turn ON Heater while Fan is running", "executed_at": 1765612801}
 ```
-`error_code`: 0 OK, 2 action không hỗ trợ, 3 interlock, 4 dwell, 5 lockout, 6 chống rung, 7 không có cảm biến tươi, 8 `EXPIRED` (§4.6 MA-04).
+`error_code` (`mqtt_cmd_guard.h`): `0` OK, `1` TIMEOUT, `2` `INVALID_CMD` (thiếu trường, retained, `issued_at < 1704067200`), `3` `EXPIRED` (quá hạn TTL hoặc lệch tương lai > 300 s). *(Chú thích lịch sử: bản v1.0 liệt kê thêm các mã interlock/dwell/lockout của Đợt R; mã thực tế trong fw 2.4.0 dùng 0..3).*
 
 **`status`** (retained): `"online"` / `"offline"` (LWT).
 
@@ -3356,7 +3418,19 @@ Hệ thống bảo mật ở 3 cấp độ: Backend API, MQTT Broker, và ESP32 
 **Verification Contract — FR-SEC-04: PIN không lộ (CFG-03, MA-05)**
 - **Tier:** manual
 - **Stimulus:** từ máy tính trong LAN: `curl http://<ip>/api/status`; rồi thêm `-H "X-API-Key: <key>"`.
-- **Expected:** lần một không có `claim_pin`; lần hai có. OLED trang 4/4 vẫn hiện PIN.
+- **Expected:** lần một trả `401` (VD-09) không lộ bất kỳ dữ liệu nào; lần hai trả `200` và có `claim_pin`. OLED trang 4/4 vẫn hiện PIN.
+
+**Verification Contract — FR-SEC-05: OTA ký số ECDSA-P256, chống hạ cấp & Rollback (VD-06)**
+- **Tier:** host (`ota_verify` unit test) + target / manual
+- **Preconditions:** Firmware bật `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`; ảnh OTA được ký bằng `scripts/ota/sign_firmware.py` tạo trailer **128 byte** (`"SOTA"`, `version=1`, `reserved=0`, `sig_len` uint16 LE, chữ ký DER ECDSA-P256 SHA-256 đệm `0x00` tới 120 byte).
+- **Stimulus:** (a) `POST /api/system/ota` với `.bin` chưa ký hoặc sửa 1 byte nội dung/chữ ký; (b) `POST /api/system/ota` với `.bin` đã ký nhưng `PROJECT_VER` thấp hơn phiên bản đang chạy (vd `2.3.3` < `2.4.0`); (c) `POST /api/system/ota` với `.bin` đã ký hợp lệ `>=` phiên bản hiện tại, đợi reboot và chạy ổn định 120 s (7/7 task sống, không Safe Mode); (d) Bản thử cố ý crash/TWDT trong 120 s đầu sau OTA.
+- **Expected observation:** (a) Không ghi đè boot partition, trả HTTP `400` (payload ≤ 128 B / ảnh lỗi) hoặc `403 Forbidden` (`{"error":"Invalid signature"}`); (b) Trả HTTP `409 Conflict` (`{"error":"Downgrade rejected"}`); (c) Trả `200 OK`, reboot vào slot mới ở trạng thái `ESP_OTA_IMG_PENDING_VERIFY`, sau 120 s log `[SUP] OTA app marked VALID after 120s (7/7 tasks healthy)`; (d) Bootloader tự rollback về slot cũ.
+- **Timing / tolerance:** Cửa sổ ổn định trước khi xác nhận OTA: `120 s` ± 2 s.
+- **Prohibited outcomes:** Nạp ảnh không chữ ký / sai chữ ký; cho phép hạ cấp phiên bản; bỏ sót rollback khi ảnh mới bị crash trong 120 s đầu.
+- **Operator instructions:**
+  1. Ký firmware: `python3 scripts/ota/sign_firmware.py firmware/build/smart_clock_gateway.bin -k <path_to_private_key.pem> -o /tmp/fw.signed.bin`.
+  2. Thử upload bản chưa ký: `curl -i -X POST -H "X-API-Key: <key>" --data-binary @firmware/build/smart_clock_gateway.bin http://<ip>/api/system/ota` → xác nhận `403`.
+  3. Upload bản đã ký `/tmp/fw.signed.bin` → xác nhận `200 OK`, theo dõi Serial Monitor 120 s thấy `[SUP] OTA app marked VALID after 120s (7/7 tasks healthy)`.
 
 #### 12.4.2 NVS Encryption — Cảnh báo độ phức tạp
 

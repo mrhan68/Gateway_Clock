@@ -102,6 +102,7 @@ bool app_rtc_set_time(const struct tm *timeinfo)
                  ti.tm_year + 1900, ti.tm_mon + 1, ti.tm_mday, ti.tm_hour, ti.tm_min, ti.tm_sec);
     }
     s_time_trusted = true;   // RTC-03: manual set
+    event_bus_post(EVT_TIME_SYNCED, NULL, 0, false);
     return true;
 }
 
@@ -121,6 +122,7 @@ static void time_sync_notification_cb(struct timeval *tv)
     }
 
     s_time_trusted = true;   // RTC-03/RTC-05
+    event_bus_post(EVT_TIME_SYNCED, NULL, 0, false);
 
     // Stop SNTP between syncs (no background UDP), re-sync in 24 h ± 10 min (RTC-05)
     esp_sntp_stop();
@@ -248,4 +250,31 @@ void app_rtc_get_formatted_time(char *buf, size_t max_len)
 bool rtc_is_valid(void)
 {
     return s_time_trusted;   // RTC-03: explicit flag, not inferred from the year
+}
+
+void app_rtc_invalidate(void)
+{
+    if (s_ntp_resync_timer != NULL) {
+        esp_timer_stop(s_ntp_resync_timer);
+    }
+
+    if (s_ds3231_present) {
+        // Write 2000-01-01 00:00:00 with month bit 7 (RTC_DS3231_UTC_FLAG) cleared
+        uint8_t data[8] = { 0x00, 0x00, 0x00, 0x00, 0x07, 0x01, 0x01, 0x00 };
+        i2c_cmd_handle_t cmd = i2c_cmd_link_create();
+        i2c_master_start(cmd);
+        i2c_master_write_byte(cmd, (DS3231_I2C_ADDR << 1) | I2C_MASTER_WRITE, true);
+        i2c_master_write(cmd, data, 8, true);
+        i2c_master_stop(cmd);
+        esp_err_t ret = i2c_master_cmd_begin(I2C_MASTER_PORT, cmd, pdMS_TO_TICKS(50));
+        i2c_cmd_link_delete(cmd);
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "[RTC] Failed to write invalidated time to DS3231 (err=0x%x)", ret);
+        }
+    }
+
+    s_time_trusted = false;
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 0 };
+    settimeofday(&tv, NULL);
+    ESP_LOGW(TAG, "[RTC] Clock invalidated (DS3231 year=2000, UTC flag cleared, s_time_trusted=false, epoch=0)");
 }

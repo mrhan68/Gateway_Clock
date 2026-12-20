@@ -89,6 +89,15 @@ int main(int argc, char **argv) {
     printf("\n--- [Suite 14: SD CSV sync policy (GOAL-034)] ---\n");
     run_sd_csv_sync_tests();
 
+    printf("\n--- [Suite 15: MQTT command idempotency & TTL guard (VD-26)] ---\n");
+    run_mqtt_cmd_guard_tests();
+
+    printf("\n--- [Suite 16: Signed OTA trailer, ECDSA-P256 & semver (VD-06)] ---\n");
+    run_ota_verify_tests();
+
+    printf("\n--- [Suite 17: Uplink direct telemetry payload (GOAL-065 / VD-08)] ---\n");
+    run_uplink_payload_tests();
+
     printf("\n=====================================================\n");
     if (g_tests_failed == 0) {
         printf(" ALL TESTS PASSED (%d/%d tests successful)\n", g_tests_run, g_tests_run);

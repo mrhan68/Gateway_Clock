@@ -15,7 +15,7 @@ Smart Clock Gateway sử dụng vi điều khiển Espressif ESP32-S3 với vi k
 flowchart TB
     subgraph ESP32S3["ESP32-S3 SoC (Xtensa Dual-Core LX7 @ 160MHz)"]
         subgraph CORE0["Core 0: Real-Time, I/O & Automation Domain"]
-            SUP["supervisor_task (Prio 7, HW TWDT 15s)"]
+            SUP["supervisor_task (Prio 7, HW TWDT 10s, Task Stall 15s)"]
             EVT["event_dispatcher (Prio 6, Queue 64 slots)"]
             BLE["ble_scan_task (Prio 5, NimBLE Passive Observer)"]
             SCH["scheduler_task (Prio 4, DS3231 RTC / Alarms)"]
@@ -178,7 +178,7 @@ Hệ thống được thiết kế vận hành độc lập **100% trong 512 KB 
 
 - **OLED Framebuffer (8 KB):** Cấp phát static mảng 8192 Bytes ngay trên Internal SRAM. Nhờ đó, driver SSD1327 truyền dữ liệu qua I2C DMA tốc độ 400kHz tức thời mà không cần qua giao diện SPI PSRAM chậm chạp.
 - **Hàng đợi Event Bus (64 slots):** Chỉ chiếm $64 \times 16 = 1024$ Bytes trên Internal SRAM.
-- `/* ponytail: YAGNI & Tiết kiệm chi phí - Loại bỏ hoàn toàn ngoại vi PSRAM 8MB. Toàn bộ firmware chạy gọn gàng trong 512KB SRAM nội; heap khả dụng ~250KB đủ đáp ứng cùng lúc 64 event bus payloads, bộ đệm cJSON và kết nối MQTT/Web Server. */`
+- `/* ponytail: YAGNI & Tiết kiệm chi phí - Loại bỏ hoàn toàn ngoại vi PSRAM 8MB. Toàn bộ firmware chạy gọn gàng trong 512KB SRAM nội; heap khả dụng ~250KB ở trạng thái rỗi (~60–65KB khi chạy đồng thời MQTTS, NimBLE và Web Server) đủ đáp ứng 64 event bus payloads và bộ đệm cJSON. */`
 
 ### 4.3 Chiến Lược Cập Nhật Firmware OTA Hai Khe (Dual-Slot Rollback)
 
@@ -187,14 +187,14 @@ Hệ thống áp dụng cơ chế **A/B Dual-Slot OTA Update** chuẩn ESP-IDF v
 ```mermaid
 stateDiagram-v2
     [*] --> Running_Slot_0 : Boot from ota_0
-    Running_Slot_0 --> Downloading_OTA : Backend phát tín hiệu OTA
+    Running_Slot_0 --> Downloading_OTA : HTTP POST /api/system/ota (kèm trailer SOTA 128B)
     Downloading_OTA --> Flash_Slot_1 : Ghi firmware vào ota_1
-    Flash_Slot_1 --> Set_Pending_Verify : esp_ota_set_boot_partition(ota_1)
+    Flash_Slot_1 --> Set_Pending_Verify : Xác thực ECDSA-P256 & semver -> esp_ota_set_boot_partition(ota_1)
     Set_Pending_Verify --> Reboot : esp_restart()
 
     state "Kiểm Tra Sau Boot (Post-Boot Health Check)" as Check {
         Reboot --> Probe_Firmware : Boot từ ota_1 (Trạng thái PENDING_VERIFY)
-        Probe_Firmware --> Confirm_Healthy : 7 Tasks nạp thành công & Mask 0x7F ổn định 60s
+        Probe_Firmware --> Confirm_Healthy : 7 Tasks alive (0x7F), !s_safe_mode ổn định 120s
         Probe_Firmware --> Crash_Or_Hang : Crash / TWDT Timeout 15s / Assert Fail
     }
 
@@ -205,9 +205,9 @@ stateDiagram-v2
     Rollback_Triggered --> Running_Slot_0 : Tự động lùi về ota_0 an toàn
 ```
 
-1. Firmware mới được tải qua Wi-Fi và ghi từng block vào slot đối xứng (`ota_1`).
-2. Bootloader đánh dấu trạng thái phân vùng mới là `ESP_OTA_IMG_PENDING_VERIFY`.
-3. Sau khi khởi động lại, `supervisor_task` bắt đầu chu kỳ đếm an toàn **60 giây**. Nếu toàn bộ 7 production tasks đều báo danh Heartbeat bình thường, mạng kết nối ổn định và không phát sinh Kernel Panic, hệ thống gọi hàm `esp_ota_mark_app_valid_cancel_rollback()` để cố định bản cập nhật.
+1. Firmware mới được tải qua `POST /api/system/ota` kèm **trailer 128-byte `SOTA`** chứa chữ ký **ECDSA-P256 SHA-256** (`ota_verify.c`) và ghi từng block vào slot đối xứng (`ota_1`). Trước khi chuyển phân vùng boot (`esp_ota_set_boot_partition()`), hệ thống xác thực chữ ký ECDSA-P256 và kiểm tra chống hạ cấp phiên bản qua `ota_semver_compare()` (`new_ver >= cur_ver`, từ chối `409 Conflict` nếu thấp hơn).
+2. Bootloader (`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`) đánh dấu trạng thái phân vùng mới là `ESP_OTA_IMG_PENDING_VERIFY`.
+3. Sau khi khởi động lại, `supervisor_task` bắt đầu chu kỳ đếm an toàn **120 giây** (`BOOTLOOP_STABLE_S`). Nếu toàn bộ 7 production tasks đều sống (`alive_m == 0x7F`) và không ở Safe Mode (`!s_safe_mode`), hệ thống gọi `esp_ota_mark_app_valid_cancel_rollback()` để cố định bản cập nhật.
 4. Nếu xảy ra hiện tượng Crash Loop, TWDT kích hoạt reset hoặc task bị deadlock trong giai đoạn kiểm định, chip ESP32-S3 tự động hoàn nguyên (Rollback) về phân vùng đang chạy ổn định trước đó.
 
 ---
@@ -222,7 +222,7 @@ Hệ thống tuân thủ nghiêm ngặt quy trình khởi động 16 bước đ�
 [BƯỚC 1]  nvs_flash_init()                   -> Tham số Wi-Fi, System, Timezone
 [BƯỚC 2]  event_bus_init()                   -> Khởi tạo Event Queue trung tâm (64 slots)
 [BƯỚC 3]  relay_controller_init()            -> Fail-safe phần cứng: Kéo GPIO 15..18 LOW ngay
-[BƯỚC 4]  supervisor_init()                  -> Kích hoạt Task Supervisor (Mask 0x7F, TWDT 15s)
+[BƯỚC 4]  supervisor_init()                  -> Kích hoạt Task Supervisor (Mask 0x7F, TWDT 10s / Stall 15s)
 [BƯỚC 5]  app_rtc_init()                     -> Khởi tạo RTC DS3231 I2C0 & Nạp TZ ICT-7
 [BƯỚC 6]  display_init()                     -> VẼ MÀN HÌNH ĐỒNG HỒ NGAY! (KPI-BOOT-01 < 1.5s)
 [BƯỚC 7]  storage_init()                     -> Gắn kết phân vùng LittleFS /storage

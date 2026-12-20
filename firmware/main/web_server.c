@@ -10,8 +10,10 @@
 #include "esp_timer.h"
 #include "esp_http_server.h"
 #include "esp_ota_ops.h"
+#include "esp_app_desc.h"
 #include "lwip/sockets.h"
 #include "cJSON.h"
+#include "ota_verify.h"
 #include "rule_engine.h"
 #include "scheduler.h"
 #include "sd_logger.h"
@@ -47,14 +49,32 @@ static bool has_valid_api_key(httpd_req_t *req) {
     return cfg && cfg->api_key[0] != '\0' && constant_time_eq(key_hdr, cfg->api_key);
 }
 
-static bool check_api_auth(httpd_req_t *req) {
-    char key_hdr[40];
-    if (httpd_req_get_hdr_value_str(req, "X-API-Key", key_hdr, sizeof(key_hdr)) == ESP_OK) {
-        const gateway_config_t *cfg = config_manager_get();
-        if (cfg && cfg->api_key[0] != '\0' && constant_time_eq(key_hdr, cfg->api_key)) {
-            return true;
-        }
+static bool is_softap_client(httpd_req_t *req);
+
+static inline void set_common_headers(httpd_req_t *req, const char *content_type)
+{
+    if (content_type) {
+        httpd_resp_set_type(req, content_type);
     }
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_set_hdr(req, "Connection", "close");
+}
+
+static bool check_lan_access(httpd_req_t *req) {
+    if (is_softap_client(req)) return true;
+    const gateway_config_t *cfg = config_manager_get();
+    if (cfg && !cfg->web_lan_enabled) {
+        httpd_resp_set_status(req, "403 Forbidden");
+        set_common_headers(req, "application/json");
+        httpd_resp_sendstr(req, "{\"error\":\"Web LAN disabled\"}");
+        return false;
+    }
+    return true;
+}
+
+static bool check_api_auth(httpd_req_t *req) {
+    if (!check_lan_access(req)) return false;
+    if (has_valid_api_key(req)) return true;
     httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Missing or invalid X-API-Key header");
     return false;
 }
@@ -255,6 +275,7 @@ static const char DASHBOARD_HTML[] =
 "<span id='wifi-badge' class='badge orange'>Wi-Fi: ...</span>"
 "<span id='mqtt-badge' class='badge orange'>MQTT: ...</span>"
 "<span id='heap-badge' class='badge'>RAM: -- KB</span>"
+"<button type='button' class='btn btn-secondary' style='padding:4px 10px;font-size:12px;' onclick='promptApiKey()'>🔑 Khóa API</button>"
 "</div>"
 "</header>"
 "<div class='tabs'>"
@@ -413,6 +434,11 @@ static const char DASHBOARD_HTML[] =
 "<button type='submit' class='btn btn-primary'>Cập Nhật Mật Khẩu SoftAP</button>"
 "</form>"
 "</div>"
+"<div class='card' style='margin-bottom:16px;'>"
+"<div class='card-title'><span>Bảo Mật Web Cục Bộ (Web LAN)</span><span id='web-lan-badge' class='badge green'>ĐANG BẬT</span></div>"
+"<p style='font-size:13px;color:#8b949e;margin-bottom:12px;'>Tắt cổng HTTP 80 trên mạng LAN sau khi cấu hình xong (vẫn mở lại qua SoftAP khi nhấn giữ nút GPIO 7 ≥ 3s hoặc serial CLI).</p>"
+"<button type='button' id='btn-web-lan' class='btn btn-danger' onclick='toggleWebLan()'>🔒 Tắt Web LAN</button>"
+"</div>"
 "<div class='card'>"
 "<div class='card-title'><span>Bảo Trì Thiết Bị</span></div>"
 "<div style='display:flex;gap:12px;flex-wrap:wrap;'>"
@@ -423,7 +449,48 @@ static const char DASHBOARD_HTML[] =
 "</div>"
 "</div>"
 "<script>"
-"function api(u,o){o=o||{};o.headers=Object.assign({},o.headers,{'X-API-Key':localStorage.k||''});return fetch(u,o).then(r=>{if(r.status==401){var k=prompt('API key (serial: config show)');if(k){localStorage.k=k;return api(u,o);}}return r;});}"
+"var s_authPrompting = false;"
+"var s_authBlocked = false;"
+"var s_webLanEnabled = true;"
+"function promptApiKey() {"
+"  var k = prompt('Nhập API key (serial: config show):', localStorage.k || '');"
+"  if (k !== null && k.trim()) { localStorage.k = k.trim(); s_authBlocked = false; location.reload(); }"
+"}"
+"function api(u, o, isRetry) {"
+"  o = o || {};"
+"  var usedKey = localStorage.k || '';"
+"  o.headers = Object.assign({}, o.headers, {'X-API-Key': usedKey});"
+"  return fetch(u, o).then(function(r) {"
+"    if (r.status === 401) {"
+"      if (!isRetry && (localStorage.k || '') && (localStorage.k || '') !== usedKey) { return api(u, o, true); }"
+"      if (!isRetry && !s_authBlocked && !s_authPrompting) {"
+"        s_authPrompting = true;"
+"        try {"
+"          var k = prompt('API key (serial: config show):', localStorage.k || '');"
+"          if (k !== null && k.trim()) { localStorage.k = k.trim(); s_authBlocked = false; return api(u, o, true); }"
+"          s_authBlocked = true;"
+"        } finally { s_authPrompting = false; }"
+"      }"
+"      if (isRetry) { s_authBlocked = true; }"
+"      throw new Error('HTTP 401');"
+"    }"
+"    return r;"
+"  });"
+"}"
+"function updateWebLanUi(en) {"
+"  s_webLanEnabled = !!en;"
+"  var b = document.getElementById('web-lan-badge');"
+"  var btn = document.getElementById('btn-web-lan');"
+"  if (b) { b.innerText = s_webLanEnabled ? 'ĐANG BẬT' : 'ĐANG TẮT'; b.className = s_webLanEnabled ? 'badge green' : 'badge orange'; }"
+"  if (btn) { btn.innerText = s_webLanEnabled ? '🔒 Tắt Web LAN' : '🔓 Bật Web LAN'; btn.className = s_webLanEnabled ? 'btn btn-danger' : 'btn btn-on'; }"
+"}"
+"function toggleWebLan() {"
+"  var next = !s_webLanEnabled;"
+"  if (!next && !confirm('Tắt Web LAN cổng 80 trên mạng nội bộ? Bạn vẫn mở lại được bằng giữ nút GPIO 7 >= 3s hoặc serial CLI.')) return;"
+"  api('/api/system/web_lan', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ enabled: next }) })"
+"    .then(r => r.json()).then(d => { updateWebLanUi(d.web_lan_enabled); alert(next ? 'Đã bật Web LAN!' : 'Đã tắt Web LAN!'); })"
+"    .catch(e => alert('Lỗi: ' + e));"
+"}"
 "var s_relays = [0, 0, 0, 0];"
 "function switchTab(id, btn) {"
 "  document.querySelectorAll('.tab-content').forEach(el => el.classList.remove('active'));"
@@ -441,7 +508,7 @@ static const char DASHBOARD_HTML[] =
 "function mkTd(tr, txt) { var td = document.createElement('td'); td.textContent = txt; tr.appendChild(td); return td; }"
 "function fmtV(v) { return (typeof v === 'number' && isFinite(v)) ? v.toFixed(1) : '--'; }"
 "function fetchSensors() {"
-"  fetch('/api/sensors').then(r => r.json()).then(d => {"
+"  api('/api/sensors').then(r => r.json()).then(d => {"
 "    var rb = document.getElementById('sensors-reg-body');"
 "    var db = document.getElementById('sensors-disc-body');"
 "    var sel = document.getElementById('new-rule-sensor');"
@@ -482,7 +549,8 @@ static const char DASHBOARD_HTML[] =
 "  document.getElementById('sched-cmd-box').style.display = isAuto ? 'block' : 'none';"
 "}"
 "function fetchStatus() {"
-"  fetch('/api/status',{headers:{'X-API-Key':localStorage.k||''}}).then(r => r.json()).then(d => {"
+"  api('/api/status').then(r => r.json()).then(d => {"
+"    if (d.web_lan_enabled !== undefined) updateWebLanUi(d.web_lan_enabled);"
 "    if (d.imei) document.getElementById('gw-imei').innerText = d.imei;"
 "    if (d.claim_pin) document.getElementById('gw-pin').innerText = d.claim_pin;"
 "    if (d.mac_address) document.getElementById('gw-mac').innerText = d.mac_address;"
@@ -507,7 +575,7 @@ static const char DASHBOARD_HTML[] =
 "  }).catch(e => console.error(e));"
 "}"
 "function fetchTelemetry() {"
-"  fetch('/api/telemetry').then(r => r.json()).then(d => {"
+"  api('/api/telemetry').then(r => r.json()).then(d => {"
 "    if (d.temp !== undefined) document.getElementById('temp-val').innerText = d.temp.toFixed(1);"
 "    document.getElementById('hum-val').innerText = fmtV(d.hum);"
 "    var tSt = document.getElementById('temp-status');"
@@ -541,7 +609,7 @@ static const char DASHBOARD_HTML[] =
 "  }).catch(e => alert('Lỗi gửi lệnh relay: ' + e));"
 "}"
 "function fetchRules() {"
-"  fetch('/api/rules').then(r => r.json()).then(rules => {"
+"  api('/api/rules').then(r => r.json()).then(rules => {"
 "    var tbody = document.getElementById('rules-table-body');"
 "    tbody.innerHTML = '';"
 "    if (!rules || rules.length === 0) {"
@@ -594,7 +662,7 @@ static const char DASHBOARD_HTML[] =
 "  }).catch(e => alert('Lỗi: ' + e));"
 "}"
 "function fetchSchedules() {"
-"  fetch('/api/schedules').then(r => r.json()).then(list => {"
+"  api('/api/schedules').then(r => r.json()).then(list => {"
 "    var tbody = document.getElementById('schedules-table-body');"
 "    if (!tbody) return;"
 "    tbody.innerHTML = '';"
@@ -792,7 +860,7 @@ static const char DASHBOARD_HTML[] =
 "  var sel = document.getElementById('wifi-ssid-select');"
 "  st.innerText = 'Đang tìm kiếm sóng Wi-Fi...';"
 "  var url = force ? '/scan?refresh=1' : '/scan';"
-"  fetch(url).then(r => r.json()).then(list => {"
+"  api(url).then(r => r.json()).then(list => {"
 "    if (!force && list.length === 0 && !s_wifiScanAutoTried) {"
 "      s_wifiScanAutoTried = true;"
 "      fetchWifiScan(true);"
@@ -826,17 +894,9 @@ static const char DASHBOARD_HTML[] =
 // HTTP HANDLERS
 // ==========================================
 
-static inline void set_common_headers(httpd_req_t *req, const char *content_type)
-{
-    if (content_type) {
-        httpd_resp_set_type(req, content_type);
-    }
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-    httpd_resp_set_hdr(req, "Connection", "close");
-}
-
 static esp_err_t get_dashboard_handler(httpd_req_t *req)
 {
+    if (!check_lan_access(req)) return ESP_OK;
     set_common_headers(req, "text/html; charset=utf-8");
     const gateway_config_t *cfg = config_manager_get();
     if (!cfg || (!wifi_provisioning_is_configured() && is_softap_client(req))) {
@@ -847,6 +907,9 @@ static esp_err_t get_dashboard_handler(httpd_req_t *req)
 
 static esp_err_t get_status_handler(httpd_req_t *req)
 {
+    if (!(is_softap_client(req) && !wifi_provisioning_is_configured())) {
+        if (!check_api_auth(req)) return ESP_OK;
+    }
     cJSON *root = cJSON_CreateObject();
     if (!root) {
         httpd_resp_send_500(req);
@@ -886,6 +949,7 @@ static esp_err_t get_status_handler(httpd_req_t *req)
     cJSON_AddNumberToObject(root, "sync_queue_unacked", (double)sq_unacked);
     cJSON_AddNumberToObject(root, "ram_fallback_count", sd_logger_get_ram_fallback_count());
     cJSON_AddBoolToObject(root, "alarm_active", display_is_alarm_active());
+    cJSON_AddBoolToObject(root, "web_lan_enabled", cfg ? cfg->web_lan_enabled : true);
 
     char *resp_str = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -921,6 +985,7 @@ static void add_rounded_number(cJSON *root, const char *key, float val)
 
 static esp_err_t get_telemetry_handler(httpd_req_t *req)
 {
+    if (!check_api_auth(req)) return ESP_OK;
     float temp = display_get_latest_temp();
     float hum = display_get_latest_hum();
     bool valid = display_get_latest_valid();
@@ -1001,6 +1066,7 @@ static esp_err_t post_relay_handler(httpd_req_t *req)
 
 static esp_err_t get_rules_handler(httpd_req_t *req)
 {
+    if (!check_api_auth(req)) return ESP_OK;
     automation_rule_t *rules = (automation_rule_t *)calloc(MAX_RULES, sizeof(automation_rule_t));
     if (!rules) {
         httpd_resp_send_500(req);
@@ -1192,11 +1258,13 @@ static esp_err_t send_cjson_response(httpd_req_t *req, cJSON *root)
 
 static esp_err_t get_devices_handler(httpd_req_t *req)
 {
+    if (!check_api_auth(req)) return ESP_OK;
     return send_cjson_response(req, ble_adapter_get_devices_json());
 }
 
 static esp_err_t get_sensors_handler(httpd_req_t *req)
 {
+    if (!check_api_auth(req)) return ESP_OK;
     cJSON *root = cJSON_CreateObject();
     if (!root) {
         httpd_resp_send_500(req);
@@ -1273,6 +1341,7 @@ static void parse_repeat_days_str_local(const char *str, bool out_days[7])
 
 static esp_err_t get_schedules_handler(httpd_req_t *req)
 {
+    if (!check_api_auth(req)) return ESP_OK;
     schedule_entry_t *entries = (schedule_entry_t *)calloc(MAX_SCHEDULE_ENTRIES, sizeof(schedule_entry_t));
     if (!entries) {
         httpd_resp_send_500(req);
@@ -1662,6 +1731,7 @@ static esp_err_t post_mqtt_control_handler(httpd_req_t *req)
 
 static esp_err_t get_scan_handler(httpd_req_t *req)
 {
+    if (!is_softap_client(req) && !check_api_auth(req)) return ESP_OK;
     char query[64] = {0};
     if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
         if (strstr(query, "refresh=1") || strstr(query, "force=1")) {
@@ -2085,12 +2155,62 @@ static esp_err_t post_system_factory_reset_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
+static void delayed_web_stop_task(void *pv)
+{
+    (void)pv;
+    vTaskDelay(pdMS_TO_TICKS(200));
+    web_server_stop();
+    vTaskDelete(NULL);
+}
+
+static esp_err_t post_system_web_lan_handler(httpd_req_t *req)
+{
+    if (!check_api_auth(req)) return ESP_OK;
+    cJSON *json = recv_json_body(req, 128);
+    if (!json) return ESP_FAIL;
+
+    cJSON *j_en = cJSON_GetObjectItem(json, "enabled");
+    if (!j_en || !cJSON_IsBool(j_en)) {
+        cJSON_Delete(json);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Body must be {\"enabled\":true|false}");
+        return ESP_FAIL;
+    }
+    bool enabled = cJSON_IsTrue(j_en);
+    cJSON_Delete(json);
+
+    config_manager_set_web_lan_enabled(enabled);
+    ESP_LOGI(TAG, "Web LAN set to %s", enabled ? "enabled" : "disabled");
+
+    cJSON *resp = cJSON_CreateObject();
+    if (!resp) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    cJSON_AddStringToObject(resp, "status", "ok");
+    cJSON_AddBoolToObject(resp, "web_lan_enabled", enabled);
+    esp_err_t res = send_cjson_response(req, resp);
+
+    if (!enabled && !wifi_provisioning_is_softap()) {
+        xTaskCreate(delayed_web_stop_task, "web_stop_task", 4096, NULL, 4, NULL);
+    }
+    return res;
+}
+
+static esp_err_t send_ota_error(httpd_req_t *req, const char *status, const char *msg)
+{
+    httpd_resp_set_status(req, status);
+    set_common_headers(req, "application/json");
+    char resp[128];
+    snprintf(resp, sizeof(resp), "{\"error\":\"%s\"}", msg);
+    httpd_resp_sendstr(req, resp);
+    return ESP_FAIL;
+}
+
 static esp_err_t post_system_ota_handler(httpd_req_t *req)
 {
     if (!check_api_auth(req)) return ESP_OK;
-    if (req->content_len <= 0) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Empty OTA payload");
-        return ESP_FAIL;
+    if (req->content_len <= (int)OTA_TRAILER_SIZE) {
+        return send_ota_error(req, "400 Bad Request", "Invalid or unsigned OTA payload");
     }
 
     const esp_partition_t *update_part = esp_ota_get_next_update_partition(NULL);
@@ -2108,44 +2228,115 @@ static esp_err_t post_system_ota_handler(httpd_req_t *req)
         return ESP_FAIL;
     }
 
-    char *buf = (char *)malloc(1024);
+    uint8_t *buf = (uint8_t *)malloc(1024);
     if (!buf) {
         esp_ota_abort(ota_handle);
         httpd_resp_send_500(req);
         return ESP_FAIL;
     }
 
+    uint8_t tail[OTA_TRAILER_SIZE];
+    size_t tail_len = 0;
+    ota_sha256_ctx_t sha_ctx;
+    ota_sha256_init(&sha_ctx);
+
     int remaining = req->content_len;
     while (remaining > 0) {
         int to_read = (remaining > 1024) ? 1024 : remaining;
-        int r = httpd_req_recv(req, buf, to_read);
+        int r = httpd_req_recv(req, (char *)buf, to_read);
         if (r == HTTPD_SOCK_ERR_TIMEOUT) {
             continue;
         }
         if (r <= 0) {
             ESP_LOGE(TAG, "OTA recv error: %d", r);
+            ota_sha256_free(&sha_ctx);
             free(buf);
             esp_ota_abort(ota_handle);
             httpd_resp_send_500(req);
             return ESP_FAIL;
         }
-        err = esp_ota_write(ota_handle, buf, (size_t)r);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "esp_ota_write failed: 0x%x", err);
-            free(buf);
-            esp_ota_abort(ota_handle);
-            httpd_resp_send_500(req);
-            return ESP_FAIL;
+
+        size_t chunk_len = (size_t)r;
+        if (tail_len + chunk_len <= OTA_TRAILER_SIZE) {
+            memcpy(tail + tail_len, buf, chunk_len);
+            tail_len += chunk_len;
+        } else {
+            size_t flush_len = (tail_len + chunk_len) - OTA_TRAILER_SIZE;
+            if (flush_len <= tail_len) {
+                ota_sha256_update(&sha_ctx, tail, flush_len);
+                err = esp_ota_write(ota_handle, tail, flush_len);
+                if (err != ESP_OK) {
+                    ESP_LOGE(TAG, "esp_ota_write failed: 0x%x", err);
+                    ota_sha256_free(&sha_ctx);
+                    free(buf);
+                    esp_ota_abort(ota_handle);
+                    httpd_resp_send_500(req);
+                    return ESP_FAIL;
+                }
+                memmove(tail, tail + flush_len, tail_len - flush_len);
+                tail_len -= flush_len;
+                memcpy(tail + tail_len, buf, chunk_len);
+                tail_len += chunk_len;
+            } else {
+                if (tail_len > 0) {
+                    ota_sha256_update(&sha_ctx, tail, tail_len);
+                    err = esp_ota_write(ota_handle, tail, tail_len);
+                    if (err != ESP_OK) {
+                        ESP_LOGE(TAG, "esp_ota_write failed: 0x%x", err);
+                        ota_sha256_free(&sha_ctx);
+                        free(buf);
+                        esp_ota_abort(ota_handle);
+                        httpd_resp_send_500(req);
+                        return ESP_FAIL;
+                    }
+                }
+                size_t from_buf = flush_len - tail_len;
+                ota_sha256_update(&sha_ctx, buf, from_buf);
+                err = esp_ota_write(ota_handle, buf, from_buf);
+                if (err != ESP_OK) {
+                    ESP_LOGE(TAG, "esp_ota_write failed: 0x%x", err);
+                    ota_sha256_free(&sha_ctx);
+                    free(buf);
+                    esp_ota_abort(ota_handle);
+                    httpd_resp_send_500(req);
+                    return ESP_FAIL;
+                }
+                memcpy(tail, buf + from_buf, OTA_TRAILER_SIZE);
+                tail_len = OTA_TRAILER_SIZE;
+            }
         }
         remaining -= r;
     }
     free(buf);
 
+    uint8_t digest[32] = {0};
+    ota_sha256_finish(&sha_ctx, digest);
+    ota_sha256_free(&sha_ctx);
+
+    if (tail_len != OTA_TRAILER_SIZE) {
+        esp_ota_abort(ota_handle);
+        return send_ota_error(req, "403 Forbidden", "Invalid signature");
+    }
+
     err = esp_ota_end(ota_handle);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "esp_ota_end failed: 0x%x", err);
-        httpd_resp_send_500(req);
-        return ESP_FAIL;
+        return send_ota_error(req, "400 Bad Request", "Invalid OTA image");
+    }
+
+    ota_trailer_t tr;
+    if (!ota_parse_trailer(tail, &tr) || !ota_verify_ecdsa_sha256(digest, tr.sig, tr.sig_len)) {
+        ESP_LOGW(TAG, "OTA signature verification failed (403)");
+        return send_ota_error(req, "403 Forbidden", "Invalid signature");
+    }
+
+    esp_app_desc_t new_desc;
+    const esp_app_desc_t *cur_desc = esp_app_get_description();
+    if (esp_ota_get_partition_description(update_part, &new_desc) != ESP_OK ||
+        !cur_desc || ota_semver_compare(new_desc.version, cur_desc->version) < 0) {
+        ESP_LOGW(TAG, "OTA downgrade rejected: new='%s' cur='%s'",
+                 new_desc.version, cur_desc ? cur_desc->version : "?");
+        return send_ota_error(req, "409 Conflict", "Downgrade rejected");
     }
 
     err = esp_ota_set_boot_partition(update_part);
@@ -2155,7 +2346,7 @@ static esp_err_t post_system_ota_handler(httpd_req_t *req)
         return ESP_FAIL;
     }
 
-    ESP_LOGI(TAG, "OTA update succeeded (%d bytes), rebooting...", req->content_len);
+    ESP_LOGI(TAG, "OTA update verified (v%s, %d bytes), rebooting...", new_desc.version, req->content_len);
     set_common_headers(req, "application/json");
     httpd_resp_send(req, "{\"status\":\"ok\",\"message\":\"OTA successful, rebooting\"}", HTTPD_RESP_USE_STRLEN);
     xTaskCreate(delayed_reboot_task, "reboot_task", 2048, NULL, 5, NULL);
@@ -2173,6 +2364,13 @@ static esp_err_t http_captive_redirect_handler(httpd_req_t *req)
 
 static esp_err_t http_404_error_handler(httpd_req_t *req, httpd_err_code_t err)
 {
+    (void)err;
+    if (req && strncmp(req->uri, "/api/", 5) == 0) {
+        httpd_resp_set_status(req, "404 Not Found");
+        set_common_headers(req, "application/json");
+        httpd_resp_sendstr(req, "{\"error\":\"Not found\"}");
+        return ESP_OK;
+    }
     httpd_resp_set_status(req, "302 Found");
     httpd_resp_set_hdr(req, "Location", "http://192.168.4.1/");
     httpd_resp_set_hdr(req, "Connection", "close");
@@ -2305,6 +2503,9 @@ esp_err_t web_server_start(void)
 
     httpd_uri_t uri_ota = { .uri = "/api/system/ota", .method = HTTP_POST, .handler = post_system_ota_handler };
     httpd_register_uri_handler(s_server, &uri_ota);
+
+    httpd_uri_t uri_web_lan = { .uri = "/api/system/web_lan", .method = HTTP_POST, .handler = post_system_web_lan_handler };
+    httpd_register_uri_handler(s_server, &uri_web_lan);
 
     ESP_LOGI(TAG, "Gateway Web Server & REST API active on port 80 (Always-on)");
     return ESP_OK;

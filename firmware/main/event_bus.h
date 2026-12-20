@@ -39,6 +39,7 @@ typedef enum {
     EVT_DISPLAY_UPDATE_REQUEST,
     EVT_CONFIG_UPDATED_FROM_CLOUD,
     EVT_SYSTEM_HEARTBEAT,
+    EVT_TIME_SYNCED,
     EVT_MAX_CODES
 } gateway_event_code_t;
 

@@ -55,5 +55,8 @@ void run_sensor_registry_tests(void);
 void run_sd_fallback_tests(void);
 void run_sd_queue_guard_tests(void);
 void run_sd_csv_sync_tests(void);
+void run_mqtt_cmd_guard_tests(void);
+void run_ota_verify_tests(void);
+void run_uplink_payload_tests(void);
 
 #endif // TEST_HARNESS_H

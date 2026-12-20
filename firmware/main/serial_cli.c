@@ -17,6 +17,7 @@
 #include "config_manager.h"
 #include "supervisor.h"
 #include "wifi_provisioning.h"
+#include "web_server.h"
 #include "mqtt_adapter.h"
 #include "rtc.h"
 #include "rule_engine.h"
@@ -55,6 +56,7 @@ static void print_help(void)
     printf("  status                               - Show system uptime, heap and task health\n");
     printf("  time                                 - Show current RTC / NTP system time\n");
     printf("  time set <YYYY-MM-DD> <HH:MM:SS>     - Manually set RTC hardware time\n");
+    printf("  time invalidate                      - Invalidate RTC/system time for NTP fallback test (VD-05)\n");
     printf("  sd status                            - Show MicroSD card mount status\n");
     printf("  sd mount                             - Attempt to mount / remount MicroSD card\n");
     printf("  ble status                           - Show BLE scanner status and discovered devices\n");
@@ -76,6 +78,7 @@ static void print_help(void)
     printf("  config set mqtt <uri> [interval_s]   - Save MQTT Broker URI and publish interval\n");
     printf("  config set apikey <key>              - Set REST API key (8..32 characters)\n");
     printf("  config set gwid <id>                 - Save Gateway ID to NVS (reboot to apply)\n");
+    printf("  config set weblan <on|off>           - Enable/disable LAN HTTP server on port 80 (VD-09)\n");
     printf("  rule list                            - List active automation rules\n");
     printf("  rule add <id> <sensor> <GT|LT> <thr> <target> <cmd> [temperature|humidity] - Add or update rule\n");
     printf("  rule test <sensor_id> <val> [valid]  - Test telemetry against rules (valid=1/0)\n");
@@ -134,6 +137,9 @@ static void handle_command(char *cmd_line)
     } else if (strcmp(cmd_line, "time sync") == 0) {
         app_rtc_sync_from_ntp_and_save();
         printf("OK: Triggered NTP network sync.\n");
+    } else if (strcmp(cmd_line, "time invalidate") == 0) {
+        app_rtc_invalidate();
+        printf("OK: RTC time invalidated (s_time_trusted=false, epoch=0).\n");
     } else if (strcmp(cmd_line, "time") == 0) {
         char time_buf[64];
         app_rtc_get_formatted_time(time_buf, sizeof(time_buf));
@@ -308,6 +314,32 @@ static void handle_command(char *cmd_line)
             printf("OK: Gateway ID updated: '%s' (reboot to apply)\n", id);
         } else {
             printf("Error: Usage: config set gwid <id> (1..31 non-space characters)\n");
+        }
+    } else if (strncmp(cmd_line, "config set weblan", 17) == 0 && (cmd_line[17] == '\0' || cmd_line[17] == ' ' || cmd_line[17] == '\t')) {
+        char val[16] = {0};
+        char extra[16] = {0};
+        int parsed = sscanf(cmd_line + 17, "%15s %15s", val, extra);
+        bool valid = true;
+        bool en = true;
+        if (parsed != 1) {
+            valid = false;
+        } else if (strcmp(val, "on") == 0 || strcmp(val, "1") == 0 || strcmp(val, "true") == 0) {
+            en = true;
+        } else if (strcmp(val, "off") == 0 || strcmp(val, "0") == 0 || strcmp(val, "false") == 0) {
+            en = false;
+        } else {
+            valid = false;
+        }
+        if (valid) {
+            config_manager_set_web_lan_enabled(en);
+            if (!en && !wifi_provisioning_is_softap()) {
+                web_server_stop();
+            } else if (en) {
+                web_server_start();
+            }
+            printf("OK: Web LAN %s\n", en ? "enabled" : "disabled (port 80 closed when SoftAP off)");
+        } else {
+            printf("Error: Usage: config set weblan <on|off>\n");
         }
     } else if (strcmp(cmd_line, "status") == 0) {
         uint32_t active, alive, heap;

@@ -2,7 +2,7 @@
 
 - **Dự án:** Smart Clock as Edge IoT Gateway
 - **Tài liệu tham chiếu gốc (Frozen):** [fsd-smart-clock-gateway.md](file:///home/chien/ai-workspace/qwen-test/fsd-smart-clock-gateway.md)
-- **Mã nguồn thực thi:** [firmware/main/event_bus.h](file:///home/chien/ai-workspace/qwen-test/firmware/main/event_bus.h), [firmware/main/sd_logger.h](file:///home/chien/ai-workspace/qwen-test/firmware/main/sd_logger.h), [tests/host/test_sync_queue.py](file:///home/chien/ai-workspace/qwen-test/tests/host/test_sync_queue.py)
+- **Mã nguồn thực thi:** [firmware/main/event_bus.h](file:///home/chien/ai-workspace/qwen-test/firmware/main/event_bus.h), [firmware/main/sync_queue.h](file:///home/chien/ai-workspace/qwen-test/firmware/main/sync_queue.h), [firmware/main/sd_logger.h](file:///home/chien/ai-workspace/qwen-test/firmware/main/sd_logger.h), [test/host/test_sync_queue.c](file:///home/chien/ai-workspace/qwen-test/test/host/test_sync_queue.c)
 - **Truy vết yêu cầu kỹ thuật:** `Traces to: FR-EVT-01 / FR-BLE-01 / FR-MQTT-01 / FR-ST-01 / FR-SD-01 / FR-SD-02 / FR-CFG-01 / FR-CFG-02`
 
 ---
@@ -266,51 +266,62 @@ Mỗi dòng là một đối tượng JSON độc lập:
 Toàn bộ thông điệp sử dụng chuẩn mã hóa chuỗi JSON UTF-8:
 
 ### 4.1 Danh Mục Topics Chuẩn Hóa
-- `gateway/{gateway_id}/status`: Trạng thái sống còn (Retained, LWT).
-- `gateway/{gateway_id}/device/{device_id}/telemetry`: Đo lường cảm biến theo thời gian thực (QoS 1).
-- `gateway/{gateway_id}/device/{device_id}/command`: Lệnh điều khiển từ Cloud xuống thiết bị (QoS 1).
-- `gateway/{gateway_id}/device/{device_id}/command/ack`: Phản hồi kết quả thực thi lệnh lên Cloud (QoS 1).
+- `gateway/{gateway_id}/status`: Trạng thái sống còn (Retained, LWT, QoS 1).
+- `gateway/{gateway_id}/telemetry`: Đo lường cảm biến trực tiếp & định kỳ gateway (QoS 0; `v:1`, `ts` chỉ khi `rtc_is_valid()`).
+- `gateway/{gateway_id}/device/{device_id}/command`: Lệnh điều khiển từ Cloud xuống thiết bị (QoS 1; khử trùng ring 16 lệnh qua `mqtt_cmd_guard`).
+- `gateway/{gateway_id}/device/{device_id}/command_ack`: Phản hồi kết quả thực thi lệnh lên Cloud (QoS 1).
 - `gateway/{gateway_id}/telemetry/batch`: Dữ liệu bù lưu trữ ngoại tuyến từ thẻ SD (QoS 1).
-- `gateway/{gateway_id}/config/schedule`: Đồng bộ lịch biểu từ Cloud xuống (QoS 1, Retained).
+- `gateway/{gateway_id}/config/schedule`: Đồng bộ lịch biểu & luật từ Cloud xuống (QoS 1, Retained).
+- `gateway/{gateway_id}/config/devices`: Danh sách cảm biến BLE đã đăng ký từ Cloud xuống (QoS 1, Retained).
 - `gateway/{gateway_id}/events`: Dòng sự kiện kiểm toán hệ thống (Audit Events, QoS 1).
 
-### 4.2 Cấu Trúc Payloads Chi Tiết
+### 4.2 Cấu Trúc Payloads Chi Tiết (khớp fw 2.4.0)
 
-#### Telemetry Uplink:
+#### Live Telemetry Uplink (`gateway/{id}/telemetry`, VD-08 / VD-28):
+- **Cảm biến BLE (`payload[256]`):**
 ```json
 {
+  "v": 1,
   "device_id": "ble_sensor_01",
-  "temperature": 28.5,
-  "humidity": 65.2,
-  "battery_pct": 92.0,
-  "valid": true,
-  "timestamp": 1726800100
+  "temperature": 28.50,
+  "humidity": 65.20,
+  "ts": 1765612800,
+  "uptime_s": 86400,
+  "valid": true
 }
 ```
+  - `humidity` bị bỏ hẳn khi `!t->has_humidity`.
+  - `ts` (UTC epoch) **chỉ** gắn khi `rtc_is_valid() == true` (bỏ khi đồng hồ chưa tin cậy).
+  - Backend (`website/backend/src/mqtt/broker.js`) đọc `rawTs = data.ts ?? data.timestamp`, kiểm tra qua `parseTimestamp`/`checkTimestamp` rồi dùng làm `recordedAt` (fallback `now` khi vắng `ts`).
+- **Định kỳ gateway (`payload[288]`):** `{"v":1[,"ts":...],"uptime_s":...,"free_heap":...,"ip":"...","rtc_time":"..."[,"temperature":...,"humidity":...]}`.
 
-#### Downlink Command:
+#### Downlink Command (`gateway/{id}/device/{did}/command`, VD-26):
 ```json
 {
   "command_id": "550e8400-e29b-41d4-a716-446655440000",
   "target_device_id": "relay_1",
-  "action": "ON",
+  "command": "ON",
   "ttl_seconds": 60,
-  "source": "web_app",
-  "timestamp": 1726800100
+  "issued_at": 1765612800
 }
 ```
+  - Hỗ trợ cả `"command"`/`"action"` và `"issued_at"`/`"timestamp"`. Từ chối retained, thiếu trường, hoặc `issued_at < 1704067200`.
+  - `ttl_seconds` kẹp trong `[1, 300]` s (mặc định `60` s); `MAX_FUTURE_S = 300` s.
+  - Khử trùng ring **16 slot** (`MQTT_CMD_GUARD_RING_SIZE = 16`): `IN_FLIGHT` < 5 s bỏ qua âm thầm, `ack_ready` phát lại nguyên ACK cũ.
 
-#### Command ACK Uplink:
+#### Command ACK Uplink (`gateway/{id}/device/{did}/command_ack`):
 ```json
 {
   "command_id": "550e8400-e29b-41d4-a716-446655440000",
-  "target_device_id": "relay_1",
+  "relay_id": 1,
+  "state": "ON",
   "success": true,
   "error_code": 0,
-  "message": "Relay 1 switched ON with Fan interlock confirmed",
-  "executed_at": 1726800101
+  "message": "OK",
+  "executed_at": 1765612801
 }
 ```
+  - `error_code` (`mqtt_cmd_guard.h`): `0` = OK, `1` = TIMEOUT, `2` = `INVALID_CMD`, `3` = `EXPIRED`.
 
 #### Batch Backfill Uplink (`gateway/{id}/telemetry/batch`):
 ```json
@@ -341,7 +352,7 @@ Toàn bộ thông điệp sử dụng chuẩn mã hóa chuỗi JSON UTF-8:
 Hàng đợi lưu trữ và chuyển tiếp (Store-and-Forward Sync Queue) được lưu tại `/sdcard/data/sync_queue.bin`.
 
 ### 5.1 Cấu Trúc Nhị Phân Chuẩn Cố Định (Standard Layout - Đã Kiểm Thử)
-Khớp 100% với [firmware/main/sd_logger.h](file:///home/chien/ai-workspace/qwen-test/firmware/main/sd_logger.h) và kiểm thử máy chủ [tests/host/test_sync_queue.py](file:///home/chien/ai-workspace/qwen-test/tests/host/test_sync_queue.py):
+Khớp 100% với [firmware/main/sync_queue.h](file:///home/chien/ai-workspace/qwen-test/firmware/main/sync_queue.h) và kiểm thử máy chủ [test/host/test_sync_queue.c](file:///home/chien/ai-workspace/qwen-test/test/host/test_sync_queue.c):
 
 #### Cấu Trúc File Header (Đúng 24 Bytes, Chuẩn `<IIIIII`):
 ```
@@ -373,47 +384,68 @@ typedef struct __attribute__((packed)) {
 } sync_queue_header_t;       // Kích thước chuẩn cố định: 24 Bytes
 ```
 
-#### Cấu Trúc Record (Đúng 32 Bytes, Chuẩn `<IBBH16sfI`):
+#### Cấu Trúc Record (Đúng 172 Bytes, Chuẩn `<IBBH32s128sI`):
 ```
  0                   1                   2                   3
  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |                      timestamp (4 Bytes Epoch)                |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|  type (0x01)  |  flags (QoS)  |       reserved (0x0000)       |
+|  type (0x01)  |  flags        |       payload_len (2 Bytes)   |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                                                               |
-+                       device_id (16 Bytes)                    +
-|                                                               |
+|                       device_id (32 Bytes)                    |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                    value (4 Bytes IEEE 754 float)             |
+|                    payload (128 Bytes JSON)                   |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                  crc32 (Checksum bảo vệ 28 bytes đầu)        |
+|                  crc32 (Checksum bảo vệ 168 bytes đầu)        |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ```
 
 ```c
 typedef struct __attribute__((packed)) {
-    uint32_t timestamp;      // 4 Bytes: Unix epoch timestamp
+    uint32_t timestamp;      // 4 Bytes: Unix epoch, hoặc uptime_s khi flags & SYNC_FLAG_UPTIME_TS
     uint8_t  record_type;    // 1 Byte: 0x01=telemetry, 0x02=event_log, 0x03=command_ack
-    uint8_t  flags;          // 1 Byte: Bit 0: QoS1, Bit 1: encrypted
-    uint16_t reserved;       // 2 Bytes: Căn chỉnh bộ nhớ (Padding = 0)
-    char     device_id[16];  // 16 Bytes: Định danh thiết bị (Null-terminated)
-    float    value;          // 4 Bytes: Giá trị đo telemetry (IEEE 754 float)
-    uint32_t crc32;          // 4 Bytes: Checksum CRC32 tính trên 28 bytes đầu
-} sync_queue_record_t;       // Kích thước chuẩn cố định: 32 Bytes
+    uint8_t  flags;          // 1 Byte: SYNC_FLAG_* (Bit 0: QoS1, Bit 1: encrypted, Bit 2: uptime_ts)
+    uint16_t payload_len;    // 2 Bytes: Chiều dài chuỗi JSON trong payload (1..127)
+    char     device_id[32];  // 32 Bytes: Định danh thiết bị (Null-terminated)
+    char     payload[128];   // 128 Bytes: Chuỗi JSON bản tin (Null-terminated)
+    uint32_t crc32;          // 4 Bytes: Checksum CRC32 tính trên 168 bytes đầu
+} sync_queue_record_t;       // Kích thước chuẩn cố định: 172 Bytes (_Static_assert)
 ```
 
-### 5.2 Phân Tích Hiệu Suất Căn Chỉnh Sector Vật Lý (Physical Sector Alignment Audit)
-- **Kích thước Sector chuẩn MicroSD:** 512 Bytes.
-- **Tính toán dung lượng và ranh giới:**
-  $$\frac{512\,\text{Bytes/Sector}}{32\,\text{Bytes/Record}} = 16\,\text{bản ghi / Sector (Chia hết 100\%, số dư = 0)}$$
-- **Kết luận thẩm định Ponytail:**
-  Bản ghi nhị phân chuẩn 32-byte (`sync_queue_record_t`) tự nhiên khớp hoàn hảo vào sector 512-byte vật lý: đúng 16 bản ghi nằm trọn vẹn trên mỗi sector, loại bỏ hoàn toàn hiện tượng bản ghi nằm vắt qua hai sector (Sector boundary crossing).
-- `/* ponytail: Phản biện loại bỏ triệt để đề xuất mở rộng 64-byte (Extended 64B): Bản ghi 32-byte đã chia hết hoàn hảo cho sector 512B (16 records/sector). Mở rộng lên 64B là hành vi Data Bloat vô nghĩa, làm lãng phí 50% dung lượng thẻ nhớ vào padding rác, giảm một nửa dung lượng hàng đợi (từ 100.000 xuống 50.000 bản ghi) và tăng gấp đôi thời gian truyền SPI bus. */`
+### 5.2 Dung Lượng Cấp Phát Trước & Bảo Vệ FAT (Preallocated Ring Buffer)
+- **Kích thước file `sync_queue.bin` cố định:** `SYNC_QUEUE_FILE_SIZE = 24 + 50000 * 172 = 8,600,024` Bytes (~8.6 MB, `SYNC_QUEUE_MAX_RECORDS = 50000`, `firmware/main/sync_queue.h`).
+- **Cơ chế cấp phát (SD-03, SD-11):** File được cấp phát liên tục ngay khi tạo mới (`esp_vfs_fat_create_contiguous_file`) hoặc mở rộng dần theo từng bước 64 KB và **không bao giờ cắt ngắn** khi drain rỗng, tránh ghi lại bảng FAT liên tục gây hỏng thẻ khi mất điện/rút thẻ nóng.
 
 ### 5.3 Thuật Toán Kiểm Định Toàn Vẹn CRC32
 - Sử dụng đa thức chuẩn IEEE 802.3 Ethernet:
   $$P(x) = x^{32} + x^{26} + x^{23} + x^{22} + x^{16} + x^{12} + x^{11} + x^{10} + x^8 + x^7 + x^5 + x^4 + x^2 + x + 1$$
   (Mã hexa chuẩn: `0xEDB88320` phản xạ, giá trị khởi tạo `0xFFFFFFFF`).
-- Trước khi thực hiện gửi bù bản tin, `sd_log_task` tính lại CRC32 của 28 bytes đầu và so sánh với trường `crc32` lưu ở cuối bản ghi. Nếu không khớp, bản ghi bị coi là hỏng do sụt áp và bị bỏ qua, bảo đảm dữ liệu gửi lên Backend luôn nguyên vẹn.
+- Trước khi thực hiện gửi bù bản tin, `sd_log_task` tính lại CRC32 của 168 bytes đầu và so sánh với trường `crc32` lưu ở cuối bản ghi. Nếu không khớp, bản ghi bị coi là hỏng do sụt áp và bị bỏ qua, bảo đảm dữ liệu gửi lên Backend luôn nguyên vẹn.
+
+---
+
+## 6. Trailer Chữ Ký Số OTA (`SOTA`, 128 Bytes — VD-06)
+
+Định nghĩa tại [firmware/main/ota_verify.h](file:///home/chien/ai-workspace/qwen-test/firmware/main/ota_verify.h) và [scripts/ota/sign_firmware.py](file:///home/chien/ai-workspace/qwen-test/scripts/ota/sign_firmware.py). File firmware ký số có cấu trúc: `<unsigned_app.bin><trailer 128 B>`.
+
+| Offset | Độ dài | Trường | Kiểu | Giá trị / Ý nghĩa |
+|:---:|:---:|---|---|---|
+| `0..3` | 4 Bytes | `magic` | ASCII | `"SOTA"` cố định |
+| `4` | 1 Byte | `version` | `uint8_t` | `1` (`OTA_TRAILER_VERSION`) |
+| `5` | 1 Byte | `reserved` | `uint8_t` | `0` |
+| `6..7` | 2 Bytes | `sig_len` | `uint16_t` LE | Chiều dài chữ ký DER (`8..120`) |
+| `8..127` | 120 Bytes | `sig` | `uint8_t[120]` | Chữ ký DER **ECDSA-P256 SHA-256** trên toàn bộ `<unsigned_app.bin>`, đệm `0x00` tới 120 bytes |
+
+- Public key nhúng trong `ota_verify.c`: SubjectPublicKeyInfo DER **91 bytes** (`secp256r1` / P-256).
+- `POST /api/system/ota` trả: `400` nếu payload ≤ 128 B / ảnh lỗi, `403 Forbidden` nếu sai trailer hoặc chữ ký, `409 Conflict` nếu `ota_semver_compare(new_ver, cur_ver) < 0`.
+
+---
+
+## 7. Hợp Đồng Xác Thực Web LAN (`VD-09`)
+
+- Mọi endpoint `/api/*` trên mạng LAN bắt buộc header `X-API-Key` (8–32 ký tự, so sánh thời gian hằng `constant_time_eq()`). Thiếu hoặc sai key → `HTTP 401 Unauthorized`.
+- Ngoại lệ SoftAP (`192.168.4.1`) chỉ áp dụng cho luồng provisioning (`GET /api/status` & `POST /save` khi chưa cấu hình Wi-Fi, `GET /scan`, `/api/wifi/*`).
+- Dashboard LAN giữ key ở `localStorage.k`, tự gửi kèm header `X-API-Key`.
+- `POST /api/system/web_lan` (cần `X-API-Key`): body `{"enabled": true|false}`, lưu NVS key `web_lan_en` (mặc định `true`). Khi `false`, truy cập LAN trả `HTTP 403 Forbidden` (`{"error":"Web LAN disabled"}`) và HTTP server tự dừng nếu không ở chế độ SoftAP.
+- Lệnh Serial CLI tương ứng: `config set weblan <on|off>`.

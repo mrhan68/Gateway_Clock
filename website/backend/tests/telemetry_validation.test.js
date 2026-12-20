@@ -239,6 +239,55 @@ describe('GOAL-047 MQTT live telemetry', () => {
     await broker.handleTelemetryBatch('gw1', JSON.stringify([{ device_id: 's1', temperature: 20, ts: nowS() - 60 }]));
     expect(alerts.onTelemetry).not.toHaveBeenCalled();
   });
+  test('valid ts and v:1 set TelemetryLog.recordedAt to ts while keeping server now for lastSeen and alerts', async () => {
+    mockDb.devices.push({ id: 1, deviceId: 'sensor_temp_01', lastSeen: null, lastValue: 18 });
+    const ts = nowS() - 120;
+    const before = Date.now();
+    await live({ v: 1, temperature: 25.4, humidity: 60.1, ts, uptime_s: 1234, valid: true });
+    const after = Date.now();
+    expect(mockDb.telemetryLog).toHaveLength(2);
+    for (const row of mockDb.telemetryLog) {
+      expect(row.recordedAt.getTime()).toBe(ts * 1000);
+    }
+    expect(mockDb.devices[0].lastValue).toBe(25.4);
+    expect(mockDb.devices[0].lastSeen.getTime()).toBeGreaterThanOrEqual(before);
+    expect(mockDb.devices[0].lastSeen.getTime()).toBeLessThanOrEqual(after);
+    const gwUpdate = mockPrisma.gateway.updateMany.mock.calls[0][0];
+    expect(gwUpdate.data.lastSeen.getTime()).toBeGreaterThanOrEqual(before);
+    expect(gwUpdate.data.lastSeen.getTime()).toBeLessThanOrEqual(after);
+    const alertArg = alerts.onTelemetry.mock.calls[0][0];
+    expect(alertArg.now.getTime()).toBeGreaterThanOrEqual(before);
+    expect(alertArg.now.getTime()).toBeLessThanOrEqual(after);
+  });
+  test('missing ts (fw 2.3.3 or lost RTC, with or without v:1) uses server receipt time now', async () => {
+    const before = Date.now();
+    await live({ v: 1, temperature: 24.0, uptime_s: 99, valid: true });
+    const after = Date.now();
+    expect(mockDb.telemetryLog).toHaveLength(1);
+    expect(mockDb.telemetryLog[0].recordedAt.getTime()).toBeGreaterThanOrEqual(before);
+    expect(mockDb.telemetryLog[0].recordedAt.getTime()).toBeLessThanOrEqual(after);
+  });
+  test('timestamp alias is also accepted and validated', async () => {
+    const ts = nowS() - 90;
+    await live({ temperature: 23.0, timestamp: ts });
+    expect(mockDb.telemetryLog).toHaveLength(1);
+    expect(mockDb.telemetryLog[0].recordedAt.getTime()).toBe(ts * 1000);
+  });
+  test.each([
+    ['future >5m', nowS() + 360],
+    ['too old >365d', nowS() - 366 * DAY],
+    ['bad string type', 'not-a-timestamp'],
+    ['boolean type', true],
+    ['object type', { sec: 123 }]
+  ])('invalid ts (%s) logs warning and rejects record without fallback to now', async (_label, badTs) => {
+    mockDb.devices.push({ id: 1, deviceId: 'sensor_temp_01', lastSeen: null, lastValue: 20 });
+    await live({ v: 1, temperature: 25.0, humidity: 50, ts: badTs });
+    expect(mockDb.telemetryLog).toHaveLength(0);
+    expect(mockDb.devices[0].lastValue).toBe(20);
+    expect(mockDb.devices[0].lastSeen).toBeNull();
+    expect(alerts.onTelemetry).not.toHaveBeenCalled();
+    expect(console.warn).toHaveBeenCalled();
+  });
 });
 
 describe('GOAL-047 MQTT batch', () => {

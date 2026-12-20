@@ -7,6 +7,7 @@
 #include "esp_timer.h"
 #include "esp_attr.h"
 #include "esp_task_wdt.h"
+#include "esp_ota_ops.h"
 #include "sd_logger.h"
 #include "config_manager.h"
 #include "display.h"
@@ -31,6 +32,7 @@ static bool s_prev_supervisor_crash = false;
 static char s_prev_crash_task[16] = {0};
 static bool s_safe_mode = false;
 static bool s_bootloop_cleared = false;
+static bool s_ota_validated = false;
 
 static uint32_t s_active_mask = TASK_ACTIVE_MASK_PRODUCTION;
 static uint64_t s_last_heartbeats[NUM_TRACKED_TASKS];
@@ -118,6 +120,27 @@ static void supervisor_task(void *pvParameters)
             s_bootloop.count = 0;
             s_bootloop_cleared = true;
             ESP_LOGI(TAG, "[SUP] Stable for %d s: bootloop counter cleared", BOOTLOOP_STABLE_S);
+        }
+
+        // VD-06: after 120 s with all 7 tasks alive and not in safe mode, confirm pending OTA image
+        if (!s_ota_validated && !s_safe_mode &&
+            esp_timer_get_time() >= (int64_t)BOOTLOOP_STABLE_S * 1000000LL) {
+            uint32_t active_m = 0, alive_m = 0;
+            supervisor_get_status(&active_m, &alive_m, NULL);
+            if (alive_m == 0x7Fu) {
+                s_ota_validated = true;
+                const esp_partition_t *running = esp_ota_get_running_partition();
+                esp_ota_img_states_t ota_state = ESP_OTA_IMG_UNDEFINED;
+                if (running && esp_ota_get_state_partition(running, &ota_state) == ESP_OK &&
+                    ota_state == ESP_OTA_IMG_PENDING_VERIFY) {
+                    esp_err_t ota_err = esp_ota_mark_app_valid_cancel_rollback();
+                    if (ota_err == ESP_OK) {
+                        ESP_LOGI(TAG, "[SUP] OTA app marked VALID after 120s (7/7 tasks healthy)");
+                    } else {
+                        ESP_LOGE(TAG, "[SUP] esp_ota_mark_app_valid_cancel_rollback failed: 0x%x", ota_err);
+                    }
+                }
+            }
         }
 
         // Kiểm tra xem có task nào bị treo quá thời gian quy định không (15s)

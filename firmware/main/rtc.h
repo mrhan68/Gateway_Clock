@@ -48,6 +48,12 @@ bool app_rtc_set_time(const struct tm *timeinfo);
  */
 bool rtc_is_valid(void);
 
+/**
+ * @brief Invalidate RTC clock (writes year 2000 & clears UTC flag on DS3231, sets untrusted, epoch=0).
+ * Used by CLI `time invalidate` to test VD-05 lost-RTC / NTP-fallback behavior.
+ */
+void app_rtc_invalidate(void);
+
 
 #ifdef __cplusplus
 }

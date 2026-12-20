@@ -2,6 +2,62 @@
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+
+int uplink_format_sensor_payload(char *out, size_t out_size,
+                                 const char *device_id,
+                                 float temperature,
+                                 bool has_humidity, float humidity,
+                                 bool time_trusted, uint32_t pkt_ts, uint32_t now_epoch,
+                                 uint64_t uptime_s, bool valid)
+{
+    if (out == NULL || out_size == 0) {
+        return -1;
+    }
+    char hum_part[32] = "";
+    if (has_humidity) {
+        snprintf(hum_part, sizeof(hum_part), ",\"humidity\":%.2f", humidity);
+    }
+    char ts_part[28] = "";
+    if (time_trusted) {
+        uint32_t ts = (pkt_ts >= UPLINK_MIN_VALID_EPOCH) ? pkt_ts : now_epoch;
+        snprintf(ts_part, sizeof(ts_part), ",\"ts\":%lu", (unsigned long)ts);
+    }
+    // GOAL-006: no humidity in packet -> omit key; VD-08: omit "ts" when !time_trusted
+    return snprintf(out, out_size,
+                    "{\"v\":1,\"device_id\":\"%s\",\"temperature\":%.2f%s%s,\"uptime_s\":%llu,\"valid\":%s}",
+                    device_id ? device_id : "", temperature, hum_part, ts_part,
+                    (unsigned long long)uptime_s, valid ? "true" : "false");
+}
+
+int uplink_format_gateway_payload(char *out, size_t out_size,
+                                  bool time_trusted, uint32_t now_epoch,
+                                  uint64_t uptime_s, uint32_t free_heap,
+                                  const char *ip, const char *rtc_time,
+                                  bool has_sensor, float temperature, float humidity)
+{
+    if (out == NULL || out_size == 0) {
+        return -1;
+    }
+    char ts_part[28] = "";
+    if (time_trusted) {
+        snprintf(ts_part, sizeof(ts_part), ",\"ts\":%lu", (unsigned long)now_epoch);
+    }
+    char sensor_part[48] = "";
+    if (has_sensor) {
+        if (isnan(humidity)) {
+            snprintf(sensor_part, sizeof(sensor_part), ",\"temperature\":%.1f", temperature);
+        } else {
+            snprintf(sensor_part, sizeof(sensor_part), ",\"temperature\":%.1f,\"humidity\":%.1f", temperature, humidity);
+        }
+    }
+    return snprintf(out, out_size,
+                    "{\"v\":1%s,\"uptime_s\":%llu,\"free_heap\":%lu,\"ip\":\"%s\",\"rtc_time\":\"%s\"%s}",
+                    ts_part, (unsigned long long)uptime_s, (unsigned long)free_heap,
+                    ip ? ip : "", rtc_time ? rtc_time : "", sensor_part);
+}
+
+#ifndef TEST_HOST
+#include <time.h>
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -29,18 +85,15 @@ static void on_ble_device_data(const gateway_event_t *evt)
     if (evt != NULL && evt->data != NULL && evt->len >= sizeof(ble_telemetry_t)) {
         const ble_telemetry_t *t = (const ble_telemetry_t *)evt->data;
         if (mqtt_adapter_is_connected()) {
-            char payload[160];
+            char payload[UPLINK_SENSOR_PAYLOAD_MAX];
             uint64_t uptime_s = esp_timer_get_time() / 1000000ULL;
-            if (t->has_humidity) {
-                snprintf(payload, sizeof(payload),
-                         "{\"device_id\":\"%s\",\"temperature\":%.2f,\"humidity\":%.2f,\"uptime_s\":%llu,\"valid\":%s}",
-                         t->device_id, t->temperature, t->humidity, uptime_s, t->valid ? "true" : "false");
-            } else {
-                // TASK-006: no humidity in the packet -> omit the key (never a substituted value)
-                snprintf(payload, sizeof(payload),
-                         "{\"device_id\":\"%s\",\"temperature\":%.2f,\"uptime_s\":%llu,\"valid\":%s}",
-                         t->device_id, t->temperature, uptime_s, t->valid ? "true" : "false");
-            }
+            bool time_trusted = rtc_is_valid();
+            uint32_t now_epoch = time_trusted ? (uint32_t)time(NULL) : 0U;
+            uplink_format_sensor_payload(payload, sizeof(payload),
+                                         t->device_id, t->temperature,
+                                         t->has_humidity, t->humidity,
+                                         time_trusted, t->timestamp, now_epoch,
+                                         uptime_s, t->valid);
             mqtt_adapter_publish_ex("telemetry", payload, 0, false);   // MA-03: periodic readings QoS 0
             ESP_LOGI(TAG, "Sensor telemetry forwarded to MQTT: %s", payload);
         }
@@ -68,24 +121,17 @@ static void uplink_task(void *pvParameters)
                 const char *ip = wifi_provisioning_get_ip();
                 char rtc_time[32] = {0};
                 app_rtc_get_formatted_time(rtc_time, sizeof(rtc_time));
-                char payload[224];
-                if (display_get_latest_valid()) {
-                    float cur_temp = display_get_latest_temp();
-                    float cur_hum = display_get_latest_hum();   // NAN when the latest reading has no humidity
-                    if (isnan(cur_hum)) {
-                        snprintf(payload, sizeof(payload),
-                                 "{\"uptime_s\":%llu,\"free_heap\":%lu,\"ip\":\"%s\",\"rtc_time\":\"%s\",\"temperature\":%.1f}",
-                                 uptime_s, (unsigned long)free_heap, ip, rtc_time, cur_temp);
-                    } else {
-                        snprintf(payload, sizeof(payload),
-                                 "{\"uptime_s\":%llu,\"free_heap\":%lu,\"ip\":\"%s\",\"rtc_time\":\"%s\",\"temperature\":%.1f,\"humidity\":%.1f}",
-                                 uptime_s, (unsigned long)free_heap, ip, rtc_time, cur_temp, cur_hum);
-                    }
-                } else {
-                    snprintf(payload, sizeof(payload),
-                             "{\"uptime_s\":%llu,\"free_heap\":%lu,\"ip\":\"%s\",\"rtc_time\":\"%s\"}",
-                             uptime_s, (unsigned long)free_heap, ip, rtc_time);
-                }
+                char payload[UPLINK_GATEWAY_PAYLOAD_MAX];
+                bool time_trusted = rtc_is_valid();
+                uint32_t now_epoch = time_trusted ? (uint32_t)time(NULL) : 0U;
+                bool has_sensor = display_get_latest_valid();
+                float cur_temp = has_sensor ? display_get_latest_temp() : 0.0f;
+                float cur_hum = has_sensor ? display_get_latest_hum() : NAN;
+                uplink_format_gateway_payload(payload, sizeof(payload),
+                                              time_trusted, now_epoch,
+                                              uptime_s, free_heap,
+                                              ip, rtc_time,
+                                              has_sensor, cur_temp, cur_hum);
 
                 mqtt_adapter_publish_ex("telemetry", payload, 0, false);   // MA-03: periodic readings QoS 0
                 ESP_LOGD(TAG, "Uplink telemetry published: %s", payload);
@@ -117,3 +163,4 @@ void uplink_init(void)
                             NULL,
                             UPLINK_TASK_CORE);
 }
+#endif // !TEST_HOST

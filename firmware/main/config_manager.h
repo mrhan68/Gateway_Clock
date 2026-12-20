@@ -31,6 +31,7 @@ typedef struct {
     wifi_profile_t saved_wifi[MAX_SAVED_WIFI];
     char api_key[33];
     char softap_default[11];   // WP-02: per-device default SoftAP password, NVS "softap_dflt", never changes
+    bool web_lan_enabled;      // VD-09: LAN Web UI & REST API enabled (default true, NVS "web_lan_en")
 } gateway_config_t;
 
 #define SOFTAP_DEFAULT_LEN 10
@@ -119,6 +120,11 @@ esp_err_t config_manager_set_gateway_id(const char *gw_id);
  * @brief Cập nhật Local REST API key (8..32 ký tự)
  */
 esp_err_t config_manager_set_api_key(const char *key);
+
+/**
+ * @brief VD-09: Bật/tắt Web Server trên mạng LAN (mặc định true)
+ */
+esp_err_t config_manager_set_web_lan_enabled(bool enabled);
 
 /**
  * @brief Nạp cấu hình từ tệp JSON trên hệ thống tệp (LittleFS / SD card)

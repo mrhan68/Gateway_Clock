@@ -500,6 +500,19 @@ async function handleTelemetry(gatewayId, payload) {
       return;
     }
 
+    const rawTs = data.ts ?? data.timestamp;
+    let recordedAt = now;
+    if (rawTs !== undefined && rawTs !== null) {
+      const parsed = parseTimestamp(rawTs);
+      const tsErr = parsed ? checkTimestamp(parsed, now) : 'timestamp is not valid';
+      if (tsErr) {
+        console.warn(`[MQTT] Rejected telemetry from ${gatewayId}/${devId}: ${tsErr}`);
+        await gwUpdateOp;
+        return;
+      }
+      recordedAt = parsed;
+    }
+
     const temp = checkMeasurement(gatewayId, devId, '°C', rawTemp).value;
     const hum = checkMeasurement(gatewayId, devId, '%', rawHum).value;
 
@@ -530,10 +543,10 @@ async function handleTelemetry(gatewayId, payload) {
 
     const logs = [];
     if (temp !== undefined) {
-      logs.push({ gatewayId, deviceId: devId, value: temp, unit: '°C', recordedAt: now });
+      logs.push({ gatewayId, deviceId: devId, value: temp, unit: '°C', recordedAt });
     }
     if (hum !== undefined) {
-      logs.push({ gatewayId, deviceId: devId, value: hum, unit: '%', recordedAt: now });
+      logs.push({ gatewayId, deviceId: devId, value: hum, unit: '%', recordedAt });
     }
 
     const dbOps = [gwUpdateOp, deviceOp];
