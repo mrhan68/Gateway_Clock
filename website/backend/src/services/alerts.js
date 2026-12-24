@@ -6,14 +6,10 @@
  * and errors thrown here only mean "alert not updated".
  */
 const prisma = require('../config/prisma');
+const { offlineLimitMs } = require('./onlineStatus');
 
 const MONITOR_INTERVAL_MS = 60 * 1000;
 let monitorTimer = null;
-
-function offlineLimitMs() {
-  const minutes = Number(process.env.ALERT_OFFLINE_MINUTES);
-  return (Number.isFinite(minutes) && minutes > 0 ? minutes : 5) * 60 * 1000;
-}
 
 const toDate = (v) => (v instanceof Date ? v : new Date(v == null ? Date.now() : v));
 const ts = (v) => (v == null ? null : toDate(v).getTime());
@@ -23,6 +19,16 @@ async function closeAlerts(where, now) {
     where: { ...where, status: 'open' },
     data: { status: 'closed', closedAt: now }
   });
+}
+
+/**
+ * The device was removed: its alert rules go with it, then its open alerts are closed. Rules first,
+ * because the gateway may still report the sensor and would re-open a threshold alert.
+ */
+async function onDeviceDeleted(gatewayId, deviceId) {
+  if (!gatewayId || !deviceId) return;
+  await prisma.alertRule.deleteMany({ where: { gatewayId, deviceId } });
+  await closeAlerts({ gatewayId, deviceId }, new Date());
 }
 
 async function openAlertOnce(where, data, now) {
@@ -156,9 +162,16 @@ async function checkOfflineAlerts({ now } = {}) {
       healthy.add(gw.id);
     }
   }
-  if (healthy.size === 0) return;
+  const devices = await prisma.device.findMany({ where: { deviceType: 'sensor' } });
+  if (!Array.isArray(devices)) return;
 
-  const devices = (await prisma.device.findMany({ where: { deviceType: 'sensor' } })) || [];
+  // sensor_offline alerts left behind by sensors removed before onDeviceDeleted() existed
+  const known = new Set(devices.map((d) => `${d.gatewayId}/${d.deviceId}`));
+  for (const a of open) {
+    if (a.type !== 'sensor_offline' || a.status !== 'open' || known.has(`${a.gatewayId}/${a.deviceId}`)) continue;
+    await closeAlerts({ type: 'sensor_offline', gatewayId: a.gatewayId, deviceId: a.deviceId }, at);
+  }
+
   for (const dev of devices) {
     if (dev.deviceType !== 'sensor' || !healthy.has(dev.gatewayId)) continue;
     const lastSeen = ts(dev.lastSeen);
@@ -196,4 +209,4 @@ function stopAlertMonitor() {
   monitorTimer = null;
 }
 
-module.exports = { onTelemetry, onGatewayStatus, checkOfflineAlerts, startAlertMonitor, stopAlertMonitor };
+module.exports = { onTelemetry, onDeviceDeleted, onGatewayStatus, checkOfflineAlerts, startAlertMonitor, stopAlertMonitor };

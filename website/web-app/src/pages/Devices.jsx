@@ -17,6 +17,7 @@ import useGatewayRole from '../components/useGatewayRole'
 import ReadOnlyBadge from '../components/ReadOnlyBadge'
 import ConfirmDialog from '../components/ConfirmDialog'
 import TelemetryChart from '../components/TelemetryChart'
+import { normalizeTelemetry, withoutRelayAliases } from '../utils/telemetry'
 import Toast from '../components/Toast'
 import {
   getActiveGateway,
@@ -112,7 +113,7 @@ function Devices() {
     setLoading(true)
     try {
       const res = await devicesAPI.list(gatewayId)
-      setDevices(res.data || [])
+      setDevices(withoutRelayAliases(res.data || []))
     } catch (err) {
       console.error('Failed to load devices:', err)
       setNotification({ type: 'error', message: err.message || 'Không thể tải danh sách thiết bị' })
@@ -212,7 +213,7 @@ function Devices() {
     setTelemetryDevice(device)
     setLoadingTelemetry(true)
     try {
-      const res = await telemetryAPI.list(gatewayId, device.device_id, { limit: 50 })
+      const res = await telemetryAPI.list(gatewayId, device.device_id, { limit: 100 })
       setTelemetryData(res.data || [])
     } catch (err) {
       console.error('Failed to load telemetry:', err)
@@ -230,6 +231,8 @@ function Devices() {
     setEditDevice(null)
     setShowModal(true)
   }
+
+  const telemetrySeries = normalizeTelemetry(Array.isArray(telemetryData) ? telemetryData : [])
 
   const filteredDevices = devices.filter((device) => {
     const matchesType =
@@ -865,14 +868,27 @@ function Devices() {
               </button>
             </div>
 
-            <TelemetryChart
-              data={telemetryData}
-              title={`Xu hướng cảm biến ${telemetryDevice.name}`}
-              unit={telemetryDevice.capabilities?.includes('humidity') ? '%' : '°C'}
-              color="blue"
-              loading={loadingTelemetry}
-              height={230}
-            />
+            <div className="space-y-4 max-h-[65vh] overflow-y-auto">
+              {(telemetrySeries.temp.length > 0 || telemetrySeries.hum.length === 0) && (
+                <TelemetryChart
+                  data={telemetrySeries.temp}
+                  title={`Nhiệt độ — ${telemetryDevice.name}`}
+                  unit="°C"
+                  color="blue"
+                  loading={loadingTelemetry}
+                  height={190}
+                />
+              )}
+              {!loadingTelemetry && telemetrySeries.hum.length > 0 && (
+                <TelemetryChart
+                  data={telemetrySeries.hum}
+                  title={`Độ ẩm — ${telemetryDevice.name}`}
+                  unit="%"
+                  color="emerald"
+                  height={190}
+                />
+              )}
+            </div>
 
             <div className="mt-4 flex justify-end">
               <button

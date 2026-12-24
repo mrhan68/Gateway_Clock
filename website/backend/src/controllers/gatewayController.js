@@ -5,6 +5,7 @@ const crypto = require('crypto');
 const prisma = require('../config/prisma');
 const { createError } = require('../middleware/errorHandler');
 const broker = require('../mqtt/broker');
+const { effectiveStatus } = require('../services/onlineStatus');
 
 function timingSafePinEqual(storedPin, providedPin) {
   if (typeof storedPin !== 'string' || typeof providedPin !== 'string') return false;
@@ -12,12 +13,6 @@ function timingSafePinEqual(storedPin, providedPin) {
   const b = Buffer.from(providedPin.trim().toUpperCase(), 'utf8');
   if (a.length === 0 || a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
-}
-
-function effectiveStatus(gw) {
-  if (gw.status !== 'online' || !gw.lastSeen) return gw.status;
-  const offlineMs = (parseInt(process.env.ALERT_OFFLINE_MINUTES, 10) || 5) * 60 * 1000;
-  return Date.now() - new Date(gw.lastSeen).getTime() > offlineMs ? 'offline' : gw.status;
 }
 
 /**

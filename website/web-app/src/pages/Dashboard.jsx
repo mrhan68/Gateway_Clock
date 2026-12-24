@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useRef } from 'react'
 import { Link } from 'react-router-dom'
 import {
   ArrowPathIcon,
@@ -14,6 +14,7 @@ import StatusBadge from '../components/StatusBadge'
 import useGatewayRole from '../components/useGatewayRole'
 import ReadOnlyBadge from '../components/ReadOnlyBadge'
 import TelemetryChart from '../components/TelemetryChart'
+import { latestSensor, normalizeTelemetry, withoutRelayAliases } from '../utils/telemetry'
 import {
   getActiveGateway,
   gatewaysAPI,
@@ -42,34 +43,6 @@ const TELEMETRY_BUCKETS = [
   { value: '1d', label: '1 ngày' },
 ]
 
-const normalizeTelemetry = (rows) => {
-  const temp = []
-  const hum = []
-  rows.forEach((d) => {
-    if (!d) return
-    const ts = d.bucket || d.recorded_at || d.recordedAt
-    if (!ts) return
-    const tVal = d.avgTemp ?? d.temperature
-    const hVal = d.avgHumidity ?? d.humidity
-    if (tVal !== undefined && tVal !== null) {
-      temp.push({ value: Number(tVal), unit: '°C', recorded_at: ts })
-    }
-    if (hVal !== undefined && hVal !== null) {
-      hum.push({ value: Number(hVal), unit: '%', recorded_at: ts })
-    }
-    if (tVal === undefined && hVal === undefined && d.value !== undefined && d.value !== null) {
-      const num = Number(d.value)
-      if (d.unit === 'C' || d.unit === '°C' || (!d.unit && num < 60)) {
-        temp.push({ value: num, unit: d.unit || '°C', recorded_at: ts })
-      } else if (d.unit === '%' || (!d.unit && num >= 60)) {
-        hum.push({ value: num, unit: d.unit || '%', recorded_at: ts })
-      }
-    }
-  })
-  const byTime = (a, b) => new Date(a.recorded_at) - new Date(b.recorded_at)
-  return { temp: temp.sort(byTime), hum: hum.sort(byTime) }
-}
-
 function Dashboard() {
   const gatewayId = getActiveGateway()
   const { isViewer } = useGatewayRole()
@@ -78,6 +51,8 @@ function Dashboard() {
   const [events, setEvents] = useState([])
   const [schedules, setSchedules] = useState([])
   const [telemetryData, setTelemetryData] = useState([])
+  const [liveSensor, setLiveSensor] = useState(null) // the sensor telemetryData belongs to
+  const liveSensorId = useRef(null)
   const [bucket, setBucket] = useState('')
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
@@ -122,7 +97,7 @@ function Dashboard() {
 
       const devList = devRes.data || []
       setGateway(gwRes.data)
-      setDevices(devList)
+      setDevices(withoutRelayAliases(devList))
       setEvents(eventRes.data || [])
       setSchedules(schedRes.data || [])
       setLastRefreshed(new Date())
@@ -147,8 +122,13 @@ function Dashboard() {
         return next
       })
 
-      // Find sensor devices to fetch telemetry for real-time chart
-      const sensorDevice = devList.find((d) => d.device_type === 'sensor')
+      // Chart the sensor that is actually reporting, not just the first one in the list
+      const sensorDevice = latestSensor(devList, liveSensorId.current)
+      liveSensorId.current = sensorDevice?.device_id ?? null
+      if (!sensorDevice) {
+        setTelemetryData([])
+        setLiveSensor(null)
+      }
       if (sensorDevice) {
         try {
           const telemRes = await telemetryAPI.list(
@@ -164,6 +144,7 @@ function Dashboard() {
         } catch {
           setTelemetryData([])
         }
+        setLiveSensor(sensorDevice)
       }
     } catch (err) {
       console.error('Failed to load dashboard data:', err)
@@ -204,8 +185,15 @@ function Dashboard() {
 
   const { temp: tempTelemetry, hum: humTelemetry } = normalizeTelemetry(telemetryData)
 
-  const latestTemp = tempTelemetry.length > 0 ? tempTelemetry[tempTelemetry.length - 1].value : null
-  const latestHum = humTelemetry.length > 0 ? humTelemetry[humTelemetry.length - 1].value : null
+  // "Live" tiles show nothing rather than the last value of a sensor that went silent
+  const isLive = liveSensor?.status === 'online'
+  const liveCaption = !liveSensor
+    ? 'Chưa có cảm biến'
+    : isLive
+      ? liveSensor.name
+      : `${liveSensor.name} · mất kết nối`
+  const latestTemp = isLive && tempTelemetry.length > 0 ? tempTelemetry[tempTelemetry.length - 1].value : null
+  const latestHum = isLive && humTelemetry.length > 0 ? humTelemetry[humTelemetry.length - 1].value : null
   const upcomingSchedules = schedules.slice(0, 4)
 
   if (!gatewayId) {
@@ -412,7 +400,7 @@ function Dashboard() {
           <div className="text-2xl font-bold font-mono text-sky-400 mt-2 tabular-nums">
             {latestTemp !== null ? `${latestTemp} °C` : '—'}
           </div>
-          <div className="text-[10px] text-zinc-500 font-mono mt-1">Sensor BLE 0x181A</div>
+          <div className="text-[10px] text-zinc-500 font-mono mt-1 truncate">{liveCaption}</div>
         </div>
 
         <div className="bg-dark-900 border border-zinc-800 rounded-xl p-4">
@@ -423,7 +411,7 @@ function Dashboard() {
           <div className="text-2xl font-bold font-mono text-emerald-400 mt-2 tabular-nums">
             {latestHum !== null ? `${latestHum} %` : '—'}
           </div>
-          <div className="text-[10px] text-zinc-500 font-mono mt-1">BTHome V2 Protocol</div>
+          <div className="text-[10px] text-zinc-500 font-mono mt-1 truncate">{liveCaption}</div>
         </div>
 
         <div className="bg-dark-900 border border-zinc-800 rounded-xl p-4">

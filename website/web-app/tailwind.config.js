@@ -21,6 +21,9 @@ module.exports = {
           'monospace',
         ],
       },
+      spacing: {
+        4.5: '1.125rem',
+      },
       colors: {
         primary: '#3b82f6',
         secondary: '#10b981',
@@ -30,6 +33,7 @@ module.exports = {
         'gateway-offline': '#ef4444',
         zinc: {
           750: '#303036',
+          850: '#1f1f23',
         },
         // Dark palette tokens (Linear-style)
         dark: {

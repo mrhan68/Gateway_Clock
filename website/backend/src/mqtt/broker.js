@@ -370,6 +370,9 @@ async function startBroker() {
   // messages while Render sleeps. Without MQTT_CLIENT_ID (local dev) use a random id and a
   // clean session, so a local backend never takes over the production session.
   const fixedClientId = (process.env.MQTT_CLIENT_ID || '').trim();
+  if (!fixedClientId && process.env.NODE_ENV === 'production') {
+    console.warn('[MQTT] MQTT_CLIENT_ID is not set: gateway events sent while this server sleeps are lost');
+  }
   mqttClient = mqtt.connect(brokerUri, {
     username,
     password,

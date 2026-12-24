@@ -7,6 +7,8 @@ const { GATEWAY_LIMITS, assertBelowLimit } = require('./limits');
 const relay = require('../mqtt/relay');
 const broker = require('../mqtt/broker');
 const { getAliasCandidates, recordPendingCommand } = require('../mqtt/relayAliases');
+const { effectiveStatus, effectiveDeviceStatus } = require('../services/onlineStatus');
+const alerts = require('../services/alerts');
 const crypto = require('crypto');
 
 function safeParseJson(str, fallback = []) {
@@ -67,12 +69,13 @@ async function listDevices(req, res, next) {
     // Verify gateway exists
     const gateway = await prisma.gateway.findUnique({
       where: { id: gateway_id },
-      select: { id: true }
+      select: { id: true, status: true, lastSeen: true }
     });
     if (!gateway) {
       throw createError('GATEWAY_NOT_FOUND',
         `Gateway '${gateway_id}' not found`);
     }
+    const gatewayStatus = effectiveStatus(gateway);
 
     const devices = await prisma.device.findMany({
       where: { gatewayId: gateway_id },
@@ -103,7 +106,7 @@ async function listDevices(req, res, next) {
       mac_address: d.macAddress,
       mqtt_topic: d.mqttTopic,
       capabilities: safeParseJson(d.capabilities, []),
-      status: d.status,
+      status: effectiveDeviceStatus(d, gatewayStatus),
       last_seen: d.lastSeen,
       last_value: d.lastValue,
       created_at: d.createdAt
@@ -239,30 +242,18 @@ async function updateDevice(req, res, next) {
 async function deleteDevice(req, res, next) {
   const { gateway_id, device_id } = req.params;
   try {
-    // Check if device is referenced by automation rules or schedules
-    const ruleRefs = await prisma.automationRule.count({
-      where: {
-        gatewayId: gateway_id,
-        OR: [
-          { sensorDeviceId: device_id },
-          { targetDeviceId: device_id }
-        ]
-      }
-    });
+    // A relay is stored under its physical id and its alias (relay_1 / fan_01): both go together.
+    const ids = getAliasCandidates(device_id);
+    const ruleWhere = {
+      gatewayId: gateway_id,
+      OR: [
+        { sensorDeviceId: device_id },
+        { targetDeviceId: ids.length > 1 ? { in: ids } : device_id }
+      ]
+    };
+    const ruleRefs = await prisma.automationRule.count({ where: ruleWhere });
 
-    if (ruleRefs > 0) {
-      // Cascade delete — FSD says "delete device + related rules"
-      await prisma.automationRule.deleteMany({
-        where: {
-          gatewayId: gateway_id,
-          OR: [
-            { sensorDeviceId: device_id },
-            { targetDeviceId: device_id }
-          ]
-        }
-      });
-    }
-
+    // First, so that an unknown device (P2025) leaves the rules alone.
     const deleted = await prisma.device.delete({
       where: {
         gatewayId_deviceId: {
@@ -271,9 +262,27 @@ async function deleteDevice(req, res, next) {
         }
       }
     });
+    if (ids.length > 1 && typeof prisma.device.deleteMany === 'function') {
+      await prisma.device.deleteMany({ where: { gatewayId: gateway_id, deviceId: { in: ids } } });
+    }
+    if (ruleRefs > 0) {
+      // Cascade delete — FSD says "delete device + related rules"
+      await prisma.automationRule.deleteMany({ where: ruleWhere });
+    }
 
+    // The gateway keeps its own copy of the rules: tell it whenever the rules or the BLE list changed.
     if (deleted?.protocol === 'ble' && typeof broker.publishScheduleConfig === 'function') {
       publishBleConfig(gateway_id);
+    } else if (ruleRefs > 0 && typeof broker.publishScheduleConfig === 'function') {
+      Promise.resolve(broker.publishScheduleConfig(gateway_id)).catch((err) =>
+        console.error('[DEVICE] Failed to publish rules to gateway:', err.message));
+    }
+
+    try {
+      await alerts.onDeviceDeleted(gateway_id, device_id);
+    } catch (err) {
+      // the device is already gone, so the delete itself still succeeded
+      console.error('[DEVICE] Failed to clean up alerts of the deleted device:', err.message);
     }
 
     res.status(204).send();
