@@ -3,7 +3,7 @@
 
 **Phiên bản:** 1.4.0 (mục tiêu firmware 2.4.0: Đợt 2 bảo mật & độ tin cậy — VD-08/VD-28 telemetry `v` + `ts`, VD-26 khử trùng lệnh + TTL an toàn, VD-05 xác thực thời gian X.509 + chờ NTP 20 s, VD-09 bắt buộc API key cho `/api/*` trên LAN + tắt/bật web LAN, VD-06 OTA ký ECDSA-P256 + rollback + chống hạ cấp; kế thừa v1.3.3 — fw 2.3.3 SD-11, v1.3.2 — fw 2.3.2 SD-10, v1.3.1 — fw 2.3.1 SD-09, v1.3 — fw 2.3.0; xem "Thay đổi v1.4.0" ở §0)  
 **Ngày tạo:** 2026-08-14  
-**Sửa đổi:** 2026-12-13 — đối soát toàn bộ với code, xem `report/Doi_Soat_FSD_Code.md`; 2026-12-14 — v1.3 mô hình cảm biến (Đợt 3); 2026-12-17 — v1.3.1 SD-09; 2026-12-18 — v1.3.2 SD-10; 2026-12-19 — v1.3.3 SD-11; 2026-12-20 — v1.4.0 Đợt 2 (fw 2.4.0, VD-05/06/08/09/26/28); 2026-12-24 — v1.4.0 chỉnh cho khớp code: mã lỗi ACK, giờ của ACK/sự kiện, BE-10, BE-14  
+**Sửa đổi:** 2026-12-13 — đối soát toàn bộ với code, xem `report/Doi_Soat_FSD_Code.md`; 2026-12-14 — v1.3 mô hình cảm biến (Đợt 3); 2026-12-17 — v1.3.1 SD-09; 2026-12-18 — v1.3.2 SD-10; 2026-12-19 — v1.3.3 SD-11; 2026-12-20 — v1.4.0 Đợt 2 (fw 2.4.0, VD-05/06/08/09/26/28); 2026-12-24 — v1.4.0 chỉnh cho khớp code: mã lỗi ACK, giờ của ACK/sự kiện, BE-10 (xác nhận sau khi ghi), BE-14  
 **Dự án:** Xây dựng đồng hồ thông minh tích hợp Edge IoT Gateway và hệ thống điều khiển tự động hóa  
 
 ---
@@ -2312,7 +2312,12 @@ Backend (Node.js/Express 4, Prisma 5, PostgreSQL trên Aiven, triển khai Rende
 - Không đặt `MQTT_CLIENT_ID` (chạy local) → clientId ngẫu nhiên + clean session, để bản local không chiếm phiên của Render.
 - Khi có `MQTT_CLIENT_ID`, backend nối bằng MQTT 5 và xin `sessionExpiryInterval` 7 ngày (604800 s); phiên MQTT 3.1.1 trên EMQX Serverless chỉ được giữ 2 giờ. Broker giữ tối đa 1000 bản tin mỗi phiên.
 - Khi nhận SIGTERM, backend bỏ subscribe telemetry trực tiếp và cảm biến phát hiện (vẫn giữ `telemetry/batch`), để hàng đợi dành cho sự kiện.
-- `[implemented]` — Đợt 1: `broker.js` `startBroker`, `render.yaml` `MQTT_CLIENT_ID`. Test: `website/backend/tests/dot1_backend.test.js` › BE-10
+- Backend chỉ xác nhận (PUBACK) một bản tin QoS 1 sau khi đã xử lý xong; với `telemetry/batch` là sau khi đã ghi vào cơ sở dữ liệu. Khi đang tắt, bản tin chưa xử lý không được xác nhận, nên broker giữ lại và gửi lại ở lần nối sau.
+- Lô backfill được ghi bằng một lệnh cho cả lô. Khi cơ sở dữ liệu tạm không dùng được (mất kết nối, quá tải, chỉ đọc, đầy đĩa, thiếu bảng hoặc cột): thử lại 2 lần (sau 1 s và 3 s); vẫn lỗi thì ngừng nhận, không xác nhận lô đó và các bản tin QoS 1 phía sau, rồi nối lại sau 30 s để broker gửi lại. Cơ chế này cần phiên giữ lâu (`MQTT_CLIENT_ID`); chạy local không có biến này thì lô lỗi bị mất.
+- Khi cơ sở dữ liệu từ chối chính dữ liệu của lô: ghi từng dòng, chỉ bỏ dòng bị từ chối (đếm vào `rejected_count`). Gateway đã xoá thì bỏ cả lô. `device_id` chứa ký tự điều khiển hoặc Unicode không hợp lệ bị từ chối ngay khi kiểm tra.
+- Lỗi không rõ nguyên nhân trong khi cơ sở dữ liệu vẫn trả lời: ghi từng dòng; nếu có dòng ghi được thì chỉ bỏ các dòng lỗi. Nếu không dòng nào ghi được thì chờ gửi lại, quá 3 lần thì ghi log và bỏ lô, để một lô hỏng không chặn mãi các bản tin phía sau.
+- Bản tin được gửi lại vì mất kết nối đúng lúc đang xử lý chỉ được xử lý một lần, trong phạm vi một lần chạy của backend. Các loại bản tin khác lô backfill: nếu ghi lỗi thì ghi log và vẫn xác nhận.
+- `[implemented]` — Đợt 1: `broker.js` `startBroker`, `render.yaml` `MQTT_CLIENT_ID`. Test: `website/backend/tests/dot1_backend.test.js` › BE-10, `website/backend/tests/mqtt_ack_after_store.test.js`
 
 **BE-11 — Giới hạn khớp với firmware.** Từ chối (400) cấu hình có > 16 rule, > 16 lịch, > 16 cảm biến mỗi gateway; rule thiếu `metric`.
 - Giới hạn 16/16/16: `[implemented]` — Đợt 1, `controllers/limits.js`. Test: `website/backend/tests/dot1_backend.test.js` › BE-11. Rule thiếu `metric`: `[deviation]` — Đợt 3

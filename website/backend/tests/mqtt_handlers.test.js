@@ -35,6 +35,7 @@ const mockPrisma = {
   },
   telemetryLog: {
     findFirst: jest.fn().mockResolvedValue(null),
+    findMany: jest.fn().mockResolvedValue([]),
     create: jest.fn().mockResolvedValue({ id: 1 }),
     createMany: jest.fn().mockResolvedValue({ count: 2 })
   },
@@ -882,12 +883,14 @@ describe('Master Plan: Telemetry Batch Backfill, Hysteresis, Timezone & BLE Sync
       deviceId: 'sensor_temp_01',
       lastSeen: new Date((ts - 100) * 1000)
     });
-    // First two checks (°C and %) return null (new), third and fourth (duplicate batch) return existing rows
-    mockPrisma.telemetryLog.findFirst
-      .mockResolvedValueOnce(null)
-      .mockResolvedValueOnce(null)
-      .mockResolvedValueOnce({ id: 101 })
-      .mockResolvedValueOnce({ id: 102 });
+    // First batch: nothing stored yet; the repeat finds both rows
+    mockPrisma.telemetryLog.createMany.mockClear();
+    mockPrisma.telemetryLog.findMany
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        { deviceId: 'sensor_temp_01', unit: '°C', recordedAt: expectedDate },
+        { deviceId: 'sensor_temp_01', unit: '%', recordedAt: expectedDate }
+      ]);
 
     const payload = JSON.stringify({
       device_id: 'sensor_temp_01',
@@ -898,24 +901,10 @@ describe('Master Plan: Telemetry Batch Backfill, Hysteresis, Timezone & BLE Sync
 
     await broker.handleTelemetryBatch('gw_01', payload);
 
-    expect(mockPrisma.telemetryLog.create).toHaveBeenCalledTimes(2);
-    expect(mockPrisma.telemetryLog.create).toHaveBeenNthCalledWith(1, {
-      data: {
-        gatewayId: 'gw_01',
-        deviceId: 'sensor_temp_01',
-        value: 27.5,
-        unit: '°C',
-        recordedAt: expectedDate
-      }
-    });
-    expect(mockPrisma.telemetryLog.create).toHaveBeenNthCalledWith(2, {
-      data: {
-        gatewayId: 'gw_01',
-        deviceId: 'sensor_temp_01',
-        value: 64.0,
-        unit: '%',
-        recordedAt: expectedDate
-      }
+    const row = { gatewayId: 'gw_01', deviceId: 'sensor_temp_01', recordedAt: expectedDate };
+    expect(mockPrisma.telemetryLog.createMany).toHaveBeenCalledTimes(1);
+    expect(mockPrisma.telemetryLog.createMany).toHaveBeenCalledWith({
+      data: [{ ...row, value: 27.5, unit: '°C' }, { ...row, value: 64.0, unit: '%' }]
     });
     expect(mockPrisma.device.update).toHaveBeenCalledWith({
       where: { id: 42 },
@@ -937,9 +926,9 @@ describe('Master Plan: Telemetry Batch Backfill, Hysteresis, Timezone & BLE Sync
     );
 
     // Repeat identical batch -> deduplicated, 0 new TelemetryLog rows created
-    mockPrisma.telemetryLog.create.mockClear();
+    mockPrisma.telemetryLog.createMany.mockClear();
     await broker.handleTelemetryBatch('gw_01', payload);
-    expect(mockPrisma.telemetryLog.create).not.toHaveBeenCalled();
+    expect(mockPrisma.telemetryLog.createMany).not.toHaveBeenCalled();
   });
 
   test('handleTelemetryBatch supports legacy val and records array without overwriting newer device state', async () => {
@@ -951,21 +940,22 @@ describe('Master Plan: Telemetry Batch Backfill, Hysteresis, Timezone & BLE Sync
       lastSeen: new Date(newerTs * 1000)
     });
 
+    mockPrisma.telemetryLog.createMany.mockClear();
     await broker.handleTelemetryBatch('gw_01', JSON.stringify({
       records: [
         { device_id: 'sensor_hum_01', val: 78.5, ts: olderTs }
       ]
     }));
 
-    expect(mockPrisma.telemetryLog.create).toHaveBeenCalledTimes(1);
-    expect(mockPrisma.telemetryLog.create).toHaveBeenCalledWith({
-      data: {
+    expect(mockPrisma.telemetryLog.createMany).toHaveBeenCalledTimes(1);
+    expect(mockPrisma.telemetryLog.createMany).toHaveBeenCalledWith({
+      data: [{
         gatewayId: 'gw_01',
         deviceId: 'sensor_hum_01',
         value: 78.5,
         unit: '%',
         recordedAt: new Date(olderTs * 1000)
-      }
+      }]
     });
     expect(mockPrisma.device.update).not.toHaveBeenCalled();
   });

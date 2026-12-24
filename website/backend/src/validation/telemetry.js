@@ -14,8 +14,12 @@ const LIMITS = Object.freeze({
 const UNIT_TO_METRIC = { '°C': 'temperature', '%': 'humidity' };
 const ISO_RE = /^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/;
 
+// PostgreSQL text cannot hold NUL or half of a surrogate pair, and no real id has control characters.
+const UNSTORABLE_RE = /[\u0000-\u001f\u007f]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+
 function isValidDeviceId(id) {
-  return typeof id === 'string' && id.trim().length > 0 && id.length <= LIMITS.maxDeviceIdLength;
+  return typeof id === 'string' && id.trim().length > 0 && id.length <= LIMITS.maxDeviceIdLength &&
+    !UNSTORABLE_RE.test(id);
 }
 
 /** Value must be a finite number within the unit's range. Returns an error string or null. */

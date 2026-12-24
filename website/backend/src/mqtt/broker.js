@@ -23,11 +23,22 @@ let isRunning = false;
 let persistentSession = false;
 let stopping = null;
 let mqttMsgQueue = Promise.resolve();
+let closing = false;
+let accepting = true; // false: QoS 1 messages are left unacknowledged, for the next connection
+let redeliveryTimer = null;
+let handledMessages = new Map(); // packet id -> message, for redeliveries whose PUBACK was lost
+const batchFailures = new Map(); // hash of a batch -> failures without a known reason
 
 // EMQX Serverless drops an MQTT 3.x session after a fixed 2 hours; an MQTT 5 client asks for its own
 // expiry. The broker may grant less (reported in CONNACK).
 const SESSION_EXPIRY_S = 7 * 24 * 3600;
 const STOP_TIMEOUT_MS = 8000; // Render allows 30 s between SIGTERM and SIGKILL
+// A batch that cannot be stored is retried, then left unacknowledged together with everything behind it; the
+// broker resends them after a reconnect.
+const STORE_RETRY = { delaysMs: [1000, 3000], reconnectMs: 30000 };
+const HANDLED_MESSAGES_MAX = 200;
+// How often a batch may fail for no known reason, while the database answers, before its rows are dropped.
+const MAX_UNEXPLAINED_FAILURES = 3;
 const LIVE_TELEMETRY_TOPIC = 'gateway/+/telemetry/#';
 const BATCH_TELEMETRY_TOPIC = 'gateway/+/telemetry/batch';
 const DISCOVERED_TOPIC = 'gateway/+/ble/discovered';
@@ -414,58 +425,123 @@ async function startBroker() {
   // A SUBACK code of 128 or more (MQTT 5 has several) means the broker refused a subscription,
   // e.g. over its per-client quota.
   mqttClient.on('packetreceive', (pkt) => {
+    if (pkt && pkt.cmd === 'connack') {
+      if (!pkt.sessionPresent) handledMessages.clear(); // a new session numbers its messages from the start
+      if (!closing) accepting = true;
+    }
     if (pkt && pkt.cmd === 'suback' && Array.isArray(pkt.granted) && pkt.granted.some((c) => c >= 128)) {
       console.error('[MQTT] Broker refused a subscription (SUBACK >= 128):', JSON.stringify(pkt.granted));
     }
   });
 
+  closing = false;
+  accepting = true;
+  handledMessages = new Map();
   mqttMsgQueue = Promise.resolve();
-  mqttClient.on('message', (topic, message) => {
-    const payload = message.toString();
-    mqttMsgQueue = mqttMsgQueue
-      .then(async () => {
-        const parts = topic.split('/');
-        if (parts.length >= 3 && parts[0] === 'gateway') {
-          const gatewayId = parts[1];
-          const action = parts[2];
-
-          if (action === 'telemetry') {
-            if (parts.length > 3 && parts[3] === 'batch') await handleTelemetryBatch(gatewayId, payload);
-            else await handleTelemetry(gatewayId, payload);
-          } else if (action === 'events') {
-            await handleEvents(gatewayId, payload);
-          } else if (action === 'status') {
-            await handleGatewayStatus(gatewayId, payload);
-          } else if (action === 'alarm') {
-            await handleAlarmEvent(gatewayId, payload);
-          } else if (action === 'schedule' && parts.length > 3 && parts[3] === 'sync') {
-            await handleScheduleSyncFromGateway(gatewayId, payload);
-          } else if (action === 'rules' && parts.length > 3 && parts[3] === 'sync') {
-            await handleRulesSyncFromGateway(gatewayId, payload);
-          } else if (action === 'announce') {
-            await handleGatewayAnnounce(gatewayId, payload);
-          } else if (action === 'system' && parts[3] === 'factory_reset') {
-            await handleGatewayFactoryReset(gatewayId, payload);
-          } else if (action === 'ble' && parts.length === 4 && parts[3] === 'discovered') {
-            handleBleDiscovered(gatewayId, payload);
-          } else if (action === 'device' && parts.length >= 5) {
-            const deviceId = parts[3];
-            if (parts[4] === 'command_ack') {
-              await handleCommandAck(gatewayId, deviceId, payload);
-            } else if (parts[4] === 'action') {
-              await handleDeviceAction(gatewayId, deviceId, payload);
-            }
-          }
-        }
-      })
-      .catch((err) => {
-        console.error('[MQTT] Unhandled message queue error:', err.message);
-      });
+  // The library sends the PUBACK when this callback runs, right after emitting 'message'. Waiting for the
+  // queue means a message is acknowledged only once it is handled; with an error it is not acknowledged,
+  // stays in the broker's session and is delivered again on the next connect (FSD BE-10).
+  mqttClient.handleMessage = (packet, callback) => {
+    if (!accepting) return callback(new Error('left for the next connection'));
+    return mqttMsgQueue.then((stored) => {
+      if (stored === false && persistentSession) {
+        requestRedelivery();
+        return callback(new Error('not stored'));
+      }
+      rememberHandled(packet);
+      return callback();
+    });
+  };
+  mqttClient.on('message', (topic, message, packet) => {
+    if (!accepting) return;
+    if (packet && packet.dup) {
+      // A copy of a message that is still being handled when it arrives is recognised once that one is done.
+      mqttMsgQueue = mqttMsgQueue.then(() => (wasHandled(packet) ? undefined : dispatch(topic, message)));
+    } else {
+      mqttMsgQueue = mqttMsgQueue.then(() => dispatch(topic, message));
+    }
   });
 
   mqttClient.on('error', (err) => {
     console.error('[MQTT] Connection error:', err.message);
   });
+}
+
+/** Route one message to its handler. Resolves to false only when a batch could not be stored. */
+async function dispatch(topic, message) {
+  const payload = message.toString();
+  try {
+    const parts = topic.split('/');
+    if (parts.length >= 3 && parts[0] === 'gateway') {
+      const gatewayId = parts[1];
+      const action = parts[2];
+
+      if (action === 'telemetry') {
+        if (parts.length > 3 && parts[3] === 'batch') return await handleTelemetryBatch(gatewayId, payload);
+        await handleTelemetry(gatewayId, payload);
+      } else if (action === 'events') {
+        await handleEvents(gatewayId, payload);
+      } else if (action === 'status') {
+        await handleGatewayStatus(gatewayId, payload);
+      } else if (action === 'alarm') {
+        await handleAlarmEvent(gatewayId, payload);
+      } else if (action === 'schedule' && parts.length > 3 && parts[3] === 'sync') {
+        await handleScheduleSyncFromGateway(gatewayId, payload);
+      } else if (action === 'rules' && parts.length > 3 && parts[3] === 'sync') {
+        await handleRulesSyncFromGateway(gatewayId, payload);
+      } else if (action === 'announce') {
+        await handleGatewayAnnounce(gatewayId, payload);
+      } else if (action === 'system' && parts[3] === 'factory_reset') {
+        await handleGatewayFactoryReset(gatewayId, payload);
+      } else if (action === 'ble' && parts.length === 4 && parts[3] === 'discovered') {
+        handleBleDiscovered(gatewayId, payload);
+      } else if (action === 'device' && parts.length >= 5) {
+        const deviceId = parts[3];
+        if (parts[4] === 'command_ack') {
+          await handleCommandAck(gatewayId, deviceId, payload);
+        } else if (parts[4] === 'action') {
+          await handleDeviceAction(gatewayId, deviceId, payload);
+        }
+      }
+    }
+  } catch (err) {
+    console.error('[MQTT] Unhandled message queue error:', err.message);
+  }
+  return undefined;
+}
+
+const messageKey = (packet) => `${packet.topic}\u0000${packet.payload}`;
+
+function rememberHandled(packet) {
+  if (!packet || packet.qos !== 1) return;
+  handledMessages.delete(packet.messageId);
+  handledMessages.set(packet.messageId, messageKey(packet));
+  if (handledMessages.size > HANDLED_MESSAGES_MAX) handledMessages.delete(handledMessages.keys().next().value);
+}
+
+function wasHandled(packet) {
+  return handledMessages.get(packet.messageId) === messageKey(packet);
+}
+
+/**
+ * Stop taking messages now and drop the link a little later: on the next connection the broker resends all
+ * that was left unacknowledged. Only the link is dropped; the library reconnects by itself and keeps its own
+ * unacknowledged publishes.
+ */
+function requestRedelivery() {
+  accepting = false;
+  if (redeliveryTimer) return;
+  redeliveryTimer = setTimeout(() => {
+    redeliveryTimer = null;
+    if (accepting || closing || !mqttClient || !mqttClient.stream) return; // already reconnected, or stopping
+    console.warn('[MQTT] Reconnecting to receive the unstored messages again');
+    mqttClient.stream.destroy();
+  }, STORE_RETRY.reconnectMs);
+}
+
+/** Test hook: shorter waits. */
+function setStoreRetry(options) {
+  Object.assign(STORE_RETRY, options);
 }
 
 /** Call the alert service without ever letting it break ingest. */
@@ -710,6 +786,117 @@ async function handleDeviceAction(gatewayId, deviceId, payload) {
   }
 }
 
+// Load, connection and schema problems (a missing table or column after a failed deploy): the data is fine.
+const TEMPORARY_DB_CODES = ['P2021', 'P2022', 'P2024', 'P2028', 'P2034', 'P2037'];
+
+/**
+ * Whose fault is a failed query?
+ *  'data'      - these values can never be stored
+ *  'temporary' - the database cannot do it now (down, read-only, full, missing table)
+ *  'unknown'   - the error does not say
+ */
+function dbErrorKind(err) {
+  const code = String((err && (err.code || err.errorCode)) || '');
+  // InvalidArg: Prisma cannot even encode the value, so nothing was sent.
+  if ((err && err.name === 'PrismaClientValidationError') || code === 'InvalidArg') return 'data';
+  if (/^P2/.test(code)) return TEMPORARY_DB_CODES.includes(code) ? 'temporary' : 'data';
+  if (/^P1|^E[A-Z]+$/.test(code) || (err && err.name === 'PrismaClientInitializationError')) return 'temporary';
+  // Errors Prisma has no code for quote PostgreSQL's: class 22 is bad data, class 23 a broken constraint.
+  const sqlState = /code: \\?"([0-9A-Z]{5})\\?"/.exec(String((err && err.message) || ''));
+  if (sqlState) return /^2[23]/.test(sqlState[1]) ? 'data' : 'temporary';
+  return 'unknown';
+}
+
+async function dbAnswers() {
+  try {
+    await prisma.$queryRaw`SELECT 1`;
+    return true;
+  } catch (_err) {
+    return false;
+  }
+}
+
+async function insertRows(data) {
+  if (typeof prisma.telemetryLog.createMany === 'function') await prisma.telemetryLog.createMany({ data });
+  else for (const entry of data) await prisma.telemetryLog.create({ data: entry });
+}
+
+/** The entries of `rows` that are not in the database yet. */
+async function findMissing(gatewayId, rows) {
+  const keyOf = (e) => `${e.deviceId}\u0000${e.unit}\u0000${new Date(e.recordedAt).getTime()}`;
+  const stamped = rows.filter((r) => r.dedupe).map((r) => r.entry);
+  const existing = stamped.length === 0 ? [] : await prisma.telemetryLog.findMany({
+    where: {
+      gatewayId,
+      deviceId: { in: [...new Set(stamped.map((e) => e.deviceId))] },
+      recordedAt: { in: [...new Map(stamped.map((e) => [e.recordedAt.getTime(), e.recordedAt])).values()] }
+    },
+    select: { deviceId: true, unit: true, recordedAt: true }
+  });
+  const seen = new Set(existing.map(keyOf));
+  const missing = [];
+  for (const { entry, dedupe } of rows) {
+    if (dedupe) {
+      const key = keyOf(entry);
+      if (seen.has(key)) continue;
+      seen.add(key);
+    }
+    missing.push(entry);
+  }
+  return missing;
+}
+
+/**
+ * Store the rows that are not stored yet, in one statement (all or nothing, so a retry cannot store a row
+ * twice). If the data may be the problem, the rows go in one by one and only the refused ones are lost.
+ * Throws when the batch must be sent again; with `finalTry` only if the database itself is the problem.
+ * Returns { inserted, refused }.
+ */
+async function storeBatchRows(gatewayId, rows, finalTry) {
+  if (rows.length === 0) return { inserted: 0, refused: 0 };
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const data = await findMissing(gatewayId, rows);
+      if (data.length > 0) await insertRows(data);
+      return { inserted: data.length, refused: 0 };
+    } catch (err) {
+      const kind = dbErrorKind(err);
+      const lastAttempt = closing || attempt >= STORE_RETRY.delaysMs.length;
+      if (kind === 'data' || (kind === 'unknown' && lastAttempt && await dbAnswers())) {
+        // P2003: the gateway row is gone, so no row of this batch can be stored.
+        if (err.code === 'P2003') return { inserted: 0, refused: rows.length };
+        console.error(`[MQTT] Batch from ${gatewayId} refused, storing it row by row:`, err.message);
+        return storeOneByOne(gatewayId, rows, finalTry);
+      }
+      if (lastAttempt) throw err;
+      await new Promise((resolve) => setTimeout(resolve, STORE_RETRY.delaysMs[attempt]));
+    }
+  }
+}
+
+async function storeOneByOne(gatewayId, rows, finalTry) {
+  let inserted = 0;
+  let refused = 0;
+  let unexplained = null;
+  for (const row of rows) {
+    try {
+      const data = await findMissing(gatewayId, [row]);
+      if (data.length > 0) await insertRows(data);
+      inserted += data.length;
+    } catch (err) {
+      const kind = dbErrorKind(err);
+      if (kind === 'temporary' || (kind === 'unknown' && !await dbAnswers())) throw err;
+      if (kind === 'unknown') unexplained = err;
+      refused++;
+    }
+  }
+  // Another row went in, so the database can write and the failed rows are at fault. Otherwise nobody knows.
+  if (unexplained && inserted === 0 && !finalTry) throw unexplained;
+  if (refused > 0) console.error(`[MQTT] ${refused} rows from ${gatewayId} refused by the database and dropped`);
+  return { inserted, refused };
+}
+
+/** Resolves to false when the batch could not be stored (it must not be acknowledged), else undefined. */
 async function handleTelemetryBatch(gatewayId, payload) {
   console.log(`[MQTT] Batch telemetry from ${gatewayId}`);
   try {
@@ -734,8 +921,8 @@ async function handleTelemetryBatch(gatewayId, payload) {
     }
 
     const now = new Date();
-    let insertedCount = 0;
-    let deduplicatedCount = 0;
+    const rows = []; // { entry, dedupe }
+    const latestByDevice = new Map(); // deviceId -> newest { recordedAt, primaryVal }
     let rejectedCount = 0;
     let firstDeviceId = null;
     let firstRecordedAt = now;
@@ -799,60 +986,49 @@ async function handleTelemetryBatch(gatewayId, payload) {
         firstRecordedAt = recordedAt;
       }
 
-      const entries = [];
+      // Only records with their own timestamp can be recognised as repeats; uptime/no-ts records share the
+      // batch receipt time `now` and are distinct samples.
       if (tempVal !== undefined) {
-        entries.push({ gatewayId, deviceId: devId, value: tempVal, unit: '°C', recordedAt });
+        rows.push({ entry: { gatewayId, deviceId: devId, value: tempVal, unit: '°C', recordedAt }, dedupe: hasExplicitTs });
       }
       if (humVal !== undefined) {
-        entries.push({ gatewayId, deviceId: devId, value: humVal, unit: '%', recordedAt });
-      }
-
-      for (const entry of entries) {
-        let duplicate = null;
-        // Only deduplicate against DB when the record carried an explicit timestamp;
-        // uptime/no-ts records share the batch receipt time `now` and are distinct samples.
-        if (hasExplicitTs && prisma.telemetryLog && typeof prisma.telemetryLog.findFirst === 'function') {
-          duplicate = await prisma.telemetryLog.findFirst({
-            where: {
-              gatewayId,
-              deviceId: devId,
-              unit: entry.unit,
-              recordedAt
-            }
-          });
-        }
-
-        if (duplicate) {
-          deduplicatedCount++;
-        } else if (prisma.telemetryLog && typeof prisma.telemetryLog.create === 'function') {
-          await prisma.telemetryLog.create({ data: entry });
-          insertedCount++;
-        }
+        rows.push({ entry: { gatewayId, deviceId: devId, value: humVal, unit: '%', recordedAt }, dedupe: hasExplicitTs });
       }
 
       const primaryVal = devLower.includes('hum')
         ? (humVal !== undefined ? humVal : tempVal)
         : (tempVal !== undefined ? tempVal : humVal);
 
-      if (prisma.device && typeof prisma.device.findFirst === 'function') {
-        const existingDev = await prisma.device.findFirst({
-          where: { gatewayId, deviceId: devId }
+      const latest = latestByDevice.get(devId);
+      if (!latest || recordedAt >= latest.recordedAt) latestByDevice.set(devId, { recordedAt, primaryVal });
+    }
+
+    let result;
+    const failKey = crypto.createHash('sha256').update(`${gatewayId}\n${JSON.stringify(records)}`).digest('hex');
+    const failures = batchFailures.get(failKey) || 0;
+    try {
+      result = await storeBatchRows(gatewayId, rows, failures >= MAX_UNEXPLAINED_FAILURES);
+      batchFailures.delete(failKey);
+    } catch (err) {
+      if (dbErrorKind(err) === 'unknown' && await dbAnswers()) {
+        batchFailures.set(failKey, failures + 1);
+        if (batchFailures.size > HANDLED_MESSAGES_MAX) batchFailures.delete(batchFailures.keys().next().value);
+      }
+      console.error(`[MQTT] Batch from ${gatewayId} not stored, left for redelivery:`, err.message);
+      return false;
+    }
+    const insertedCount = result.inserted;
+    const deduplicatedCount = rows.length - result.inserted - result.refused;
+    rejectedCount += result.refused;
+
+    for (const [devId, { recordedAt, primaryVal }] of latestByDevice) {
+      const existingDev = await prisma.device.findFirst({ where: { gatewayId, deviceId: devId } });
+      // GOAL-011: unknown device_id -> telemetry log only, no Device row.
+      if (existingDev && (!existingDev.lastSeen || recordedAt >= new Date(existingDev.lastSeen))) {
+        await prisma.device.update({
+          where: { id: existingDev.id },
+          data: { status: 'online', lastSeen: recordedAt, lastValue: primaryVal }
         });
-        // GOAL-011: unknown device_id -> telemetry log only, no Device row.
-        if (
-          existingDev &&
-          typeof prisma.device.update === 'function' &&
-          (!existingDev.lastSeen || recordedAt >= new Date(existingDev.lastSeen))
-        ) {
-          await prisma.device.update({
-            where: { id: existingDev.id },
-            data: {
-              status: 'online',
-              lastSeen: recordedAt,
-              lastValue: primaryVal
-            }
-          });
-        }
       }
     }
 
@@ -875,6 +1051,7 @@ async function handleTelemetryBatch(gatewayId, payload) {
   } catch (err) {
     console.error('[MQTT] Failed to process telemetry batch:', err.message);
   }
+  return undefined;
 }
 
 async function handleEvents(gatewayId, payload) {
@@ -1394,7 +1571,7 @@ async function prepareSessionForSleep(client) {
     } catch (err) {
       console.error('[MQTT] Could not switch to the sleep subscriptions:', err.message);
     }
-    await mqttMsgQueue; // already acknowledged messages must reach the database
+    await mqttMsgQueue; // the message being handled gets stored; the others were left unacknowledged
   };
   try {
     await Promise.race([work(), timeout]);
@@ -1407,6 +1584,10 @@ async function prepareSessionForSleep(client) {
 
 async function closeClient() {
   const client = mqttClient;
+  closing = true;
+  accepting = false;
+  clearTimeout(redeliveryTimer);
+  redeliveryTimer = null;
   if (persistentSession && client.connected) await prepareSessionForSleep(client);
   if (typeof client.removeAllListeners === 'function') {
     client.removeAllListeners('connect');
@@ -1442,6 +1623,7 @@ module.exports = {
   isGatewayOnline,
   handleTelemetry,
   handleTelemetryBatch,
+  setStoreRetry,
   handleGatewayStatus,
   handleCommandAck,
   handleDeviceAction,
