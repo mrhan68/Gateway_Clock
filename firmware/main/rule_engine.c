@@ -76,6 +76,8 @@ static void unlock_rules(void)
     }
 }
 
+#define RULE_MIN_VALID_EPOCH 1704067200U   // 2024-01-01, as in mqtt_cmd_guard.h
+
 static uint32_t get_current_epoch(void)
 {
     time_t now = time(NULL);
@@ -679,28 +681,42 @@ static void on_schedule_automation(const gateway_event_t *evt)
     }
 }
 
+static const char *rule_action_reason(const rule_action_request_t *act)
+{
+    if (act->reason[0] != '\0') return act->reason;
+    if (act->source_rule_id <= 0) return "MANUAL_CMD";
+    return (strcasecmp(act->action_command, "OFF") == 0) ? "RULE_HYSTERESIS_RELEASE" : "RULE_THRESHOLD_TRIGGER";
+}
+
+int rule_engine_format_action_payload(char *out, size_t out_size,
+                                      const rule_action_request_t *act, uint32_t epoch)
+{
+    const char *reason = rule_action_reason(act);
+    const char *status_str = (strcmp(reason, "RULE_HYSTERESIS_RELEASE") == 0) ? "RELEASED" : "TRIGGERED";
+    const char *cmd_id = (strncmp(act->command_id, "cmd-", 4) == 0) ? act->command_id : "cmd-webui";
+    char ts_part[32] = "";
+    if (epoch >= RULE_MIN_VALID_EPOCH) {   // below: uptime, the clock is not set yet
+        snprintf(ts_part, sizeof(ts_part), ",\"timestamp\":%lu", (unsigned long)epoch);
+    }
+    return snprintf(out, out_size,
+                    "{\"command\":\"%s\",\"source_rule\":%d,\"status\":\"%s\",\"reason\":\"%s\",\"command_id\":\"%s\"%s}",
+                    act->action_command, act->source_rule_id, status_str, reason, cmd_id, ts_part);
+}
+
 static void on_rule_action_request(const gateway_event_t *evt)
 {
     if (evt != NULL && evt->data != NULL && evt->len >= sizeof(rule_action_request_t)) {
         const rule_action_request_t *act = (const rule_action_request_t *)evt->data;
-        const char *reason = (act->reason[0] != '\0') ? act->reason :
-                             ((act->source_rule_id > 0) ?
-                                 ((strcasecmp(act->action_command, "OFF") == 0) ? "RULE_HYSTERESIS_RELEASE" : "RULE_THRESHOLD_TRIGGER")
-                                 : "MANUAL_CMD");
-        const char *status_str = (strcmp(reason, "RULE_HYSTERESIS_RELEASE") == 0) ? "RELEASED" : "TRIGGERED";
 
         ESP_LOGI(TAG, "[ACTION_EXECUTOR] >>> Action on Target='%s': Command='%s' (Rule #%d, Reason=%s)",
-                 act->target_device_id, act->action_command, act->source_rule_id, reason);
+                 act->target_device_id, act->action_command, act->source_rule_id, rule_action_reason(act));
 
         // Notify cloud via MQTT if available
         if (mqtt_adapter_is_connected()) {
             char topic[96];
-            char payload[224];
-            const char *cmd_id = (strncmp(act->command_id, "cmd-", 4) == 0) ? act->command_id : "cmd-webui";
+            char payload[288];
             snprintf(topic, sizeof(topic), "device/%s/action", act->target_device_id);
-            snprintf(payload, sizeof(payload),
-                     "{\"command\":\"%s\",\"source_rule\":%d,\"status\":\"%s\",\"reason\":\"%s\",\"command_id\":\"%s\"}",
-                     act->action_command, act->source_rule_id, status_str, reason, cmd_id);
+            rule_engine_format_action_payload(payload, sizeof(payload), act, get_current_epoch());
             mqtt_adapter_publish(topic, payload);
         }
     }

@@ -558,7 +558,9 @@ static void on_relay_state_changed(const gateway_event_t *evt)
             cJSON_AddNumberToObject(root, "relay_id", ev->relay_id);
             cJSON_AddStringToObject(root, "state", ev->state ? "ON" : "OFF");
             cJSON_AddStringToObject(root, "reason", ev->reason);
-            cJSON_AddNumberToObject(root, "timestamp", (double)ev->timestamp);
+            if (ev->timestamp != 0) {   // absent while the clock is not trusted: the backend uses its own time
+                cJSON_AddNumberToObject(root, "timestamp", (double)ev->timestamp);
+            }
             char *str = cJSON_PrintUnformatted(root);
             cJSON_Delete(root);
             if (str != NULL) {

@@ -500,7 +500,26 @@ static void test_re08_offline_reaction_per_sensor(void) {
     TEST_ASSERT_EQUAL_INT(before + 2, g_mock_rule_action_count);
 }
 
+/* Actions reach the cloud hours later when the backend sleeps, so they carry the real time. */
+static void test_action_payload_carries_trusted_time_only(void) {
+    rule_action_request_t act;
+    memset(&act, 0, sizeof(act));
+    strncpy(act.command_id, "cmd-rule-31-1798083887", sizeof(act.command_id) - 1);
+    strncpy(act.action_command, "ON", sizeof(act.action_command) - 1);
+    act.source_rule_id = 31;
+
+    char out[288];
+    rule_engine_format_action_payload(out, sizeof(out), &act, 1798083887U);
+    TEST_ASSERT_TRUE(strcmp(out,
+        "{\"command\":\"ON\",\"source_rule\":31,\"status\":\"TRIGGERED\",\"reason\":\"RULE_THRESHOLD_TRIGGER\","
+        "\"command_id\":\"cmd-rule-31-1798083887\",\"timestamp\":1798083887}") == 0);
+
+    rule_engine_format_action_payload(out, sizeof(out), &act, 7026U);   // uptime seconds
+    TEST_ASSERT_TRUE(strstr(out, "timestamp") == NULL);
+}
+
 void run_rule_engine_tests(void) {
+    RUN_TEST(test_action_payload_carries_trusted_time_only);
     RUN_TEST(test_re01_no_storage_means_empty_and_no_write);
     RUN_TEST(test_re01_unreadable_storage_means_empty);
     RUN_TEST(test_re01_loads_stored_rules);

@@ -126,6 +126,13 @@ void rule_engine_reset_lockouts(void);
 bool rule_engine_apply_cloud_json(const cJSON *rules_arr);
 
 /**
+ * @brief JSON of `device/<id>/action`; "timestamp" only when epoch is a real date, not uptime.
+ * @return length as snprintf
+ */
+int rule_engine_format_action_payload(char *out, size_t out_size,
+                                      const rule_action_request_t *act, uint32_t epoch);
+
+/**
  * @brief Publish current rules to Cloud MQTT (gateway/<gw_id>/rules/sync).
  */
 void rule_engine_publish_sync(void);

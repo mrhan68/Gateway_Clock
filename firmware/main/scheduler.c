@@ -548,11 +548,15 @@ static void on_alarm_triggered(const gateway_event_t *evt)
         fflush(stdout);
 
         if (mqtt_adapter_is_connected()) {
-            char payload[160];
+            char payload[192];
+            char ts_part[32] = "";
+            if (rtc_is_valid()) {
+                snprintf(ts_part, sizeof(ts_part), ",\"timestamp\":%lu", (unsigned long)time(NULL));
+            }
             snprintf(payload, sizeof(payload),
-                     "{\"alarm_id\":%d,\"title\":\"%s\",\"time\":\"%02d:%02d\",\"buzzer\":%s}",
+                     "{\"alarm_id\":%d,\"title\":\"%s\",\"time\":\"%02d:%02d\",\"buzzer\":%s%s}",
                      alarm->id, alarm->title, alarm->hour, alarm->minute,
-                     alarm->buzzer ? "true" : "false");
+                     alarm->buzzer ? "true" : "false", ts_part);
             mqtt_adapter_publish("alarm", payload);
         }
     }

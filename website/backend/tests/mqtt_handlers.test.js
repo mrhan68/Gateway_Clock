@@ -570,6 +570,51 @@ describe('Schedule & Rule 2-Way Sync (PLAN_SCHEDULE_SYNC)', () => {
     expect(mockMqttClient.publish).not.toHaveBeenCalled();
   });
 
+  describe('messages replayed after the server slept keep the gateway time', () => {
+    const hoursAgo = (h) => Math.floor(Date.now() / 1000) - h * 3600;
+    const loggedAt = () => mockPrisma.eventLog.create.mock.calls[0][0].data.occurredAt;
+    const send = {
+      relay: (t) => broker.handleEvents('gw_01', JSON.stringify({ type: 'relay_state_changed', device_id: 'relay_1', state: 'ON', timestamp: t })),
+      ack: (t) => broker.handleCommandAck('gw_01', 'relay_1', JSON.stringify({ success: true, state: 'ON', executed_at: t })),
+      rule: (t) => broker.handleDeviceAction('gw_01', 'relay_1', JSON.stringify({ command: 'ON', source_rule: 31, status: 'TRIGGERED', timestamp: t })),
+      alarm: (t) => broker.handleAlarmEvent('gw_01', JSON.stringify({ title: 'A', time: '06:30', timestamp: t }))
+    };
+
+    test.each(Object.keys(send))('%s: 3 hours old -> logged at the time it happened', async (kind) => {
+      const sent = hoursAgo(3);
+      await send[kind](sent);
+      expect(loggedAt().getTime()).toBe(sent * 1000);
+    });
+
+    test.each(Object.keys(send))('%s: uptime, missing, future or absurd time -> receipt time', async (kind) => {
+      for (const bad of [7026, 0, undefined, 'x', hoursAgo(-2), hoursAgo(24 * 400)]) {
+        mockPrisma.eventLog.create.mockClear();
+        const before = Date.now();
+        await send[kind](bad);
+        expect(loggedAt().getTime()).toBeGreaterThanOrEqual(before);
+      }
+    });
+
+    test('a live message keeps the receipt time, which is finer than whole seconds', async () => {
+      const before = Date.now();
+      await send.relay(Math.floor(before / 1000));
+      expect(loggedAt().getTime()).toBeGreaterThanOrEqual(before);
+    });
+
+    test('a gateway clock running a minute ahead does not put events in the future', async () => {
+      await send.relay(Math.floor(Date.now() / 1000) + 60);
+      expect(loggedAt().getTime()).toBeLessThanOrEqual(Date.now());
+    });
+
+    test('the relay is last seen when it switched, not when the server woke up', async () => {
+      const sent = hoursAgo(3);
+      await send.relay(sent);
+      const seen = mockPrisma.device.updateMany.mock.calls.map(([a]) => a.data.lastSeen.getTime());
+      expect(seen.length).toBeGreaterThan(0);
+      expect(new Set(seen)).toEqual(new Set([sent * 1000]));
+    });
+  });
+
   test('handleAlarmEvent records alarm_triggered EventLog and routes via gateway/+/alarm', async () => {
     mockMqttClient.emit(
       'message',

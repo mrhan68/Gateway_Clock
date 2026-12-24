@@ -3,6 +3,7 @@
 #include <strings.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include "driver/gpio.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -10,8 +11,15 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "event_bus.h"
+#include "rtc.h"
 
 static const char *TAG = "RELAY_CTRL";
+
+/** UTC epoch for messages that may reach the cloud hours later; 0 while the clock is not trusted. */
+static uint32_t trusted_epoch(void)
+{
+    return rtc_is_valid() ? (uint32_t)time(NULL) : 0U;
+}
 
 static const gpio_num_t s_relay_pins[RELAY_COUNT] = {
     RELAY_1_GPIO,
@@ -79,7 +87,7 @@ static void post_relay_state_changed_event(int relay_id, bool state, const char 
         strncpy(payload->reason, reason ? reason : "MANUAL_CMD", sizeof(payload->reason) - 1);
         payload->reason[sizeof(payload->reason) - 1] = '\0';
         payload->monotonic_time_us = esp_timer_get_time();
-        payload->timestamp = (uint32_t)(esp_timer_get_time() / 1000000ULL);
+        payload->timestamp = trusted_epoch();
 
         event_bus_post(EVT_RELAY_STATE_CHANGED, payload, sizeof(relay_state_changed_t), false);
     }
@@ -100,7 +108,7 @@ static void post_command_ack_event(const char *cmd_id, int relay_id, bool succes
         ack->error_code = err_code;
         strncpy(ack->message, msg ? msg : "OK", sizeof(ack->message) - 1);
         ack->message[sizeof(ack->message) - 1] = '\0';
-        ack->executed_at = (uint32_t)(esp_timer_get_time() / 1000000ULL);
+        ack->executed_at = trusted_epoch();
 
         event_bus_post(EVT_COMMAND_RESPONSE, ack, sizeof(command_ack_t), false);
     }

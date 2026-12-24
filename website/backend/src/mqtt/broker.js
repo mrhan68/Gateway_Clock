@@ -284,15 +284,17 @@ function parseJsonPayload(payload) {
   return typeof payload === 'string' ? JSON.parse(payload) : payload;
 }
 
-function parseTimestampOrNow(ts, fallbackNow) {
-  if (typeof ts === 'number' && ts > 1e9) {
-    return new Date(ts < 1e12 ? ts * 1000 : ts);
-  }
-  if (typeof ts === 'string' && ts.trim()) {
-    const parsed = new Date(ts);
-    if (!Number.isNaN(parsed.getTime())) return parsed;
-  }
-  return fallbackNow;
+const LIVE_WINDOW_MS = 10 * 1000;
+
+/**
+ * When a gateway message happened. Messages kept by the broker while this server slept arrive hours late
+ * and must keep the gateway's time. A live one keeps the receipt time, which is finer than whole seconds.
+ * A missing or impossible time (old firmware sends its uptime) also falls back to the receipt time.
+ */
+function eventTime(ts, now) {
+  const sent = parseTimestamp(ts);
+  if (!sent || checkTimestamp(sent, now)) return now;
+  return now - sent <= LIVE_WINDOW_MS ? now : sent; // also covers a gateway clock running ahead
 }
 
 async function upsertActuatorRecord(gatewayId, id, updateData, now, numericVal) {
@@ -600,7 +602,7 @@ async function handleTelemetry(gatewayId, payload) {
 async function handleCommandAck(gatewayId, deviceId, payload) {
   try {
     const data = parseJsonPayload(payload);
-    const now = new Date();
+    const occurredAt = eventTime(data.executed_at, new Date());
     const msgId = data.msg_id || data.command_id || null;
     const pending = msgId ? consumePendingCommand(msgId) : null;
 
@@ -650,13 +652,13 @@ async function handleCommandAck(gatewayId, deviceId, payload) {
         eventType,
         deviceId,
         payload: JSON.stringify(eventPayload),
-        occurredAt: now
+        occurredAt
       }
     });
 
     if (success) {
       const numericVal = state === 'ON' ? 1 : state === 'OFF' ? 0 : undefined;
-      await Promise.all([eventOp, syncActuatorState(gatewayId, deviceId, now, numericVal)]);
+      await Promise.all([eventOp, syncActuatorState(gatewayId, deviceId, occurredAt, numericVal)]);
     } else {
       await eventOp;
     }
@@ -675,7 +677,7 @@ async function handleDeviceAction(gatewayId, deviceId, payload) {
       ? String(rawAction).trim().toUpperCase()
       : null;
     const status = data.status ? String(data.status).trim().toUpperCase() : 'EXECUTED';
-    const occurredAt = parseTimestampOrNow(data.timestamp, now);
+    const occurredAt = eventTime(data.timestamp, now);
 
     const messageText = `Rule #${ruleId ?? '?'} ${status}: ${deviceId} -> ${action ?? 'UNKNOWN'}`;
     const eventPayload = {
@@ -699,7 +701,7 @@ async function handleDeviceAction(gatewayId, deviceId, payload) {
 
     if ((action === 'ON' || action === 'OFF') && status === 'EXECUTED') {
       const numericVal = action === 'ON' ? 1 : 0;
-      await Promise.all([eventOp, syncActuatorState(gatewayId, deviceId, now, numericVal)]);
+      await Promise.all([eventOp, syncActuatorState(gatewayId, deviceId, occurredAt, numericVal)]);
     } else {
       await eventOp;
     }
@@ -880,7 +882,7 @@ async function handleEvents(gatewayId, payload) {
     const data = parseJsonPayload(payload);
     const now = new Date();
     const targetDeviceId = data.device_id || (data.relay_id !== undefined && data.relay_id !== null ? `relay_${data.relay_id}` : null);
-    const occurredAt = parseTimestampOrNow(data.timestamp, now);
+    const occurredAt = eventTime(data.timestamp, now);
     console.log(`[MQTT] Event from ${gatewayId}:`, data);
 
     const eventOp = prisma.eventLog.create({
@@ -901,7 +903,7 @@ async function handleEvents(gatewayId, payload) {
     if (isRelayStateChanged && targetDeviceId && data.state !== undefined) {
       await Promise.all([
         eventOp,
-        syncActuatorState(gatewayId, targetDeviceId, data.state, now)
+        syncActuatorState(gatewayId, targetDeviceId, data.state, occurredAt)
       ]);
     } else {
       await eventOp;
@@ -1116,7 +1118,7 @@ async function handleAlarmEvent(gatewayId, payload) {
           ...data,
           message: `Alarm triggered: ${data.title || 'Alarm'} at ${data.time || ''}`.trim()
         }),
-        occurredAt: new Date()
+        occurredAt: eventTime(data.timestamp, new Date())
       }
     });
   } catch (err) {

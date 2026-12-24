@@ -34,7 +34,7 @@ async function listEvents(req, res, next) {
 
     const events = await prisma.eventLog.findMany({
       where,
-      orderBy: { occurredAt: 'desc' },
+      orderBy: [{ occurredAt: 'desc' }, { id: 'desc' }], // replayed events share whole seconds
       skip: parseInt(offset),
       take: parseInt(limit)
     });
