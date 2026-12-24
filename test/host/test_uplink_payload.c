@@ -7,6 +7,7 @@
 #include "cJSON.h"
 #include <math.h>
 #include <limits.h>
+#include <float.h>
 
 static void test_sensor_payload_has_v_and_ts_when_trusted(void)
 {
@@ -41,6 +42,10 @@ static void test_sensor_payload_has_v_and_ts_when_trusted(void)
     cJSON *hum = cJSON_GetObjectItem(root, "humidity");
     TEST_ASSERT_TRUE(cJSON_IsNumber(hum));
     TEST_ASSERT_TRUE(fabs(hum->valuedouble - 58.25) < 0.001);
+
+    cJSON *up = cJSON_GetObjectItem(root, "uptime_s");
+    TEST_ASSERT_TRUE(cJSON_IsNumber(up));
+    TEST_ASSERT_EQUAL_INT(42, up->valueint);
 
     cJSON *valid = cJSON_GetObjectItem(root, "valid");
     TEST_ASSERT_TRUE(cJSON_IsTrue(valid));
@@ -155,6 +160,8 @@ static void test_gateway_payload_v_and_ts_trust_gate(void)
     TEST_ASSERT_TRUE(root != NULL);
     TEST_ASSERT_EQUAL_INT(1, cJSON_GetObjectItem(root, "v")->valueint);
     TEST_ASSERT_TRUE((uint32_t)cJSON_GetObjectItem(root, "ts")->valuedouble == now_epoch);
+    TEST_ASSERT_TRUE(cJSON_IsNumber(cJSON_GetObjectItem(root, "uptime_s")));
+    TEST_ASSERT_EQUAL_INT(1234, cJSON_GetObjectItem(root, "uptime_s")->valueint);
     TEST_ASSERT_TRUE(fabs(cJSON_GetObjectItem(root, "temperature")->valuedouble - 27.5) < 0.01);
     TEST_ASSERT_TRUE(fabs(cJSON_GetObjectItem(root, "humidity")->valuedouble - 61.2) < 0.01);
     cJSON_Delete(root);
@@ -236,8 +243,52 @@ static void test_gateway_payload_no_truncation_max_length_fields(void)
     TEST_ASSERT_EQUAL_INT(-1, uplink_format_gateway_payload(buf, 0, false, 0, 0, 0, "", "", false, 0.0f, 0.0f));
 }
 
+/* Largest finite floats together with every other field at its maximum: all digits must survive. */
+static void test_payloads_keep_all_digits_of_extreme_floats(void)
+{
+    const char *id31 = "sensor_max_len_name_12345678901";
+    const char *rtc31 = "2026-12-20T23:59:59+07:00_EXTRA";
+    char sbuf[UPLINK_SENSOR_PAYLOAD_MAX];
+    int n = uplink_format_sensor_payload(sbuf, sizeof(sbuf), id31, -FLT_MAX, true, -FLT_MAX,
+                                         true, UINT32_MAX, UINT32_MAX, UINT64_MAX, false);
+    TEST_ASSERT_TRUE(n > 0 && (size_t)n < sizeof(sbuf));
+    TEST_ASSERT_EQUAL_INT(n, (int)strlen(sbuf));
+    cJSON *root = cJSON_Parse(sbuf);
+    TEST_ASSERT_TRUE(root != NULL);
+    TEST_ASSERT_TRUE((float)cJSON_GetObjectItem(root, "temperature")->valuedouble == -FLT_MAX);
+    TEST_ASSERT_TRUE((float)cJSON_GetObjectItem(root, "humidity")->valuedouble == -FLT_MAX);
+    TEST_ASSERT_TRUE(strstr(sbuf, "\"uptime_s\":18446744073709551615,") != NULL);
+    cJSON_Delete(root);
+
+    char gbuf[UPLINK_GATEWAY_PAYLOAD_MAX];
+    n = uplink_format_gateway_payload(gbuf, sizeof(gbuf), true, UINT32_MAX, UINT64_MAX, UINT32_MAX,
+                                      "255.255.255.255", rtc31, true, -FLT_MAX, -FLT_MAX);
+    TEST_ASSERT_TRUE(n > 0 && (size_t)n < sizeof(gbuf));
+    TEST_ASSERT_EQUAL_INT(n, (int)strlen(gbuf));
+    root = cJSON_Parse(gbuf);
+    TEST_ASSERT_TRUE(root != NULL);
+    TEST_ASSERT_TRUE((float)cJSON_GetObjectItem(root, "temperature")->valuedouble == -FLT_MAX);
+    TEST_ASSERT_TRUE((float)cJSON_GetObjectItem(root, "humidity")->valuedouble == -FLT_MAX);
+    TEST_ASSERT_TRUE(strstr(gbuf, "\"uptime_s\":18446744073709551615,") != NULL);
+    cJSON_Delete(root);
+}
+
+/* A too-small buffer must be visible in the return value so the caller can drop the payload. */
+static void test_payload_builders_report_truncation(void)
+{
+    char small[40];
+    int n = uplink_format_sensor_payload(small, sizeof(small), "sensor_01", 25.0f, true, 60.0f,
+                                         true, 1766217600U, 1766217600U, 5ULL, true);
+    TEST_ASSERT_TRUE(n >= (int)sizeof(small));
+    n = uplink_format_gateway_payload(small, sizeof(small), true, 1766217600U, 5ULL, 1000U,
+                                      "10.0.0.2", "2026-12-20 08:05:00", true, 25.0f, 60.0f);
+    TEST_ASSERT_TRUE(n >= (int)sizeof(small));
+}
+
 void run_uplink_payload_tests(void)
 {
+    RUN_TEST(test_payloads_keep_all_digits_of_extreme_floats);
+    RUN_TEST(test_payload_builders_report_truncation);
     RUN_TEST(test_sensor_payload_has_v_and_ts_when_trusted);
     RUN_TEST(test_sensor_payload_ts_fallback_to_now_when_pkt_ts_stale);
     RUN_TEST(test_sensor_payload_omits_ts_when_untrusted);

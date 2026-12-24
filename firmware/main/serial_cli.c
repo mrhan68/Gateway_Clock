@@ -918,7 +918,7 @@ static void handle_command(char *cmd_line)
             int nrec = 0, oerr = 0;
             bool mounted = false, opened = false, hdr_ok = false, more = false;
             uint32_t fsize = 0;
-            bool fsize_ok = sd_logger_get_queue_file_size(&fsize);  // takes the SD lock itself
+            bool fsize_ok = false;
             if (recs && (mounted = sd_logger_card_lock())) {
                 errno = 0;
                 FILE *f = fopen(SD_SYNC_QUEUE_PATH, "rb");
@@ -926,6 +926,12 @@ static void handle_command(char *cmd_line)
                     oerr = errno;
                 } else {
                     opened = true;
+                    // size of the very file read below, under the same lock
+                    struct stat qst;
+                    if (fstat(fileno(f), &qst) == 0) {
+                        fsize = (uint32_t)qst.st_size;
+                        fsize_ok = true;
+                    }
                     hdr_ok = (fread(&hdr, 1, sizeof(hdr), f) == sizeof(hdr));
                     if (hdr_ok && hdr.read_offset >= sizeof(hdr)) {
                         // pending records only: from read_offset, unacked_count of them, wrapping at the ring end

@@ -9,14 +9,14 @@
  * 4. supervisor_init() (active mask 0x7F)
  * 5. app_rtc_init() (DS3231 & TZ ICT-7)
  * 6. display_init() (KPI-BOOT-01 < 1.5s clock display)
- * 7. storage_init() (mount /spiffs)
+ * 7. storage_init() (mount /spiffs), ble_adapter_init() (load registered sensors)
  * 8. sd_logger_init() (mount /sdcard & sync_queue.bin)
  * 9. config_manager_init() (load /spiffs/config.json)
  * 10. wifi_provisioning_init() (SoftAP portal & web server)
  * 11. uplink_init() (MQTT client Core 1 QoS 1)
  * 12. rule_engine_init() (load /spiffs/rules.json & Hysteresis)
  * 13. scheduler_init() (schedule.json scanner Core 0 Prio 4)
- * 14. ble_adapter_init() (NimBLE stack Core 0 Prio 5)
+ * 14. ble_adapter_start() (NimBLE stack Core 0 Prio 5)
  * 15. serial_cli_init() (UART0 rescue console Core 1 Prio 2)
  * 16. event_bus_start_dispatcher() (Dispatcher Core 0 Prio 6 - ALWAYS LAST)
  */
@@ -103,6 +103,10 @@ void app_main(void)
     ESP_LOGI(TAG, "[BOOT 8/17] Mounting SPIFFS storage /spiffs...");
     storage_init();
 
+    // Registered sensors (no radio yet): loaded before the slow SD/Wi-Fi/rules steps, because their
+    // 60 s offline timers start at load. The BLE stack itself starts at step 15.
+    ble_adapter_init();
+
     // 9. MicroSD Logger & Store-and-Forward Sync Queue (FSD §4.14 Step 9)
     ESP_LOGI(TAG, "[BOOT 9/17] Initializing MicroSD Logger & Sync Queue...");
     sd_logger_init();
@@ -132,7 +136,7 @@ void app_main(void)
 
     // 15. BLE Wireless Telemetry Adapter (FSD §4.14 Step 15)
     ESP_LOGI(TAG, "[BOOT 15/17] Initializing BLE Adapter & NimBLE Stack...");
-    ble_adapter_init();
+    ble_adapter_start();
 
     // 16. Serial CLI Console (FSD §4.14 Step 16)
     ESP_LOGI(TAG, "[BOOT 16/17] Starting Rescue Serial CLI Console...");

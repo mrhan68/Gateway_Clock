@@ -3,6 +3,10 @@
 #include <string.h>
 #include <math.h>
 
+/* One JSON number field: key (<= 15 chars) + "%.2f" of -FLT_MAX (43 chars) + NUL, rounded up.
+ * A smaller buffer would cut digits and send a wrong but valid-looking number. */
+#define UPLINK_FLOAT_FIELD_MAX  64
+
 int uplink_format_sensor_payload(char *out, size_t out_size,
                                  const char *device_id,
                                  float temperature,
@@ -13,7 +17,7 @@ int uplink_format_sensor_payload(char *out, size_t out_size,
     if (out == NULL || out_size == 0) {
         return -1;
     }
-    char hum_part[32] = "";
+    char hum_part[UPLINK_FLOAT_FIELD_MAX] = "";
     if (has_humidity) {
         snprintf(hum_part, sizeof(hum_part), ",\"humidity\":%.2f", humidity);
     }
@@ -42,7 +46,7 @@ int uplink_format_gateway_payload(char *out, size_t out_size,
     if (time_trusted) {
         snprintf(ts_part, sizeof(ts_part), ",\"ts\":%lu", (unsigned long)now_epoch);
     }
-    char sensor_part[48] = "";
+    char sensor_part[2 * UPLINK_FLOAT_FIELD_MAX] = "";
     if (has_sensor) {
         if (isnan(humidity)) {
             snprintf(sensor_part, sizeof(sensor_part), ",\"temperature\":%.1f", temperature);
@@ -77,6 +81,14 @@ int uplink_format_gateway_payload(char *out, size_t out_size,
 
 static const char *TAG = "UPLINK";
 
+/* A builder result that does not fit the buffer is truncated JSON: never publish it. */
+static bool payload_complete(int len, size_t size, const char *what)
+{
+    if (len > 0 && (size_t)len < size) return true;
+    ESP_LOGE(TAG, "%s payload dropped: length %d does not fit %u bytes", what, len, (unsigned)size);
+    return false;
+}
+
 #define UPLINK_TASK_PRIO  3
 #define UPLINK_TASK_CORE  1
 
@@ -89,11 +101,12 @@ static void on_ble_device_data(const gateway_event_t *evt)
             uint64_t uptime_s = esp_timer_get_time() / 1000000ULL;
             bool time_trusted = rtc_is_valid();
             uint32_t now_epoch = time_trusted ? (uint32_t)time(NULL) : 0U;
-            uplink_format_sensor_payload(payload, sizeof(payload),
+            int len = uplink_format_sensor_payload(payload, sizeof(payload),
                                          t->device_id, t->temperature,
                                          t->has_humidity, t->humidity,
                                          time_trusted, t->timestamp, now_epoch,
                                          uptime_s, t->valid);
+            if (!payload_complete(len, sizeof(payload), "Sensor")) return;
             mqtt_adapter_publish_ex("telemetry", payload, 0, false);   // MA-03: periodic readings QoS 0
             ESP_LOGI(TAG, "Sensor telemetry forwarded to MQTT: %s", payload);
         }
@@ -127,14 +140,15 @@ static void uplink_task(void *pvParameters)
                 bool has_sensor = display_get_latest_valid();
                 float cur_temp = has_sensor ? display_get_latest_temp() : 0.0f;
                 float cur_hum = has_sensor ? display_get_latest_hum() : NAN;
-                uplink_format_gateway_payload(payload, sizeof(payload),
+                int len = uplink_format_gateway_payload(payload, sizeof(payload),
                                               time_trusted, now_epoch,
                                               uptime_s, free_heap,
                                               ip, rtc_time,
                                               has_sensor, cur_temp, cur_hum);
-
-                mqtt_adapter_publish_ex("telemetry", payload, 0, false);   // MA-03: periodic readings QoS 0
-                ESP_LOGD(TAG, "Uplink telemetry published: %s", payload);
+                if (payload_complete(len, sizeof(payload), "Gateway")) {
+                    mqtt_adapter_publish_ex("telemetry", payload, 0, false);   // MA-03: periodic readings QoS 0
+                    ESP_LOGD(TAG, "Uplink telemetry published: %s", payload);
+                }
             }
         }
 

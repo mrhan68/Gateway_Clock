@@ -16,10 +16,16 @@ extern "C" {
 // Note: ble_telemetry_t is defined in event_bus.h (FSD §4.1.5)
 
 /**
- * @brief Initialize BLE Adapter: loads the persisted sensor registry (before any scan), then
- *        starts NimBLE, the scan task and the 1 s offline checker. No sensor is hard-coded.
+ * @brief Initialize BLE Adapter: loads the persisted sensor registry, before any scan.
+ *        Call right after storage_init(). No sensor is hard-coded.
  */
 void ble_adapter_init(void);
+
+/**
+ * @brief Starts the NimBLE stack, the scanner and the 1 s offline checker.
+ * Call once, after ble_adapter_init().
+ */
+void ble_adapter_start(void);
 
 /**
  * @brief Register a sensor with local origin (persisted; survives cloud lists and reboots).

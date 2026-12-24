@@ -576,11 +576,15 @@ void ble_adapter_init(void)
         s_device_mutex = xSemaphoreCreateMutex();
     }
 
-    /* Persisted registered list first, before any scan can start. Empty if nothing stored. */
+    /* Persisted registered list first, before any scan can start. Empty if nothing stored.
+     * Load it only once: every load restarts the sensors' 60 s offline timers. */
     bool loaded = sensor_registry_load();
     ESP_LOGI(TAG, "Sensor registry loaded (%s): %d registered sensor(s)",
              loaded ? "from storage" : "empty", sensor_registry_count());
+}
 
+void ble_adapter_start(void)
+{
     // Initialize NimBLE host stack
     esp_err_t ret = nimble_port_init();
     if (ret != ESP_OK) {

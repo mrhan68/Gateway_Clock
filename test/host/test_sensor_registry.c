@@ -361,6 +361,24 @@ static void test_offline_removed_not_reported_and_loaded_counts_as_seen(void)
     TEST_ASSERT_TRUE(strcmp(ids[0], "s2") == 0);
 }
 
+/* GOAL-009/018: a load early in boot gives every sensor a full 60 s from that load, no less. */
+static void test_offline_early_boot_load_counts_from_load(void)
+{
+    fresh();
+    char ids[4][SENSOR_ID_LEN];
+    sensor_registry_add("s1", "", SENSOR_ORIGIN_LOCAL);
+    sensor_registry_add("s2", "", SENSOR_ORIGIN_LOCAL);
+    g_mock_esp_timer_us = 1 * S;
+    reboot();                                            /* loaded 1 s after reset */
+    g_mock_esp_timer_us = 61 * S;                        /* exactly 60 s since load */
+    TEST_ASSERT_EQUAL_INT(0, sensor_registry_poll_offline(ids, 4));
+    sensor_registry_mark_seen("s2");
+    g_mock_esp_timer_us += 1;
+    TEST_ASSERT_EQUAL_INT(1, sensor_registry_poll_offline(ids, 4));
+    TEST_ASSERT_TRUE(strcmp(ids[0], "s1") == 0);
+    TEST_ASSERT_EQUAL_INT(0, sensor_registry_poll_offline(ids, 4));
+}
+
 static void test_offline_respects_max(void)
 {
     fresh();
@@ -740,6 +758,7 @@ void run_sensor_registry_tests(void)
     RUN_TEST(test_cloud_key_variants_and_nulls);
     RUN_TEST(test_offline_once_per_episode_and_online_transition);
     RUN_TEST(test_offline_removed_not_reported_and_loaded_counts_as_seen);
+    RUN_TEST(test_offline_early_boot_load_counts_from_load);
     RUN_TEST(test_offline_respects_max);
     RUN_TEST(test_discovered_cap_and_eviction);
     RUN_TEST(test_discovered_json_fields_and_humidity_omitted);

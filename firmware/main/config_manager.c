@@ -432,7 +432,8 @@ esp_err_t config_manager_init(void)
         generate_api_key(s_active_config.api_key, sizeof(s_active_config.api_key));
         nvs_set_str(handle, "api_key", s_active_config.api_key);
         nvs_commit(handle);
-        ESP_LOGW(TAG, "Local API key generated: %s (change via: config set apikey <key>)", s_active_config.api_key);
+        // never log the key itself: the serial log is captured to files
+        ESP_LOGW(TAG, "Local API key generated (read it with: config show; change via: config set apikey <key>)");
     }
 
     // Đọc hoặc khởi tạo Pairing Claim PIN 6 ký tự (PA2 Proof of Possession)
