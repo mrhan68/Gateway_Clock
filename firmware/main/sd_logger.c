@@ -135,6 +135,15 @@ static bool sd_fault_mark_locked(int err, const char *where)
     return true;
 }
 
+/** SD-09 (c): CSV fault whose log line names the file that failed. The text is built before the mark call,
+ *  so `path` may be s_csv_path (cleared when the file is closed). Caller holds s_sd_mutex. */
+static bool csv_fault_mark_locked(int err, const char *path)
+{
+    char where[96];
+    snprintf(where, sizeof(where), "telemetry CSV write %s", path);
+    return sd_fault_mark_locked(err, where);
+}
+
 /** Runs after s_sd_mutex is released: buffer the failed record once, announce the transition. */
 static void sd_fault_finish(bool transition, const sd_log_item_t *item, bool buffer)
 {
@@ -676,6 +685,8 @@ static bool append_telemetry_csv(const sd_log_item_t *item, bool buffer_on_fault
     bool ok = false;
     int err = 0;
     const char *step = "open";
+    char fault_path[64];   // file named in the logs: the open one until it is closed, then filepath
+    snprintf(fault_path, sizeof(fault_path), "%s", s_csv_f != NULL ? s_csv_path : filepath);
     if (!check_disk_space_and_purge_if_needed(&err, &step)) {   // file-system access: under s_sd_mutex
         goto failed;
     }
@@ -683,6 +694,7 @@ static bool append_telemetry_csv(const sd_log_item_t *item, bool buffer_on_fault
     if (s_csv_f != NULL && strcmp(s_csv_path, filepath) != 0) {
         if (!csv_close_locked(true, &err, &step)) goto failed;
     }
+    snprintf(fault_path, sizeof(fault_path), "%s", filepath);
     if (s_csv_f == NULL) {
         errno = 0;
         s_csv_f = fopen(filepath, "a");
@@ -732,9 +744,9 @@ failed:
     int64_t now_ms = esp_timer_get_time() / 1000LL;
     if (!sd_fallback_is_card_fault(err) && (s_csv_log_ms == 0 || now_ms - s_csv_log_ms >= 10000)) {
         s_csv_log_ms = now_ms;   // rate limited: at most one line per 10 s
-        ESP_LOGE(TAG, "CSV %s failed for %s (errno=%d: %s)", step, filepath, err, strerror(err));
+        ESP_LOGE(TAG, "CSV %s failed for %s (errno=%d: %s)", step, fault_path, err, strerror(err));
     }
-    bool transition = sd_fault_mark_locked(err, "telemetry CSV write");
+    bool transition = csv_fault_mark_locked(err, fault_path);
     if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
     sd_fault_finish(transition, item, buffer_on_fault);
     return false;
@@ -759,7 +771,7 @@ static void csv_sync_tick(void)
             if (!sd_fallback_is_card_fault(err)) {
                 ESP_LOGE(TAG, "CSV %s failed for %s (errno=%d: %s)", step, s_csv_path, err, strerror(err));
             }
-            transition = sd_fault_mark_locked(err, "telemetry CSV write");
+            transition = csv_fault_mark_locked(err, s_csv_path);
         } else {
             sd_csv_sync_reset(&s_csv_sync);
         }
