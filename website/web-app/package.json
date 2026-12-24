@@ -4,6 +4,7 @@
   "description": "Web frontend for the Smart Clock IoT Gateway system",
   "scripts": {
     "dev": "vite",
+    "dev:mock": "vite --config vite.mock.config.js",
     "build": "vite build",
     "preview": "vite preview",
     "test": "node --test src/utils/*.test.mjs",

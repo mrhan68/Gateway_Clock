@@ -1,145 +1,54 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react'
-import {
-  QueueListIcon,
-  CheckCircleIcon,
-  CommandLineIcon,
-  BoltIcon,
-  ClockIcon,
-  BellAlertIcon,
-  SignalIcon,
-  SignalSlashIcon,
-  ExclamationCircleIcon,
-  ShieldExclamationIcon,
-  CircleStackIcon,
-  ArrowPathIcon,
-  FunnelIcon,
-  ClipboardDocumentCheckIcon,
-  ClipboardDocumentIcon,
-} from '@heroicons/react/24/outline'
-import { getActiveGateway, setActiveGateway, eventsAPI, gatewaysAPI } from '../api/client'
+import React, { useState, useEffect, useCallback } from 'react'
+import { btnPrimary, btnSecondary, checkbox, heading, input, link, list, note } from '../components/styles'
+import { EmptyState, Field, LoadingRows, NoGateway, Page, PageHeader, Tabs } from '../components/ui'
+import { getActiveGateway, eventsAPI, devicesAPI } from '../api/client'
+import { describeEvent } from '../utils/dashboard'
+import { switchReason } from '../utils/relayTimeline'
+import { nameOfDevice } from '../utils/telemetry'
 
-const EVENT_TYPE_CONFIG = {
-  command_ack: {
-    color: 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20',
-    label: 'Command ACK',
-    icon: CheckCircleIcon,
-  },
-  device_command: {
-    color: 'bg-sky-500/10 text-sky-400 border-sky-500/20',
-    label: 'Device Command',
-    icon: CommandLineIcon,
-  },
-  rule_executed: {
-    color: 'bg-cyan-500/10 text-cyan-400 border-cyan-500/20',
-    label: 'Rule Executed',
-    icon: BoltIcon,
-  },
-  rule_action: {
-    color: 'bg-cyan-500/10 text-cyan-400 border-cyan-500/20',
-    label: 'Rule Action',
-    icon: BoltIcon,
-  },
-  rule_trigger: {
-    color: 'bg-cyan-500/10 text-cyan-400 border-cyan-500/20',
-    label: 'Rule Trigger',
-    icon: BoltIcon,
-  },
-  safety_interlock: {
-    color: 'bg-rose-500/10 text-rose-400 border-rose-500/20',
-    label: 'Safety Interlock',
-    icon: ShieldExclamationIcon,
-  },
-  compressor_dwell_lock: {
-    color: 'bg-amber-500/10 text-amber-400 border-amber-500/20',
-    label: 'Dwell Lock',
-    icon: ClockIcon,
-  },
-  command_rejected: {
-    color: 'bg-rose-500/10 text-rose-400 border-rose-500/20',
-    label: 'Command Rejected',
-    icon: ExclamationCircleIcon,
-  },
-  schedule_triggered: {
-    color: 'bg-blue-500/10 text-blue-400 border-blue-500/20',
-    label: 'Schedule Trigger',
-    icon: ClockIcon,
-  },
-  alarm_trigger: {
-    color: 'bg-amber-500/10 text-amber-400 border-amber-500/20',
-    label: 'Alarm Trigger',
-    icon: BellAlertIcon,
-  },
-  alarm_triggered: {
-    color: 'bg-amber-500/10 text-amber-400 border-amber-500/20',
-    label: 'Báo Thức (Alarm)',
-    icon: BellAlertIcon,
-  },
-  device_connected: {
-    color: 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20',
-    label: 'Connected',
-    icon: SignalIcon,
-  },
-  device_disconnected: {
-    color: 'bg-amber-500/10 text-amber-400 border-amber-500/20',
-    label: 'Disconnected',
-    icon: SignalSlashIcon,
-  },
-  error: {
-    color: 'bg-rose-500/10 text-rose-400 border-rose-500/20',
-    label: 'Error',
-    icon: ExclamationCircleIcon,
-  },
-  fail_safe_cutoff: {
-    color: 'bg-rose-500/10 text-rose-400 border-rose-500/20',
-    label: 'Safety Cutoff',
-    icon: ShieldExclamationIcon,
-  },
-  telemetry_backfill: {
-    color: 'bg-teal-500/10 text-teal-400 border-teal-500/20',
-    label: 'Telemetry Backfill',
-    icon: CircleStackIcon,
-  },
+const LEVELS = {
+  warning: { className: 'text-amber-400', label: 'Cảnh báo' },
+  error: { className: 'text-rose-400', label: 'Lỗi' },
 }
 
-function formatPayloadSummary(payload) {
-  if (!payload) return null
-  if (typeof payload === 'string') {
-    try {
-      payload = JSON.parse(payload)
-    } catch {
-      return payload
-    }
-  }
-  if (typeof payload === 'object') {
-    if (payload.message) return payload.message
-    if (payload.command) return `Lệnh: ${payload.command}`
-    if (payload.action_command) return `Hành động: ${payload.action_command}`
-    if (payload.rule_id) return `Quy tắc #${payload.rule_id}`
-    if (payload.target_device_id) return `Mục tiêu: ${payload.target_device_id}`
-    return Object.keys(payload)
-      .map((k) => `${k}: ${payload[k]}`)
-      .slice(0, 2)
-      .join(' | ')
-  }
-  return String(payload)
-}
+const QUICK_FILTERS = [
+  { id: '', label: 'Tất cả' },
+  { id: 'relay_state_changed', label: 'Rơ-le' },
+  { id: 'command_ack', label: 'Kết quả lệnh' },
+  { id: 'rule_executed', label: 'Quy tắc' },
+  { id: 'schedule_triggered', label: 'Lịch' },
+  { id: 'alarm_triggered', label: 'Báo thức' },
+  { id: 'error', label: 'Lỗi' },
+]
 
-function formatPayloadJson(payload) {
-  if (!payload) return ''
-  if (typeof payload === 'object') {
-    return JSON.stringify(payload, null, 2)
-  }
+/** The payload as an object when it holds JSON, else as it came; null when there is none. */
+function parsePayload(payload) {
+  if (typeof payload !== 'string') return payload ?? null
   try {
-    const parsed = JSON.parse(payload)
-    return JSON.stringify(parsed, null, 2)
+    return JSON.parse(payload)
   } catch {
-    return String(payload)
+    return payload || null
   }
+}
+
+function summarize(event, payload) {
+  if (!payload) return ''
+  if (typeof payload !== 'object') return String(payload)
+  if (event.event_type === 'relay_state_changed') return switchReason({ payload }) || payload.reason || ''
+  if (payload.message) return payload.message
+  if (payload.command) return `lệnh ${payload.command}`
+  if (payload.action_command) return `lệnh ${payload.action_command}`
+  if (payload.rule_id) return `quy tắc số ${payload.rule_id}`
+  if (payload.target_device_id) return `thiết bị ${payload.target_device_id}`
+  return Object.entries(payload)
+    .slice(0, 2)
+    .map(([key, value]) => `${key}: ${typeof value === 'object' ? JSON.stringify(value) : value}`)
+    .join(', ')
 }
 
 function Events() {
-  const [gatewayId, setGatewayId] = useState(getActiveGateway())
-  const [availableGateways, setAvailableGateways] = useState([])
+  const gatewayId = getActiveGateway()
+  const [devices, setDevices] = useState([]) // only used for names
   const [events, setEvents] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
@@ -154,22 +63,13 @@ function Events() {
     limit: 50,
   })
 
-  const activeGatewayRef = useRef(gatewayId)
-  activeGatewayRef.current = gatewayId
-
   useEffect(() => {
-    gatewaysAPI
-      .list()
-      .then((res) => {
-        const list = res.data || []
-        setAvailableGateways(list)
-        if (list.length > 0 && !getActiveGateway()) {
-          setActiveGateway(list[0].id)
-          setGatewayId(list[0].id)
-        }
-      })
+    if (!gatewayId) return
+    devicesAPI
+      .list(gatewayId)
+      .then((res) => setDevices(res.data || []))
       .catch(console.error)
-  }, [])
+  }, [gatewayId])
 
   const fetchEvents = useCallback(
     async (targetGatewayId, currentFilters, offset = 0, isAppend = false) => {
@@ -227,15 +127,10 @@ function Events() {
   useEffect(() => {
     if (!autoRefresh || !gatewayId) return
     const interval = setInterval(() => {
-      fetchEvents(activeGatewayRef.current, filters, 0, false)
+      fetchEvents(gatewayId, filters, 0, false)
     }, 10000)
     return () => clearInterval(interval)
   }, [autoRefresh, gatewayId, filters, fetchEvents])
-
-  const handleGatewayChange = (newId) => {
-    setActiveGateway(newId)
-    setGatewayId(newId)
-  }
 
   const handleFilterChange = (e) => {
     setFilters((prev) => ({ ...prev, [e.target.name]: e.target.value }))
@@ -269,354 +164,177 @@ function Events() {
     }
   }
 
-  return (
-    <div className="space-y-6">
-      {/* Header Bar */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2.5">
-            <h1 className="text-xl font-bold tracking-tight text-zinc-100">
-              Nhật Ký Sự Kiện & Audit Trail
-            </h1>
-            <span className="text-xs font-mono px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-300 border border-zinc-700">
-              {events.length} sự kiện
-            </span>
-          </div>
-          <p className="text-xs text-zinc-400 mt-1">
-            Giám sát thời gian thực các sự kiện MQTT, kích hoạt rơ-le, lịch hẹn và cảnh báo hệ thống.
+  if (!gatewayId) return <NoGateway />
+
+  const hasFilter = Boolean(filters.type || filters.from || filters.to)
+  const days = []
+  events.forEach((event) => {
+    const day = new Date(event.occurred_at).toDateString()
+    if (days[days.length - 1]?.day !== day) days.push({ day, items: [] })
+    days[days.length - 1].items.push(event)
+  })
+  const dayTitle = (day) => {
+    const date = new Date(day)
+    if (day === new Date().toDateString()) return 'Hôm nay'
+    return date.toLocaleDateString('vi-VN', { weekday: 'long', day: '2-digit', month: '2-digit', year: 'numeric' })
+  }
+
+  const renderEvent = (event) => {
+    const payload = parsePayload(event.payload)
+    const { level, label } = describeEvent(event.event_type, payload)
+    const flag = LEVELS[level]
+    const json = payload === null ? '' : typeof payload === 'object' ? JSON.stringify(payload, null, 2) : String(payload)
+    return (
+      <li key={event.id} className="grid grid-cols-[4.5rem_minmax(0,1fr)_auto] items-baseline gap-x-4 py-3">
+        <time dateTime={event.occurred_at} className="font-medium text-zinc-100">
+          {new Date(event.occurred_at).toLocaleTimeString('vi-VN')}
+        </time>
+        <div className="min-w-0">
+          <h3 className="text-zinc-100 [overflow-wrap:anywhere]">{label}</h3>
+          <p className={`${note} break-words`}>
+            {[event.device_id ? nameOfDevice(event.device_id, devices) : 'Toàn hệ thống', summarize(event, payload)]
+              .filter(Boolean)
+              .join(' · ')}
           </p>
-        </div>
-
-        <div className="flex items-center gap-3">
-          {availableGateways.length > 1 && (
-            <select
-              value={gatewayId || ''}
-              onChange={(e) => handleGatewayChange(e.target.value)}
-              className="px-3 py-1.5 bg-dark-900 border border-zinc-800 rounded-lg text-xs text-zinc-100 font-mono focus:outline-none focus:border-emerald-500"
-            >
-              {availableGateways.map((gw) => (
-                <option key={gw.id} value={gw.id}>
-                  {gw.name || gw.id}
-                </option>
-              ))}
-            </select>
+          {json && (
+            <details className="mt-1">
+              <summary className="cursor-pointer w-fit text-[13px] text-emerald-400 hover:underline underline-offset-4 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500">
+                Dữ liệu gốc
+              </summary>
+              <div className="mt-2 rounded-lg bg-dark-900 p-3">
+                <pre className="text-[13px] font-mono text-zinc-200 overflow-x-auto max-h-48">{json}</pre>
+                <button type="button" onClick={() => handleCopyJson(event.id, json)} className={`${link} mt-2`}>
+                  {copiedId === event.id ? 'Đã sao chép' : 'Sao chép'}
+                </button>
+              </div>
+            </details>
           )}
-
-          {/* Auto Refresh Toggle */}
-          <button
-            type="button"
-            onClick={() => setAutoRefresh(!autoRefresh)}
-            className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
-              autoRefresh
-                ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
-                : 'bg-dark-900 text-zinc-400 border-zinc-800 hover:text-zinc-200'
-            }`}
-          >
-            <span
-              className={`w-2 h-2 rounded-full ${
-                autoRefresh ? 'bg-emerald-400 animate-ping' : 'bg-zinc-600'
-              }`}
-            />
-            <span>Tự làm mới (10s)</span>
-          </button>
-
-          {/* Manual Refresh */}
-          <button
-            onClick={() => fetchEvents(gatewayId, filters, 0, false)}
-            disabled={loading}
-            className="p-2 rounded-lg bg-dark-900 border border-zinc-800 text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/80 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
-            title="Làm mới danh sách"
-          >
-            <ArrowPathIcon className={`w-4 h-4 ${loading ? 'animate-spin text-emerald-400' : ''}`} />
-          </button>
         </div>
-      </div>
+        {flag && <span className={`text-sm font-medium ${flag.className}`}>{flag.label}</span>}
+      </li>
+    )
+  }
 
-      {/* Quick Filter Chips */}
-      <div className="flex flex-wrap items-center gap-2 bg-dark-900 border border-zinc-800 p-2.5 rounded-xl">
-        <span className="text-xs text-zinc-500 font-medium pl-1 flex items-center gap-1.5">
-          <FunnelIcon className="w-3.5 h-3.5" /> Lọc nhanh:
-        </span>
-        {[
-          { id: '', label: 'Tất cả' },
-          { id: 'command_ack', label: 'Command ACK', color: 'emerald' },
-          { id: 'rule_executed', label: 'Rule Executions', color: 'cyan' },
-          { id: 'schedule_triggered', label: 'Schedules', color: 'blue' },
-          { id: 'alarm_triggered', label: 'Alarms', color: 'amber' },
-          { id: 'error', label: 'Errors', color: 'rose' },
-        ].map((item) => {
-          const isActive = filters.type === item.id
-          return (
-            <button
-              key={item.id}
-              onClick={() => handleQuickFilter(item.id)}
-              className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors ${
-                isActive
-                  ? 'bg-zinc-800 text-zinc-100 border border-zinc-700 shadow-sm'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-850'
-              }`}
-            >
-              {item.label}
-            </button>
-          )
-        })}
-      </div>
+  return (
+    <Page>
+      <PageHeader
+        title="Sự kiện"
+        summary={events.length > 0 && `${events.length} sự kiện đã tải, mới nhất trước`}
+        onRefresh={() => fetchEvents(gatewayId, filters, 0, false)}
+        refreshing={loading}
+      >
+        <label className="flex items-center gap-2.5 text-sm text-zinc-200 px-1">
+          <input
+            type="checkbox"
+            checked={autoRefresh}
+            onChange={(e) => setAutoRefresh(e.target.checked)}
+            className={checkbox}
+          />
+          Tự làm mới mỗi 10 giây
+        </label>
+      </PageHeader>
 
-      {/* Advanced Filter Panel */}
-      <div className="bg-dark-900 border border-zinc-800 rounded-xl p-4">
-        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-5 gap-3 items-end">
-          <div>
-            <label className="block text-[11px] font-medium text-zinc-400 mb-1">
-              Loại sự kiện (Type Filter)
-            </label>
+      <Tabs label="Loại sự kiện" value={filters.type} onChange={handleQuickFilter} options={QUICK_FILTERS} />
+
+      <details className="mt-2 mb-7">
+        <summary className="cursor-pointer w-fit py-1 text-sm text-emerald-400 hover:underline underline-offset-4 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500">
+          Lọc theo thời gian hoặc mã
+        </summary>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault()
+            handleApplyFilters()
+          }}
+          className="mt-3 grid sm:grid-cols-2 lg:grid-cols-4 gap-4 rounded-lg bg-dark-900 p-4"
+        >
+          <Field label="Từ lúc">
+            <input name="from" type="datetime-local" value={filters.from} onChange={handleFilterChange} className={input} />
+          </Field>
+          <Field label="Đến lúc">
+            <input name="to" type="datetime-local" value={filters.to} onChange={handleFilterChange} className={input} />
+          </Field>
+          <Field label="Mã loại sự kiện">
             <input
               name="type"
               type="text"
-              placeholder="ví dụ: command_ack"
+              placeholder="command_ack"
               value={filters.type}
               onChange={handleFilterChange}
-              onKeyDown={(e) => e.key === 'Enter' && handleApplyFilters()}
-              className="w-full px-3 py-1.5 bg-zinc-950 border border-zinc-800 rounded-lg text-xs text-zinc-100 placeholder-zinc-600 focus:outline-none focus:border-emerald-500"
+              className={input}
               spellCheck={false}
             />
-          </div>
-          <div>
-            <label className="block text-[11px] font-medium text-zinc-400 mb-1">
-              Từ mốc thời gian
-            </label>
-            <input
-              name="from"
-              type="datetime-local"
-              value={filters.from}
-              onChange={handleFilterChange}
-              className="w-full px-3 py-1.5 bg-zinc-950 border border-zinc-800 rounded-lg text-xs text-zinc-100 focus:outline-none focus:border-emerald-500"
-            />
-          </div>
-          <div>
-            <label className="block text-[11px] font-medium text-zinc-400 mb-1">
-              Đến mốc thời gian
-            </label>
-            <input
-              name="to"
-              type="datetime-local"
-              value={filters.to}
-              onChange={handleFilterChange}
-              className="w-full px-3 py-1.5 bg-zinc-950 border border-zinc-800 rounded-lg text-xs text-zinc-100 focus:outline-none focus:border-emerald-500"
-            />
-          </div>
-          <div>
-            <label className="block text-[11px] font-medium text-zinc-400 mb-1">
-              Số lượng bản ghi
-            </label>
-            <select
-              name="limit"
-              value={filters.limit}
-              onChange={handleFilterChange}
-              className="w-full px-3 py-1.5 bg-zinc-950 border border-zinc-800 rounded-lg text-xs text-zinc-100 focus:outline-none focus:border-emerald-500"
-            >
-              <option value="25">25 bản ghi</option>
-              <option value="50">50 bản ghi</option>
-              <option value="100">100 bản ghi</option>
-              <option value="200">200 bản ghi</option>
+          </Field>
+          <Field label="Số sự kiện mỗi lần tải">
+            <select name="limit" value={filters.limit} onChange={handleFilterChange} className={input}>
+              {[25, 50, 100, 200].map((n) => (
+                <option key={n} value={n}>
+                  {n}
+                </option>
+              ))}
             </select>
-          </div>
-          <div className="flex gap-2">
-            <button
-              onClick={handleApplyFilters}
-              disabled={loading}
-              className="flex-1 px-4 py-2 bg-emerald-500 hover:bg-emerald-400 text-dark-950 font-semibold rounded-lg text-xs transition-colors shadow-sm disabled:opacity-50"
-            >
+          </Field>
+          <div className="flex gap-2 sm:col-span-2 lg:col-span-4">
+            <button type="submit" disabled={loading} className={btnPrimary}>
               Áp dụng
             </button>
-            <button
-              onClick={handleClearFilters}
-              disabled={loading}
-              className="px-3 py-2 bg-zinc-800 hover:bg-zinc-750 text-zinc-300 font-medium rounded-lg text-xs transition-colors border border-zinc-750"
-              title="Đặt lại bộ lọc"
-            >
+            <button type="button" onClick={handleClearFilters} disabled={loading} className={btnSecondary}>
               Đặt lại
             </button>
           </div>
-        </div>
-      </div>
+        </form>
+      </details>
 
-      {/* Error alert */}
       {error && (
-        <div className="p-4 bg-rose-500/10 border border-rose-500/20 rounded-xl flex items-center justify-between text-xs text-rose-300">
-          <div className="flex items-center gap-2">
-            <ExclamationCircleIcon className="w-5 h-5 text-rose-400 flex-shrink-0" />
-            <span>{error}</span>
-          </div>
+        <div
+          role="alert"
+          className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-lg bg-rose-500/10 px-4 py-2.5 text-sm text-rose-300"
+        >
+          {error}
           <button
+            type="button"
             onClick={() => fetchEvents(gatewayId, filters, 0, false)}
-            className="underline font-semibold hover:text-rose-200 ml-3"
+            className="font-medium underline underline-offset-4"
           >
             Thử lại
           </button>
         </div>
       )}
 
-      {/* Events Table Container */}
-      <div className="bg-dark-900 border border-zinc-800 rounded-xl overflow-hidden shadow-sm">
-        <div className="px-5 py-3.5 border-b border-zinc-800/80 flex items-center justify-between bg-zinc-950/60">
-          <div className="flex items-center gap-2">
-            <QueueListIcon className="w-4 h-4 text-emerald-400" />
-            <h3 className="text-xs font-semibold text-zinc-200 uppercase tracking-wider">
-              Danh Sách Sự Kiện ({events.length} đã tải)
-            </h3>
-            {gatewayId && (
-              <span className="text-[10px] bg-zinc-800 text-zinc-400 px-2 py-0.5 rounded font-mono border border-zinc-700">
-                {gatewayId}
-              </span>
-            )}
-          </div>
-          <span className="text-[11px] text-zinc-500 font-mono">Sắp xếp: Mới nhất trước</span>
-        </div>
-
-        <div className="overflow-x-auto">
-          {loading && events.length === 0 ? (
-            <div className="p-16 text-center text-zinc-500 flex flex-col items-center justify-center gap-3">
-              <div className="w-8 h-8 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin" />
-              <span className="text-xs text-zinc-400">Đang tải nhật ký sự kiện từ Gateway...</span>
-            </div>
-          ) : events.length === 0 ? (
-            <div className="p-16 text-center text-zinc-500 flex flex-col items-center justify-center gap-2">
-              <QueueListIcon className="w-8 h-8 text-zinc-600 mb-1" />
-              <p className="text-sm font-semibold text-zinc-300">Không tìm thấy sự kiện nào</p>
-              <p className="text-xs text-zinc-500 max-w-sm">
-                {!gatewayId
-                  ? 'Chưa chọn Gateway nào.'
-                  : 'Không có bản ghi sự kiện nào phù hợp với bộ lọc hiện tại hoặc Gateway chưa phát sinh sự kiện mới.'}
-              </p>
-            </div>
-          ) : (
-            <table className="min-w-full divide-y divide-zinc-800/80 text-left">
-              <thead className="bg-zinc-950/80 text-[11px] font-mono text-zinc-400 uppercase tracking-wider">
-                <tr>
-                  <th className="px-5 py-3 w-44">Thời gian</th>
-                  <th className="px-5 py-3 w-40">Loại sự kiện</th>
-                  <th className="px-5 py-3 w-36">Thiết bị</th>
-                  <th className="px-5 py-3">Chi tiết & Dữ liệu Payload</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-zinc-800/60">
-                {events.map((event) => {
-                  const cfg = EVENT_TYPE_CONFIG[event.event_type] || {
-                    color: 'bg-zinc-800 text-zinc-300 border-zinc-700',
-                    label: event.event_type,
-                    icon: QueueListIcon,
-                  }
-                  const Icon = cfg.icon
-                  const summary = formatPayloadSummary(event.payload)
-                  const jsonStr = formatPayloadJson(event.payload)
-                  const isCopied = copiedId === event.id
-
-                  return (
-                    <tr
-                      key={event.id}
-                      className="hover:bg-zinc-850/50 transition-colors duration-100"
-                    >
-                      {/* Timestamp */}
-                      <td className="px-5 py-3.5 text-xs font-mono text-zinc-300 whitespace-nowrap tabular-nums">
-                        <div>
-                          {new Date(event.occurred_at).toLocaleDateString('vi-VN', {
-                            year: 'numeric',
-                            month: '2-digit',
-                            day: '2-digit',
-                          })}
-                        </div>
-                        <div className="text-zinc-500 text-[11px]">
-                          {new Date(event.occurred_at).toLocaleTimeString('vi-VN', {
-                            hour: '2-digit',
-                            minute: '2-digit',
-                            second: '2-digit',
-                          })}
-                        </div>
-                      </td>
-
-                      {/* Event Type Badge */}
-                      <td className="px-5 py-3.5 whitespace-nowrap">
-                        <span
-                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border ${cfg.color}`}
-                        >
-                          <Icon className="w-3.5 h-3.5" />
-                          <span>{cfg.label}</span>
-                        </span>
-                      </td>
-
-                      {/* Target Device */}
-                      <td className="px-5 py-3.5 text-xs">
-                        {event.device_id ? (
-                          <span className="font-mono bg-zinc-950 text-zinc-300 px-2 py-0.5 rounded border border-zinc-800">
-                            {event.device_id}
-                          </span>
-                        ) : (
-                          <span className="text-zinc-600 italic">Toàn hệ thống</span>
-                        )}
-                      </td>
-
-                      {/* Details & Payload */}
-                      <td className="px-5 py-3.5 text-xs">
-                        {summary ? (
-                          <div className="space-y-1.5">
-                            <div className="text-zinc-200 font-medium leading-relaxed">
-                              {summary}
-                            </div>
-                            {jsonStr && (
-                              <details className="group">
-                                <summary className="cursor-pointer text-emerald-400 hover:text-emerald-300 text-[11px] select-none inline-flex items-center gap-1 font-mono transition-colors">
-                                  <span>Xem chi tiết JSON</span>
-                                  <span className="group-open:rotate-180 transition-transform text-[9px]">
-                                    ▼
-                                  </span>
-                                </summary>
-                                <div className="relative mt-2">
-                                  <pre className="text-[11px] bg-zinc-950 text-emerald-400 p-3 rounded-lg font-mono overflow-x-auto max-h-48 border border-zinc-800 shadow-inner">
-                                    {jsonStr}
-                                  </pre>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleCopyJson(event.id, jsonStr)}
-                                    className="absolute top-2 right-2 p-1.5 rounded-md bg-zinc-900 border border-zinc-750 text-zinc-400 hover:text-zinc-200 transition-colors"
-                                    title="Sao chép JSON"
-                                    aria-label="Sao chép JSON"
-                                  >
-                                    {isCopied ? (
-                                      <ClipboardDocumentCheckIcon className="w-4 h-4 text-emerald-400" />
-                                    ) : (
-                                      <ClipboardDocumentIcon className="w-4 h-4" />
-                                    )}
-                                  </button>
-                                </div>
-                              </details>
-                            )}
-                          </div>
-                        ) : (
-                          <span className="text-zinc-600 italic">—</span>
-                        )}
-                      </td>
-                    </tr>
-                  )
-                })}
-              </tbody>
-            </table>
+      {loading && events.length === 0 ? (
+        <LoadingRows count={6} />
+      ) : events.length === 0 ? (
+        !error && (
+          <EmptyState
+            title={hasFilter ? 'Không có sự kiện nào khớp' : 'Chưa có sự kiện'}
+            action={
+              hasFilter && (
+                <button type="button" onClick={handleClearFilters} className={btnSecondary}>
+                  Xóa bộ lọc
+                </button>
+              )
+            }
+          >
+            {hasFilter
+              ? 'Thử chọn loại khác hoặc nới khoảng thời gian.'
+              : 'Kết quả lệnh, quy tắc, lịch và cảnh báo của gateway sẽ hiện ở đây.'}
+          </EmptyState>
+        )
+      ) : (
+        <div className="space-y-8">
+          {days.map(({ day, items }) => (
+            <section key={day}>
+              <h2 className={`${heading} mb-2.5 first-letter:uppercase`}>{dayTitle(day)}</h2>
+              <ul className={list}>{items.map(renderEvent)}</ul>
+            </section>
+          ))}
+          {hasMore && (
+            <button type="button" onClick={handleLoadMore} disabled={loading} className={btnSecondary}>
+              {loading ? 'Đang tải…' : `Tải thêm ${filters.limit} sự kiện`}
+            </button>
           )}
         </div>
-
-        {/* Load More Footer */}
-        {hasMore && events.length > 0 && (
-          <div className="px-6 py-4 bg-zinc-950/60 border-t border-zinc-800/80 text-center">
-            <button
-              onClick={handleLoadMore}
-              disabled={loading}
-              className="px-5 py-2 bg-dark-900 border border-zinc-800 rounded-lg text-xs font-semibold text-zinc-300 hover:text-zinc-100 hover:bg-zinc-800 transition-colors shadow-sm disabled:opacity-50"
-            >
-              {loading ? 'Đang nạp dữ liệu...' : `Tải thêm sự kiện (+${filters.limit})`}
-            </button>
-          </div>
-        )}
-      </div>
-    </div>
+      )}
+    </Page>
   )
 }
 

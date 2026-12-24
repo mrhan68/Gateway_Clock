@@ -1,16 +1,10 @@
 import React, { useState } from 'react'
 import { useNavigate, useLocation } from 'react-router-dom'
-import {
-  UserIcon,
-  KeyIcon,
-  EnvelopeIcon,
-  CpuChipIcon,
-  ArrowRightIcon,
-  Cog6ToothIcon,
-  ShieldCheckIcon,
-} from '@heroicons/react/24/outline'
+import { ClockIcon } from '@heroicons/react/24/outline'
 import { authAPI } from '../api/client'
 import Toast from '../components/Toast'
+import { btnPrimary, btnSecondary, checkbox, input, link } from '../components/styles'
+import { Field } from '../components/ui'
 
 export default function Login() {
   const navigate = useNavigate()
@@ -35,7 +29,7 @@ export default function Login() {
     e.preventDefault()
     const cleanUrl = backendUrl.trim().replace(/\/+$/, '')
     localStorage.setItem('apiBaseUrl', cleanUrl)
-    setNotification({ type: 'success', message: 'Đã cập nhật Backend API URL!' })
+    setNotification({ type: 'success', message: 'Đã cập nhật địa chỉ máy chủ' })
     setShowConfig(false)
   }
 
@@ -51,10 +45,10 @@ export default function Login() {
     try {
       if (isRegister) {
         await authAPI.register(form.username, form.password, form.email, form.consent)
-        setNotification({ type: 'success', message: 'Tạo tài khoản thành công! Đang chuyển hướng...' })
+        setNotification({ type: 'success', message: 'Tạo tài khoản thành công, đang chuyển trang…' })
       } else {
         await authAPI.login(form.username, form.password)
-        setNotification({ type: 'success', message: 'Đăng nhập thành công! Đang vào hệ thống...' })
+        setNotification({ type: 'success', message: 'Đăng nhập thành công, đang mở trang tổng quan…' })
       }
 
       setTimeout(() => {
@@ -71,213 +65,107 @@ export default function Login() {
     }
   }
 
-  return (
-    <div className="min-h-screen bg-zinc-950 flex flex-col justify-center items-center px-4 py-8 relative selection:bg-emerald-500/20 selection:text-emerald-300">
-      {/* Background ambient gradient glow */}
-      <div className="absolute top-1/4 left-1/2 -translate-x-1/2 -translate-y-1/2 w-96 h-96 bg-emerald-500/5 rounded-full blur-3xl pointer-events-none" />
+  const switchTo = (register) => {
+    setIsRegister(register)
+    setNotification(null)
+  }
 
+  return (
+    <div className="min-h-screen bg-dark-900 flex flex-col items-center justify-center px-4 py-10 text-[15px]">
       {notification && (
-        <Toast
-          message={notification.message}
-          type={notification.type}
-          onClose={() => setNotification(null)}
-        />
+        <Toast message={notification.message} type={notification.type} onClose={() => setNotification(null)} />
       )}
 
-      <div className="w-full max-w-md space-y-6 relative z-10">
-        {/* Brand / Logo Header */}
-        <div className="text-center space-y-2">
-          <div className="inline-flex p-3 rounded-2xl bg-dark-900 border border-zinc-800 shadow-inner text-emerald-400 mb-1">
-            <CpuChipIcon className="w-8 h-8" />
-          </div>
-          <h1 className="text-2xl font-bold tracking-tight text-zinc-100">
-            Smart Clock Gateway
-          </h1>
-          <p className="text-xs text-zinc-400">
-            Bảng Điều Khiển IoT Edge & Giám Sát Cảm Biến Không Dây
-          </p>
+      <main className="w-full max-w-sm">
+        <div className="flex items-center gap-2.5 mb-5 text-zinc-100">
+          <ClockIcon className="w-7 h-7 text-emerald-400" />
+          <span className="text-lg font-semibold">Smart Clock</span>
         </div>
 
-        {/* Auth Card */}
-        <div className="bg-dark-900 border border-zinc-800/90 rounded-2xl p-6 sm:p-7 shadow-xl shadow-black/40 space-y-6">
-          {/* Tabs: Login / Register */}
-          <div className="grid grid-cols-2 p-1 bg-zinc-950/80 border border-zinc-800/80 rounded-xl text-xs font-semibold">
-            <button
-              type="button"
-              onClick={() => {
-                setIsRegister(false)
-                setNotification(null)
-              }}
-              className={`py-2 rounded-lg transition-all ${
-                !isRegister
-                  ? 'bg-zinc-800 text-emerald-400 shadow-sm'
-                  : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              Đăng Nhập
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setIsRegister(true)
-                setNotification(null)
-              }}
-              className={`py-2 rounded-lg transition-all ${
-                isRegister
-                  ? 'bg-zinc-800 text-emerald-400 shadow-sm'
-                  : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              Tạo Tài Khoản
-            </button>
-          </div>
-
+        <div className="rounded-xl bg-white p-6">
+          <h1 className="text-2xl font-semibold text-zinc-100 mb-5">{isRegister ? 'Tạo tài khoản' : 'Đăng nhập'}</h1>
           <form onSubmit={handleSubmit} className="space-y-4">
-            {/* Username Input */}
-            <div className="space-y-1.5">
-              <label className="block text-xs font-medium text-zinc-300">
-                Tên đăng nhập
-              </label>
-              <div className="relative">
-                <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-zinc-500">
-                  <UserIcon className="w-4 h-4" />
-                </div>
-                <input
-                  type="text"
-                  name="username"
-                  required
-                  value={form.username}
-                  onChange={handleChange}
-                  placeholder="admin"
-                  autoComplete="username"
-                  className="w-full pl-9 pr-3 py-2.5 bg-zinc-950 border border-zinc-800 rounded-xl text-xs text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500/40 font-mono transition-colors"
-                />
-              </div>
-            </div>
-
-            {/* Email Input (Optional for Register) */}
+            <Field label="Tên đăng nhập">
+              <input
+                type="text"
+                name="username"
+                required
+                value={form.username}
+                onChange={handleChange}
+                autoComplete="username"
+                className={input}
+              />
+            </Field>
             {isRegister && (
-              <div className="space-y-1.5 animate-in fade-in duration-150">
-                <label className="block text-xs font-medium text-zinc-300">
-                  Email (tùy chọn)
-                </label>
-                <div className="relative">
-                  <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-zinc-500">
-                    <EnvelopeIcon className="w-4 h-4" />
-                  </div>
-                  <input
-                    type="email"
-                    name="email"
-                    value={form.email}
-                    onChange={handleChange}
-                    placeholder="user@example.com"
-                    autoComplete="email"
-                    className="w-full pl-9 pr-3 py-2.5 bg-zinc-950 border border-zinc-800 rounded-xl text-xs text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500/40 transition-colors"
-                  />
-                </div>
-              </div>
+              <Field label="Email (không bắt buộc)">
+                <input
+                  type="email"
+                  name="email"
+                  value={form.email}
+                  onChange={handleChange}
+                  autoComplete="email"
+                  className={input}
+                />
+              </Field>
             )}
-
-            {/* Password Input */}
-            <div className="space-y-1.5">
-              <label className="block text-xs font-medium text-zinc-300">
-                Mật khẩu
-              </label>
-              <div className="relative">
-                <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-zinc-500">
-                  <KeyIcon className="w-4 h-4" />
-                </div>
-                <input
-                  type="password"
-                  name="password"
-                  required
-                  value={form.password}
-                  onChange={handleChange}
-                  placeholder="••••••••"
-                  autoComplete={isRegister ? 'new-password' : 'current-password'}
-                  className="w-full pl-9 pr-3 py-2.5 bg-zinc-950 border border-zinc-800 rounded-xl text-xs text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500/40 font-mono transition-colors"
-                />
-              </div>
-              {isRegister && (
-                <p className="text-[11px] text-zinc-500">
-                  Tối thiểu 6 ký tự. Được bảo vệ bằng mã hóa salted scrypt an toàn.
-                </p>
-              )}
-            </div>
-
+            <Field label="Mật khẩu" hint={isRegister ? 'Ít nhất 6 ký tự.' : undefined}>
+              <input
+                type="password"
+                name="password"
+                required
+                value={form.password}
+                onChange={handleChange}
+                autoComplete={isRegister ? 'new-password' : 'current-password'}
+                className={input}
+              />
+            </Field>
             {isRegister && (
-              <label className="flex items-start gap-2 text-[11px] text-zinc-400">
+              <label className="flex items-start gap-2.5 text-sm text-zinc-300">
                 <input
                   type="checkbox"
                   name="consent"
                   required
                   checked={form.consent}
                   onChange={handleChange}
-                  className="mt-0.5 accent-emerald-500"
+                  className={`${checkbox} mt-0.5`}
                 />
                 <span>Tôi đồng ý với chính sách quyền riêng tư và việc xử lý dữ liệu cá nhân của tôi.</span>
               </label>
             )}
-
-            {/* Submit Action */}
-            <button
-              type="submit"
-              disabled={loading}
-              className="w-full mt-2 py-2.5 px-4 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-zinc-950 font-semibold rounded-xl text-xs transition-colors flex items-center justify-center gap-2 shadow-sm"
-            >
-              {loading ? (
-                <span className="inline-block animate-pulse">Đang xử lý...</span>
-              ) : (
-                <>
-                  <span>{isRegister ? 'Tạo Tài Khoản' : 'Đăng Nhập'}</span>
-                  <ArrowRightIcon className="w-3.5 h-3.5" />
-                </>
-              )}
+            <button type="submit" disabled={loading} className={`${btnPrimary} w-full`}>
+              {loading ? 'Đang xử lý…' : isRegister ? 'Tạo tài khoản' : 'Đăng nhập'}
             </button>
           </form>
-
-          {/* Backend Connection Drawer Toggle */}
-          <div className="pt-2 border-t border-zinc-800/80">
-            <button
-              type="button"
-              onClick={() => setShowConfig(!showConfig)}
-              className="w-full flex items-center justify-between text-[11px] text-zinc-400 hover:text-zinc-200 transition-colors py-1"
-            >
-              <span className="flex items-center gap-1.5">
-                <Cog6ToothIcon className="w-3.5 h-3.5" />
-                <span>Cấu hình Backend API URL</span>
-              </span>
-              <span className="text-zinc-600 font-mono">
-                {showConfig ? '▲ Đóng' : '▼ Cài đặt'}
-              </span>
+          <p className="mt-5 text-sm text-zinc-400">
+            {isRegister ? 'Đã có tài khoản?' : 'Chưa có tài khoản?'}{' '}
+            <button type="button" onClick={() => switchTo(!isRegister)} className={link}>
+              {isRegister ? 'Đăng nhập' : 'Tạo tài khoản'}
             </button>
+          </p>
+        </div>
 
-            {showConfig && (
-              <form onSubmit={handleSaveBackendUrl} className="mt-3 space-y-2 text-xs">
+        <div className="mt-5">
+          <button type="button" aria-expanded={showConfig} onClick={() => setShowConfig(!showConfig)} className={link}>
+            Đổi địa chỉ máy chủ
+          </button>
+          {showConfig && (
+            <form onSubmit={handleSaveBackendUrl} className="mt-3 space-y-3">
+              <Field label="Địa chỉ máy chủ">
                 <input
                   type="url"
                   value={backendUrl}
                   onChange={(e) => setBackendUrl(e.target.value)}
                   placeholder="https://smartclock-backend.onrender.com"
-                  className="w-full px-3 py-2 bg-zinc-950 border border-zinc-800 rounded-lg text-zinc-200 text-xs font-mono focus:outline-none focus:border-emerald-500"
+                  className={input}
                 />
-                <button
-                  type="submit"
-                  className="w-full py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-lg text-[11px] font-medium transition-colors"
-                >
-                  Lưu Endpoint Backend
-                </button>
-              </form>
-            )}
-          </div>
+              </Field>
+              <button type="submit" className={btnSecondary}>
+                Lưu địa chỉ
+              </button>
+            </form>
+          )}
         </div>
-
-        {/* Security badge footer */}
-        <div className="flex items-center justify-center gap-1.5 text-zinc-500 text-[11px]">
-          <ShieldCheckIcon className="w-4 h-4 text-emerald-500/70" />
-          <span>FSD FR-SEC-01 & FR-SEC-02 · Mã hóa JWT & MQTTS TLS 8883</span>
-        </div>
-      </div>
+      </main>
     </div>
   )
 }

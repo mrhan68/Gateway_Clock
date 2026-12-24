@@ -1,12 +1,14 @@
 import React, { useState, useEffect, useCallback } from 'react'
-import { UserGroupIcon, TrashIcon } from '@heroicons/react/24/outline'
 import ConfirmDialog from './ConfirmDialog'
+import SettingsSection from './SettingsSection'
+import { btnSecondary, input, list, note } from './styles'
+import { Field } from './ui'
 import { membersAPI } from '../api/members'
 
 const ERROR_MESSAGES = {
   404: 'Không tìm thấy người dùng với tên này.',
   400: 'Không thể chia sẻ cho chính chủ sở hữu hoặc tên không hợp lệ.',
-  409: 'Người dùng này đã được chia sẻ Gateway.',
+  409: 'Người dùng này đã được chia sẻ gateway.',
 }
 
 // Owner-only panel: add a viewer by username, list and remove members.
@@ -61,51 +63,38 @@ export default function SharingPanel({ gatewayId, onNotify }) {
   }
 
   return (
-    <div className="bg-dark-900 border border-zinc-800 rounded-xl p-6 shadow-sm space-y-4">
-      <h3 className="text-sm font-semibold text-zinc-100 flex items-center gap-2 pb-3 border-b border-zinc-800/80">
-        <UserGroupIcon className="w-4 h-4 text-sky-400" />
-        Chia sẻ Gateway (quyền chỉ xem)
-      </h3>
-      <form onSubmit={handleAdd} className="flex flex-col sm:flex-row gap-3">
-        <input
-          type="text"
-          value={username}
-          onChange={(e) => setUsername(e.target.value)}
-          placeholder="Tên đăng nhập người xem"
-          className="flex-1 px-3.5 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-lg text-zinc-100 placeholder-zinc-600 focus:outline-none focus:border-emerald-500"
-        />
-        <button
-          type="submit"
-          disabled={busy || !username.trim()}
-          className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-medium disabled:opacity-50"
-        >
+    <SettingsSection title="Chia sẻ" text="Người được chia sẻ chỉ xem được, không điều khiển được thiết bị.">
+      <form onSubmit={handleAdd} className="flex flex-col sm:flex-row sm:items-end gap-3">
+        <div className="flex-1">
+          <Field label="Tên đăng nhập của người xem">
+            <input type="text" value={username} onChange={(e) => setUsername(e.target.value)} className={input} />
+          </Field>
+        </div>
+        <button type="submit" disabled={busy || !username.trim()} className={btnSecondary}>
           Thêm người xem
         </button>
       </form>
       {error && (
-        <p role="alert" className="text-xs text-rose-400">
+        <p role="alert" className="mt-2 text-sm text-rose-400">
           {error}
         </p>
       )}
       {members.length === 0 ? (
-        <p className="text-xs text-zinc-400">Chưa chia sẻ cho ai.</p>
+        <p className={`${note} mt-3`}>Chưa chia sẻ cho ai.</p>
       ) : (
-        <ul className="space-y-2">
+        <ul className={`${list} mt-4`}>
           {members.map((m) => (
-            <li
-              key={m.user_id}
-              className="flex items-center justify-between p-2.5 bg-zinc-950 border border-zinc-800 rounded-lg text-xs text-zinc-300"
-            >
-              <span>
-                <span className="font-medium text-zinc-200">{m.username}</span>{' '}
-                <span className="text-zinc-500">· {m.role === 'viewer' ? 'chỉ xem' : m.role}</span>
+            <li key={m.user_id} className="flex items-center justify-between gap-4 py-2">
+              <span className="min-w-0 text-zinc-100 break-words">
+                {m.username} <span className={note}>{m.role === 'viewer' ? 'chỉ xem' : m.role}</span>
               </span>
               <button
+                type="button"
                 onClick={() => setRemoveTarget(m)}
-                className="p-1.5 text-rose-400 hover:text-rose-300"
+                className="px-2.5 min-h-[40px] rounded-lg text-sm text-rose-400 hover:bg-rose-500/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
                 aria-label={`Thu hồi quyền của ${m.username}`}
               >
-                <TrashIcon className="w-4 h-4" />
+                Thu hồi
               </button>
             </li>
           ))}
@@ -118,6 +107,6 @@ export default function SharingPanel({ gatewayId, onNotify }) {
         onConfirm={handleRemove}
         onCancel={() => setRemoveTarget(null)}
       />
-    </div>
+    </SettingsSection>
   )
 }

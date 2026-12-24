@@ -1,3 +1,6 @@
+const shades = (name, keys) =>
+  Object.fromEntries(keys.map((k) => [k, `rgb(var(--${name}-${k}) / <alpha-value>)`]))
+
 /** @type {import('tailwindcss').Config} */
 module.exports = {
   content: ['./index.html', './src/**/*.{js,jsx,ts,tsx}'],
@@ -6,6 +9,7 @@ module.exports = {
     extend: {
       fontFamily: {
         sans: [
+          '"Be Vietnam Pro"',
           'system-ui',
           '-apple-system',
           'BlinkMacSystemFont',
@@ -31,23 +35,12 @@ module.exports = {
         warning: '#f59e0b',
         'gateway-online': '#10b981',
         'gateway-offline': '#ef4444',
-        zinc: {
-          750: '#303036',
-          850: '#1f1f23',
-        },
-        // Dark palette tokens (Linear-style)
-        dark: {
-          950: '#09090b', // Base background
-          900: '#121215', // Card background
-          850: '#18181b', // Card hover / elevated
-          800: '#27272a', // Borders / dividers
-          700: '#3f3f46', // Subtle text / muted borders
-        },
-      },
-      boxShadow: {
-        'glow-emerald': '0 0 20px -3px rgba(16, 185, 129, 0.3)',
-        'glow-blue': '0 0 20px -3px rgba(59, 130, 246, 0.3)',
-        'glow-rose': '0 0 20px -3px rgba(244, 63, 94, 0.3)',
+        // Values live in src/index.css
+        zinc: shades('zinc', [50, 100, 200, 300, 400, 500, 600, 700, 750, 800, 850, 900, 950]),
+        dark: shades('dark', [700, 800, 850, 900, 950]),
+        emerald: shades('emerald', [300, 400, 500, 600]),
+        amber: shades('amber', [300, 400, 500]),
+        rose: shades('rose', [300, 400, 500]),
       },
     },
   },

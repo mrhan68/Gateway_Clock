@@ -1,24 +1,14 @@
 import React, { useState, useEffect } from 'react'
-import {
-  PlusIcon,
-  CpuChipIcon,
-  BoltIcon,
-  ChartBarIcon,
-  CommandLineIcon,
-  PencilSquareIcon,
-  TrashIcon,
-  ArrowPathIcon,
-  FunnelIcon,
-  XMarkIcon,
-  SignalIcon,
-} from '@heroicons/react/24/outline'
+import { ArrowPathIcon, PlusIcon } from '@heroicons/react/24/outline'
 import StatusBadge from '../components/StatusBadge'
 import useGatewayRole from '../components/useGatewayRole'
-import ReadOnlyBadge from '../components/ReadOnlyBadge'
 import ConfirmDialog from '../components/ConfirmDialog'
 import TelemetryChart from '../components/TelemetryChart'
-import { normalizeTelemetry, withoutRelayAliases } from '../utils/telemetry'
+import { normalizeTelemetry, withoutRelayAliases, lastValueUnit } from '../utils/telemetry'
 import Toast from '../components/Toast'
+import { btnPrimary, btnSecondary, heading, iconBtn, input, list, note } from '../components/styles'
+import { EditDelete, EmptyState, Field, LoadingRows, Modal, ModalActions, NoGateway, Page, PageHeader, Switch, Tabs } from '../components/ui'
+import { formatPoint } from '../utils/chart'
 import {
   getActiveGateway,
   devicesAPI,
@@ -31,6 +21,9 @@ const normalizeMac = (mac) => String(mac || '').toUpperCase()
 
 const deviceIdFromMac = (mac) =>
   `ble_${String(mac || '').replace(/[^0-9A-Fa-f]/g, '').toLowerCase()}`.slice(0, 32)
+
+const isRelayOn = (device) =>
+  String(device.last_value).toUpperCase() === 'ON' || Number(device.last_value) === 1
 
 function Devices() {
   const gatewayId = getActiveGateway()
@@ -168,7 +161,7 @@ function Devices() {
       await devicesAPI.sendCommand(gatewayId, commandDevice.device_id, commandText)
       setNotification({
         type: 'success',
-        message: `Lệnh "${commandText}" đã gửi đến ${commandDevice.name} (Hàng đợi MQTT)`,
+        message: `Đã gửi lệnh ${commandText} tới ${commandDevice.name}`,
       })
       setCommandDevice(null)
       setCommandText('')
@@ -179,12 +172,7 @@ function Devices() {
   }
 
   const handleQuickToggle = async (device) => {
-    const isCurrentlyOn =
-      String(device.last_value).toUpperCase() === 'ON' ||
-      device.last_value === 1 ||
-      device.last_value === '1' ||
-      device.last_value === true
-    const nextCommand = isCurrentlyOn ? 'OFF' : 'ON'
+    const nextCommand = isRelayOn(device) ? 'OFF' : 'ON'
 
     setTogglingDevices((prev) => ({ ...prev, [device.device_id]: true }))
     try {
@@ -197,7 +185,7 @@ function Devices() {
       )
       setNotification({
         type: 'success',
-        message: `Rơ-le ${device.name}: Chuyển sang trạng thái ${nextCommand}`,
+        message: `Đã gửi lệnh ${nextCommand === 'ON' ? 'bật' : 'tắt'} ${device.name.toLowerCase()}`,
       })
     } catch (err) {
       setNotification({
@@ -247,670 +235,390 @@ function Devices() {
   const knownMacs = new Set(devices.map((d) => normalizeMac(d.mac_address)).filter(Boolean))
   const discoveredToShow = discovered.filter((e) => !knownMacs.has(normalizeMac(e.mac_address)))
 
-  if (!gatewayId) {
+  if (!gatewayId) return <NoGateway />
+
+  const groups = [
+    { id: 'sensor', title: 'Cảm biến', items: filteredDevices.filter((d) => d.device_type === 'sensor') },
+    { id: 'actuator', title: 'Rơ-le', items: filteredDevices.filter((d) => d.device_type === 'actuator') },
+    {
+      id: 'other',
+      title: 'Khác',
+      items: filteredDevices.filter((d) => !['sensor', 'actuator'].includes(d.device_type)),
+    },
+  ].filter((g) => g.items.length > 0)
+  const isFiltered = Boolean(searchQuery) || filterType !== 'all'
+  const onlineCount = devices.filter((d) => d.status === 'online').length
+  const closeForm = () => {
+    setShowModal(false)
+    setEditDevice(null)
+  }
+
+  const renderDevice = (device) => {
+    const isOn = isRelayOn(device)
+    const hasValue = device.last_value !== null && device.last_value !== undefined
+    const technical = [
+      device.device_id,
+      { ble: 'BLE', mqtt: 'MQTT', relay: 'Rơ-le gắn trong' }[device.protocol] || device.protocol,
+      device.mac_address,
+      device.mqtt_topic,
+    ].filter(Boolean)
     return (
-      <div className="max-w-md mx-auto text-center py-20">
-        <div className="w-12 h-12 rounded-xl bg-zinc-900 border border-zinc-800 text-zinc-400 flex items-center justify-center mx-auto mb-4">
-          <CpuChipIcon className="w-6 h-6" />
+      <li
+        key={device.id || device.device_id}
+        className="grid grid-cols-[minmax(0,1fr)_auto] lg:grid-cols-[minmax(0,1fr)_9rem_13rem_13rem] items-center gap-x-6 gap-y-2 py-3.5"
+      >
+        <div className="min-w-0">
+          <h3 className="font-medium text-zinc-100">{device.name}</h3>
+          <p className={`${note} break-words`}>{technical.join(' · ')}</p>
         </div>
-        <h2 className="text-base font-semibold text-zinc-100">Chưa chọn Gateway</h2>
-        <p className="text-xs text-zinc-400 mt-1.5">
-          Vui lòng chọn Gateway trên thanh điều hướng để xem danh sách thiết bị.
-        </p>
-      </div>
+
+        <div className="text-right lg:text-left">
+          <StatusBadge status={device.status} />
+          <p className={note}>
+            {device.last_seen ? formatPoint(new Date(device.last_seen).getTime()) : 'Chưa từng gửi tin'}
+          </p>
+        </div>
+
+        <div className="flex items-center gap-4 lg:justify-end">
+          {device.device_type === 'actuator' && (
+            <>
+              <span className="text-sm text-zinc-400">{isOn ? 'Đang bật' : 'Đang tắt'}</span>
+              <Switch
+                name={device.name}
+                isOn={isOn}
+                isPending={Boolean(togglingDevices[device.device_id])}
+                readOnly={isViewer}
+                onToggle={() => handleQuickToggle(device)}
+              />
+            </>
+          )}
+          {device.device_type === 'sensor' && (
+            <>
+              {hasValue ? (
+                <span
+                  className={`text-lg sm:text-2xl font-medium whitespace-nowrap ${device.status === 'online' ? 'text-zinc-100' : 'text-zinc-400'}`}
+                  title={device.status === 'online' ? 'Số đo mới nhất' : 'Số đo cuối trước khi mất kết nối'}
+                >
+                  {Number.isFinite(Number(device.last_value))
+                    ? `${Number(device.last_value).toLocaleString('vi-VN', { maximumFractionDigits: 1 })} ${lastValueUnit(device)}`
+                    : device.last_value}
+                </span>
+              ) : (
+                <span className="text-sm text-zinc-400">Chưa có số đo</span>
+              )}
+              <button type="button" onClick={() => handleOpenTelemetry(device)} className={`${btnSecondary} whitespace-nowrap`}>
+                Biểu đồ
+              </button>
+            </>
+          )}
+        </div>
+
+        {!isViewer && (
+          <div className="flex items-center justify-end">
+            <button
+              type="button"
+              onClick={() => setCommandDevice(device)}
+              className="px-2.5 min-h-[40px] rounded-lg text-sm text-zinc-400 hover:text-zinc-100 hover:bg-dark-900 whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
+            >
+              Gửi lệnh
+            </button>
+            <EditDelete name={device.name} onEdit={() => openEdit(device)} onDelete={() => setDeleteDevice(device)} />
+          </div>
+        )}
+      </li>
     )
   }
 
   return (
-    <div className="space-y-6">
-      {/* Toast Notification */}
+    <Page>
       {notification && (
-        <Toast
-          message={notification.message}
-          type={notification.type}
-          onClose={() => setNotification(null)}
-        />
+        <Toast message={notification.message} type={notification.type} onClose={() => setNotification(null)} />
       )}
 
-      {/* Header Bar */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2.5">
-            <h1 className="text-xl font-bold tracking-tight text-zinc-100">Thiết bị Ngoại Vi</h1>
-            <span className="text-xs font-mono px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-300 border border-zinc-700">
-              {devices.length}
-            </span>
-          </div>
-          <p className="text-xs text-zinc-400 mt-1">
-            Quản lý các rơ-le chấp hành, cảm biến môi trường BLE và thiết bị ngoại vi kết nối Gateway.
-          </p>
-        </div>
-
-        <div className="flex items-center gap-3">
-          <button
-            onClick={loadDevices}
-            disabled={loading}
-            className="p-2 rounded-lg bg-dark-900 border border-zinc-800 text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/80 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
-            title="Làm mới danh sách"
-          >
-            <ArrowPathIcon className={`w-4 h-4 ${loading ? 'animate-spin text-emerald-400' : ''}`} />
+      <PageHeader
+        title="Thiết bị"
+        summary={devices.length > 0 && `${onlineCount}/${devices.length} trực tuyến`}
+        readOnly={isViewer}
+        onRefresh={loadDevices}
+        refreshing={loading}
+      >
+        {!isViewer && (
+          <button type="button" onClick={openAdd} className={btnPrimary}>
+            <PlusIcon className="w-5 h-5" />
+            Thêm thiết bị
           </button>
-          {isViewer && <ReadOnlyBadge />}
-          {!isViewer && <button
-            onClick={openAdd}
-            className="inline-flex items-center gap-2 px-3.5 py-2 bg-emerald-500 hover:bg-emerald-400 text-dark-950 font-semibold text-xs rounded-lg transition-colors shadow-[0_0_15px_rgba(52,211,153,0.25)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
-          >
-            <PlusIcon className="w-4 h-4 stroke-[2.5]" />
-            <span>Thêm thiết bị</span>
-          </button>}
-        </div>
-      </div>
-
-      {/* Filter and Search Bar */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-dark-900 border border-zinc-800 p-3 rounded-xl">
-        <div className="flex items-center gap-2">
-          <span className="text-xs text-zinc-500 font-medium pl-1 flex items-center gap-1.5">
-            <FunnelIcon className="w-3.5 h-3.5" /> Phân loại:
-          </span>
-          <div className="flex items-center gap-1.5">
-            {[
-              { id: 'all', label: 'Tất cả' },
-              { id: 'actuator', label: 'Rơ-le / Chấp hành' },
-              { id: 'sensor', label: 'Cảm biến' },
-            ].map((tab) => (
-              <button
-                key={tab.id}
-                onClick={() => setFilterType(tab.id)}
-                className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors ${
-                  filterType === tab.id
-                    ? 'bg-zinc-800 text-zinc-100 border border-zinc-700 shadow-sm'
-                    : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-850'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="relative">
-          <input
-            type="text"
-            placeholder="Tìm theo tên hoặc ID..."
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full sm:w-60 px-3 py-1.5 text-xs bg-zinc-950 border border-zinc-800 rounded-lg text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 transition-colors"
-          />
-          {searchQuery && (
-            <button
-              onClick={() => setSearchQuery('')}
-              className="absolute right-2.5 top-2 text-zinc-500 hover:text-zinc-300"
-            >
-              <XMarkIcon className="w-3.5 h-3.5" />
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* Discovered BLE Sensors */}
-      <div className="bg-dark-900 border border-zinc-800 rounded-xl p-4">
-        <div className="flex items-center justify-between gap-3 mb-3">
-          <div className="flex items-center gap-2">
-            <SignalIcon className="w-4 h-4 text-sky-400" />
-            <h2 className="text-sm font-semibold text-zinc-100">Cảm biến phát hiện</h2>
-            <span className="text-xs font-mono px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-300 border border-zinc-700">
-              {discoveredToShow.length}
-            </span>
-          </div>
-          <button
-            onClick={loadDiscovered}
-            disabled={loadingDiscovered}
-            className="p-1.5 rounded-lg bg-zinc-950 border border-zinc-800 text-zinc-400 hover:text-zinc-200 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
-            title="Làm mới cảm biến phát hiện"
-            aria-label="Làm mới cảm biến phát hiện"
-          >
-            <ArrowPathIcon className={`w-4 h-4 ${loadingDiscovered ? 'animate-spin text-emerald-400' : ''}`} />
-          </button>
-        </div>
-
-        {discoveredError && (
-          <p className="text-xs text-rose-400 mb-2">{discoveredError}</p>
         )}
+      </PageHeader>
 
-        {discoveredToShow.length === 0 ? (
-          <p className="text-xs text-zinc-400 py-3 text-center">
-            Chưa phát hiện cảm biến BLE nào gần Gateway. Hãy bật cảm biến và đặt gần thiết bị; danh sách tự làm mới mỗi 20 giây.
-          </p>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-            {discoveredToShow.map((entry) => {
-              const mac = normalizeMac(entry.mac_address)
-              const hasHum = entry.humidity !== null && entry.humidity !== undefined
-              return (
-                <div
-                  key={mac}
-                  className="bg-zinc-950/70 border border-zinc-800 rounded-lg p-3 flex items-center justify-between gap-3"
-                >
-                  <div className="min-w-0">
-                    <p className="text-xs font-semibold text-zinc-100 truncate" title={entry.name}>
-                      {entry.name || 'Không tên'}
-                    </p>
-                    <p className="text-[11px] font-mono text-zinc-500 truncate">{mac}</p>
-                    <p className="text-[11px] font-mono text-sky-300 tabular-nums mt-1">
-                      {entry.temperature !== null && entry.temperature !== undefined ? `${entry.temperature}°C` : '--'}
-                      {' • '}
-                      {hasHum ? `${entry.humidity}%` : '--'}
-                      {' • '}
-                      {entry.rssi !== null && entry.rssi !== undefined ? `${entry.rssi} dBm` : '-- dBm'}
-                    </p>
-                    <p className="text-[10px] text-zinc-500 mt-0.5">
-                      Thấy lúc{' '}
-                      {entry.last_seen
-                        ? new Date(entry.last_seen).toLocaleTimeString('vi-VN')
-                        : 'Chưa rõ'}
-                    </p>
-                  </div>
-                  {!isViewer && <button
-                    type="button"
-                    onClick={() => handleAddDiscovered(entry)}
-                    disabled={addingMac === mac}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-dark-950 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex-shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
-                  >
-                    <PlusIcon className="w-3.5 h-3.5 stroke-[2.5]" />
-                    <span>{addingMac === mac ? 'Đang thêm...' : 'Thêm'}</span>
-                  </button>}
-                </div>
-              )
-            })}
-          </div>
-        )}
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
+        <Tabs
+          label="Loại thiết bị"
+          value={filterType}
+          onChange={setFilterType}
+          options={[
+            { id: 'all', label: 'Tất cả' },
+            { id: 'sensor', label: 'Cảm biến' },
+            { id: 'actuator', label: 'Rơ-le' },
+          ]}
+        />
+        <input
+          type="search"
+          aria-label="Tìm thiết bị"
+          placeholder="Tìm theo tên hoặc mã"
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          className={`${input} sm:!w-64`}
+        />
       </div>
 
-      {/* Device Grid */}
       {loading && devices.length === 0 ? (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {[...Array(6)].map((_, i) => (
-            <div key={i} className="h-56 bg-dark-900 border border-zinc-800 rounded-xl animate-pulse" />
+        <LoadingRows count={6} />
+      ) : groups.length === 0 ? (
+        <EmptyState
+          title={isFiltered ? 'Không tìm thấy thiết bị' : 'Chưa có thiết bị'}
+          action={
+            isFiltered ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery('')
+                  setFilterType('all')
+                }}
+                className={btnSecondary}
+              >
+                Xóa bộ lọc
+              </button>
+            ) : null
+          }
+        >
+          {isFiltered
+            ? 'Không có thiết bị nào khớp với bộ lọc.'
+            : 'Bật cảm biến gần gateway để nó hiện ở mục bên dưới, hoặc thêm thiết bị bằng tay.'}
+        </EmptyState>
+      ) : (
+        <div className="space-y-9">
+          {groups.map((group) => (
+            <section key={group.id}>
+              <h2 className={`${heading} mb-2.5`}>{group.title}</h2>
+              <ul className={list}>{group.items.map(renderDevice)}</ul>
+            </section>
           ))}
         </div>
-      ) : filteredDevices.length === 0 ? (
-        <div className="bg-dark-900 border border-zinc-800 rounded-xl p-12 text-center">
-          <div className="w-12 h-12 rounded-xl bg-zinc-950 border border-zinc-800 text-zinc-500 flex items-center justify-center mx-auto mb-3">
-            <CpuChipIcon className="w-6 h-6" />
-          </div>
-          <h3 className="text-sm font-semibold text-zinc-200">Không tìm thấy thiết bị</h3>
-          <p className="text-xs text-zinc-400 mt-1 max-w-sm mx-auto">
-            {searchQuery || filterType !== 'all'
-              ? 'Không có thiết bị nào phù hợp với bộ lọc hiện tại. Thử xóa tìm kiếm hoặc đổi tiêu chí.'
-              : 'Chưa có thiết bị nào được ghép nối với Gateway này. Nhấn nút bên dưới để thêm.'}
-          </p>
-          {(!searchQuery && filterType === 'all' && !isViewer) && (
-            <button
-              onClick={openAdd}
-              className="mt-4 inline-flex items-center gap-2 px-3.5 py-2 bg-emerald-500 hover:bg-emerald-400 text-dark-950 font-semibold text-xs rounded-lg transition-colors shadow-sm"
-            >
-              <PlusIcon className="w-4 h-4 stroke-[2.5]" />
-              <span>Thêm thiết bị đầu tiên</span>
-            </button>
-          )}
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {filteredDevices.map((device) => {
-            const isActuator = device.device_type === 'actuator'
-            const isSensor = device.device_type === 'sensor'
-            const isRelayOn =
-              String(device.last_value).toUpperCase() === 'ON' ||
-              device.last_value === 1 ||
-              device.last_value === '1' ||
-              device.last_value === true
-            const isToggling = !!togglingDevices[device.device_id]
-
-            return (
-              <div
-                key={device.id || device.device_id}
-                className="bg-dark-900 border border-zinc-800 hover:border-zinc-700/80 rounded-xl p-4.5 shadow-sm transition-all duration-150 flex flex-col justify-between"
-              >
-                <div>
-                  {/* Card Header */}
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center gap-2">
-                        <div className={`w-2 h-2 rounded-full ${isRelayOn ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)] animate-pulse' : 'bg-zinc-600'}`} />
-                        <h3 className="text-sm font-semibold text-zinc-100 truncate" title={device.name}>
-                          {device.name}
-                        </h3>
-                      </div>
-                      <p className="text-xs text-zinc-500 font-mono mt-0.5 truncate">
-                        ID: {device.device_id}
-                      </p>
-                    </div>
-
-                    <div className="flex items-center gap-2 flex-shrink-0">
-                      <span
-                        className={`text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-full border ${
-                          isActuator
-                            ? 'bg-cyan-500/10 text-cyan-400 border-cyan-500/20'
-                            : 'bg-sky-500/10 text-sky-400 border-sky-500/20'
-                        }`}
-                      >
-                        {isActuator ? 'Actuator' : 'Sensor'}
-                      </span>
-                      <StatusBadge status={device.status} />
-                    </div>
-                  </div>
-
-                  {/* Device Specs Grid */}
-                  <div className="mt-3.5 pt-3 border-t border-zinc-800/80 grid grid-cols-2 gap-2 text-xs">
-                    <div>
-                      <span className="text-zinc-500 block text-[11px]">Giao thức</span>
-                      <span className="font-mono text-zinc-300 uppercase font-medium">
-                        {device.protocol}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-zinc-500 block text-[11px]">Cập nhật lần cuối</span>
-                      <span className="font-mono text-zinc-300 tabular-nums">
-                        {device.last_seen
-                          ? new Date(device.last_seen).toLocaleTimeString('vi-VN', {
-                              hour: '2-digit',
-                              minute: '2-digit',
-                              second: '2-digit',
-                            })
-                          : 'Chưa có'}
-                      </span>
-                    </div>
-                    {device.mac_address && (
-                      <div className="col-span-2">
-                        <span className="text-zinc-500 block text-[11px]">Địa chỉ MAC</span>
-                        <span className="font-mono text-zinc-400 text-[11px] truncate block">
-                          {device.mac_address}
-                        </span>
-                      </div>
-                    )}
-                    {device.mqtt_topic && (
-                      <div className="col-span-2">
-                        <span className="text-zinc-500 block text-[11px]">MQTT Topic</span>
-                        <span className="font-mono text-zinc-400 text-[11px] truncate block">
-                          {device.mqtt_topic}
-                        </span>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Interactive Relay Control Area */}
-                  {isActuator && (
-                    <div className="mt-4 p-3 rounded-lg bg-zinc-950/70 border border-zinc-800/90 flex items-center justify-between">
-                      <div>
-                        <div className="flex items-center gap-1.5">
-                          <BoltIcon className={`w-3.5 h-3.5 ${isRelayOn ? 'text-emerald-400' : 'text-zinc-500'}`} />
-                          <span className="text-xs font-medium text-zinc-300">Nguồn Rơ-le</span>
-                        </div>
-                        <div className="mt-1 flex items-center gap-1.5 font-mono text-xs">
-                          <span
-                            className={`font-semibold ${
-                              isRelayOn ? 'text-emerald-400' : 'text-zinc-500'
-                            }`}
-                          >
-                            {isRelayOn ? '● ĐANG BẬT (ON)' : '○ ĐANG TẮT (OFF)'}
-                          </span>
-                        </div>
-                      </div>
-
-                      {/* Tactile Toggle Switch */}
-                      <button
-                        type="button"
-                        onClick={() => handleQuickToggle(device)}
-                        disabled={isToggling || isViewer}
-                        aria-label={`Bật/tắt ${device.name}`}
-                        className={`relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 ${
-                          isRelayOn ? 'bg-emerald-500' : 'bg-zinc-700'
-                        } ${isToggling ? 'opacity-60 cursor-not-allowed' : ''}`}
-                      >
-                        <span
-                          className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
-                            isRelayOn ? 'translate-x-5' : 'translate-x-0'
-                          }`}
-                        />
-                      </button>
-                    </div>
-                  )}
-
-                  {/* Sensor Reading & Telemetry Link */}
-                  {isSensor && (
-                    <div className="mt-4 p-3 rounded-lg bg-sky-950/20 border border-sky-800/30 flex items-center justify-between">
-                      <div>
-                        <span className="text-[11px] text-sky-400/80 font-medium block">Giá trị đọc</span>
-                        <div className="text-xl font-bold font-mono text-sky-300 tabular-nums">
-                          {device.last_value !== null && device.last_value !== undefined
-                            ? `${device.last_value}`
-                            : 'Không có dữ liệu'}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => handleOpenTelemetry(device)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-sky-500/10 hover:bg-sky-500/20 text-sky-300 border border-sky-500/20 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500"
-                      >
-                        <ChartBarIcon className="w-3.5 h-3.5" />
-                        <span>Đồ thị</span>
-                      </button>
-                    </div>
-                  )}
-                </div>
-
-                {/* Card Action Buttons */}
-                <div className="mt-4 pt-3 border-t border-zinc-800/80 flex items-center gap-2">
-                  {!isViewer && <button
-                    onClick={() => setCommandDevice(device)}
-                    className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium bg-zinc-800 hover:bg-zinc-750 text-zinc-300 border border-zinc-700/80 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
-                    title="Gửi lệnh tùy chỉnh qua MQTT/BLE"
-                  >
-                    <CommandLineIcon className="w-3.5 h-3.5 text-zinc-400" />
-                    <span>Lệnh</span>
-                  </button>}
-                  {!isViewer && <button
-                    onClick={() => openEdit(device)}
-                    className="p-1.5 text-zinc-400 hover:text-zinc-200 bg-zinc-800/50 hover:bg-zinc-800 border border-zinc-750 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
-                    title="Chỉnh sửa thông số thiết bị"
-                    aria-label="Sửa thiết bị"
-                  >
-                    <PencilSquareIcon className="w-4 h-4" />
-                  </button>}
-                  {!isViewer && <button
-                    onClick={() => setDeleteDevice(device)}
-                    className="p-1.5 text-rose-400 hover:text-rose-300 bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/20 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
-                    title="Xóa thiết bị"
-                    aria-label="Xóa thiết bị"
-                  >
-                    <TrashIcon className="w-4 h-4" />
-                  </button>}
-                </div>
-              </div>
-            )
-          })}
-        </div>
       )}
 
-      {/* Add / Edit Device Modal */}
-      {showModal && (
-        <div className="fixed inset-0 bg-black/75 backdrop-blur-sm flex items-center justify-center z-50 p-4">
-          <div className="bg-dark-900 border border-zinc-800 rounded-2xl p-6 w-full max-w-lg shadow-2xl text-zinc-100 max-h-[90vh] overflow-y-auto animate-in fade-in zoom-in-95 duration-150">
-            <div className="flex items-center justify-between pb-3 border-b border-zinc-800 mb-4">
-              <h2 className="text-base font-semibold text-zinc-100 flex items-center gap-2">
-                <CpuChipIcon className="w-5 h-5 text-emerald-400" />
-                {editDevice ? 'Chỉnh sửa thiết bị' : 'Đăng ký thiết bị mới'}
-              </h2>
-              <button
-                onClick={() => {
-                  setShowModal(false)
-                  setEditDevice(null)
-                }}
-                className="text-zinc-400 hover:text-zinc-200 p-1 rounded-lg"
-              >
-                <XMarkIcon className="w-5 h-5" />
-              </button>
-            </div>
-
-            <form onSubmit={handleSubmit} className="space-y-4">
-              <div>
-                <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-                  Device ID (Định danh duy nhất) *
-                </label>
-                <input
-                  name="device_id"
-                  type="text"
-                  placeholder="ví dụ: temp_sensor_01 hoặc relay_light"
-                  defaultValue={editDevice?.device_id || ''}
-                  disabled={!!editDevice}
-                  className="w-full px-3 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-lg text-zinc-100 font-mono placeholder-zinc-600 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 disabled:opacity-50"
-                  required
-                  spellCheck={false}
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-                  Tên hiển thị *
-                </label>
-                <input
-                  name="name"
-                  type="text"
-                  placeholder="ví dụ: Cảm biến Phòng khách"
-                  defaultValue={editDevice?.name || ''}
-                  className="w-full px-3 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-lg text-zinc-100 placeholder-zinc-600 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500"
-                  required
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-                    Loại thiết bị
-                  </label>
-                  <select
-                    name="device_type"
-                    defaultValue={editDevice?.device_type || 'sensor'}
-                    className="w-full px-3 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-lg text-zinc-100 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500"
-                  >
-                    <option value="sensor">Cảm biến (Sensor)</option>
-                    <option value="actuator">Chấp hành (Actuator)</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-                    Giao thức kết nối
-                  </label>
-                  <select
-                    name="protocol"
-                    defaultValue={editDevice?.protocol || 'ble'}
-                    className="w-full px-3 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-lg text-zinc-100 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500"
-                  >
-                    <option value="ble">Bluetooth Low Energy (BLE)</option>
-                    <option value="mqtt">MQTT Sub/Pub</option>
-                  </select>
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-                  Địa chỉ MAC (Bắt buộc nếu dùng BLE)
-                </label>
-                <input
-                  name="mac_address"
-                  type="text"
-                  placeholder="AA:BB:CC:DD:EE:FF"
-                  defaultValue={editDevice?.mac_address || ''}
-                  className="w-full px-3 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-lg text-zinc-100 font-mono placeholder-zinc-600 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500"
-                  spellCheck={false}
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-                  MQTT Topic (Tùy chọn cho MQTT)
-                </label>
-                <input
-                  name="mqtt_topic"
-                  type="text"
-                  placeholder="home/living/sensor"
-                  defaultValue={editDevice?.mqtt_topic || ''}
-                  className="w-full px-3 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-lg text-zinc-100 font-mono placeholder-zinc-600 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500"
-                  spellCheck={false}
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-                  Khả năng / Capabilities (JSON array)
-                </label>
-                <input
-                  name="capabilities"
-                  type="text"
-                  placeholder='["temperature", "humidity"]'
-                  defaultValue={Array.isArray(editDevice?.capabilities) ? JSON.stringify(editDevice.capabilities) : (editDevice?.capabilities || '')}
-                  className="w-full px-3 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-lg text-zinc-100 font-mono placeholder-zinc-600 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500"
-                  spellCheck={false}
-                />
-              </div>
-
-              <div className="flex gap-3 pt-3 border-t border-zinc-800">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowModal(false)
-                    setEditDevice(null)
-                  }}
-                  className="flex-1 px-4 py-2 bg-zinc-800 hover:bg-zinc-750 text-zinc-300 rounded-lg text-xs font-medium transition-colors border border-zinc-700"
-                >
-                  Hủy
-                </button>
-                <button
-                  type="submit"
-                  className="flex-1 px-4 py-2 bg-emerald-500 hover:bg-emerald-400 text-dark-950 rounded-lg text-xs font-semibold transition-colors shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
-                >
-                  {editDevice ? 'Lưu thay đổi' : 'Tạo thiết bị'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* Custom Command Modal */}
-      {commandDevice && (
-        <div className="fixed inset-0 bg-black/75 backdrop-blur-sm flex items-center justify-center z-50 p-4">
-          <div className="bg-dark-900 border border-zinc-800 rounded-2xl p-6 w-full max-w-sm shadow-2xl text-zinc-100 animate-in fade-in zoom-in-95 duration-150">
-            <div className="flex items-center justify-between pb-3 border-b border-zinc-800 mb-3">
-              <h2 className="text-sm font-semibold text-zinc-100 flex items-center gap-2">
-                <CommandLineIcon className="w-4 h-4 text-emerald-400" />
-                Gửi lệnh điều khiển
-              </h2>
-              <button
-                onClick={() => setCommandDevice(null)}
-                className="text-zinc-400 hover:text-zinc-200"
-              >
-                <XMarkIcon className="w-4 h-4" />
-              </button>
-            </div>
-
-            <p className="text-xs text-zinc-400 mb-3">
-              Tới thiết bị: <span className="font-semibold text-zinc-200">{commandDevice.name}</span>{' '}
-              <span className="font-mono text-zinc-500">({commandDevice.device_id})</span>
-            </p>
-
-            {/* Quick Command Chips */}
-            <div className="mb-3">
-              <span className="text-[11px] text-zinc-500 block mb-1.5">Lệnh nhanh gợi ý:</span>
-              <div className="flex flex-wrap gap-1.5">
-                {['ON', 'OFF', 'TOGGLE', 'STATUS', 'SET:50'].map((cmd) => (
-                  <button
-                    key={cmd}
-                    type="button"
-                    onClick={() => setCommandText(cmd)}
-                    className="px-2 py-0.5 text-[11px] font-mono bg-zinc-800 hover:bg-zinc-700 text-zinc-300 border border-zinc-700 rounded transition-colors"
-                  >
-                    {cmd}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <input
-              type="text"
-              placeholder="Nhập lệnh (vd: ON, OFF, SET:100)..."
-              value={commandText}
-              onChange={(e) => setCommandText(e.target.value)}
-              className="w-full px-3 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-lg text-zinc-100 font-mono placeholder-zinc-600 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 mb-4"
-              spellCheck={false}
+      <section className="mt-12">
+        <div className="flex items-center justify-between gap-3 mb-1">
+          <h2 className={heading}>Cảm biến mới phát hiện</h2>
+          <button
+            type="button"
+            onClick={loadDiscovered}
+            disabled={loadingDiscovered}
+            className={iconBtn}
+            title="Tìm lại cảm biến"
+            aria-label="Tìm lại cảm biến"
+          >
+            <ArrowPathIcon
+              className={`w-5 h-5 ${loadingDiscovered ? 'animate-spin motion-reduce:animate-none' : ''}`}
             />
+          </button>
+        </div>
+        {discoveredError && (
+          <p role="alert" className="text-sm text-rose-400 mb-2">
+            {discoveredError}
+          </p>
+        )}
+        {discoveredToShow.length === 0 ? (
+          <p className="text-zinc-400 border-t border-zinc-800 py-4">
+            Chưa thấy cảm biến BLE nào chưa được thêm. Bật cảm biến và đặt gần gateway; danh sách tự cập nhật mỗi 20
+            giây.
+          </p>
+        ) : (
+          <ul className={list}>
+            {discoveredToShow.map((entry) => {
+              const mac = normalizeMac(entry.mac_address)
+              const has = (v) => v !== null && v !== undefined
+              const facts = [
+                has(entry.temperature) && `${Number(entry.temperature).toLocaleString('vi-VN')} °C`,
+                has(entry.humidity) && `${Number(entry.humidity).toLocaleString('vi-VN')} %`,
+                has(entry.rssi) && `sóng ${entry.rssi} dBm`,
+                entry.last_seen && `thấy lúc ${formatPoint(new Date(entry.last_seen).getTime())}`,
+              ].filter(Boolean)
+              return (
+                <li key={mac} className="flex items-center justify-between gap-4 py-3.5">
+                  <div className="min-w-0">
+                    <h3 className="font-medium text-zinc-100">{entry.name || 'Không tên'}</h3>
+                    <p className={note}>{[mac, ...facts].join(' · ')}</p>
+                  </div>
+                  {!isViewer && (
+                    <button
+                      type="button"
+                      onClick={() => handleAddDiscovered(entry)}
+                      disabled={addingMac === mac}
+                      className={`${btnSecondary} flex-shrink-0`}
+                    >
+                      {addingMac === mac ? 'Đang thêm…' : 'Thêm'}
+                    </button>
+                  )}
+                </li>
+              )
+            })}
+          </ul>
+        )}
+      </section>
 
-            <div className="flex gap-2.5">
-              <button
-                type="button"
-                onClick={() => setCommandDevice(null)}
-                className="flex-1 px-4 py-2 bg-zinc-800 hover:bg-zinc-750 text-zinc-300 rounded-lg text-xs font-medium transition-colors border border-zinc-700"
-              >
+      {showModal && (
+        <Modal title={editDevice ? 'Sửa thiết bị' : 'Thêm thiết bị'} onClose={closeForm}>
+          <form onSubmit={handleSubmit} className="space-y-4">
+            <Field label="Tên hiển thị">
+              <input
+                name="name"
+                type="text"
+                placeholder="Cảm biến phòng khách"
+                defaultValue={editDevice?.name || ''}
+                className={input}
+                required
+              />
+            </Field>
+            <Field label="Mã thiết bị" hint={editDevice ? 'Không đổi được sau khi tạo.' : 'Mỗi thiết bị một mã riêng.'}>
+              <input
+                name="device_id"
+                type="text"
+                placeholder="temp_sensor_01"
+                defaultValue={editDevice?.device_id || ''}
+                disabled={!!editDevice}
+                className={input}
+                required
+                spellCheck={false}
+              />
+            </Field>
+            <div className="grid sm:grid-cols-2 gap-4">
+              <Field label="Loại">
+                <select name="device_type" defaultValue={editDevice?.device_type || 'sensor'} className={input}>
+                  <option value="sensor">Cảm biến</option>
+                  <option value="actuator">Rơ-le</option>
+                </select>
+              </Field>
+              <Field label="Kết nối">
+                <select name="protocol" defaultValue={editDevice?.protocol || 'ble'} className={input}>
+                  <option value="ble">Bluetooth (BLE)</option>
+                  <option value="mqtt">MQTT</option>
+                  {editDevice && !['ble', 'mqtt'].includes(editDevice.protocol) && (
+                    <option value={editDevice.protocol}>{editDevice.protocol}</option>
+                  )}
+                </select>
+              </Field>
+            </div>
+            <Field label="Địa chỉ MAC" hint="Cần có nếu kết nối qua Bluetooth.">
+              <input
+                name="mac_address"
+                type="text"
+                placeholder="AA:BB:CC:DD:EE:FF"
+                defaultValue={editDevice?.mac_address || ''}
+                className={input}
+                spellCheck={false}
+              />
+            </Field>
+            <Field label="Chủ đề MQTT" hint="Chỉ dùng khi kết nối qua MQTT.">
+              <input
+                name="mqtt_topic"
+                type="text"
+                placeholder="home/living/sensor"
+                defaultValue={editDevice?.mqtt_topic || ''}
+                className={input}
+                spellCheck={false}
+              />
+            </Field>
+            <Field label="Đại lượng đo được" hint="Danh sách dạng JSON; có thể để trống.">
+              <input
+                name="capabilities"
+                type="text"
+                placeholder='["temperature", "humidity"]'
+                defaultValue={
+                  Array.isArray(editDevice?.capabilities)
+                    ? JSON.stringify(editDevice.capabilities)
+                    : editDevice?.capabilities || ''
+                }
+                className={input}
+                spellCheck={false}
+              />
+            </Field>
+            <ModalActions>
+              <button type="button" onClick={closeForm} className={btnSecondary}>
                 Hủy
               </button>
-              <button
-                type="button"
-                onClick={handleCommand}
-                disabled={!commandText.trim()}
-                className="flex-1 px-4 py-2 bg-emerald-500 hover:bg-emerald-400 text-dark-950 rounded-lg text-xs font-semibold transition-colors disabled:opacity-50 disabled:cursor-not-allowed shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
-              >
-                Phát lệnh
+              <button type="submit" className={btnPrimary}>
+                {editDevice ? 'Lưu thay đổi' : 'Thêm thiết bị'}
               </button>
-            </div>
-          </div>
-        </div>
+            </ModalActions>
+          </form>
+        </Modal>
       )}
 
-      {/* Sensor Telemetry Modal */}
+      {commandDevice && (
+        <Modal title={`Gửi lệnh tới ${commandDevice.name}`} onClose={() => setCommandDevice(null)}>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault()
+              handleCommand()
+            }}
+            className="space-y-4"
+          >
+            <Field label="Lệnh">
+              <input
+                type="text"
+                placeholder="ON"
+                value={commandText}
+                onChange={(e) => setCommandText(e.target.value)}
+                className={input}
+                spellCheck={false}
+              />
+            </Field>
+            <div role="group" aria-label="Lệnh thường dùng" className="flex flex-wrap gap-2">
+              {['ON', 'OFF', 'TOGGLE', 'STATUS', 'SET:50'].map((cmd) => (
+                <button key={cmd} type="button" onClick={() => setCommandText(cmd)} className={btnSecondary}>
+                  {cmd}
+                </button>
+              ))}
+            </div>
+            <ModalActions>
+              <button type="button" onClick={() => setCommandDevice(null)} className={btnSecondary}>
+                Hủy
+              </button>
+              <button type="submit" disabled={!commandText.trim()} className={btnPrimary}>
+                Gửi lệnh
+              </button>
+            </ModalActions>
+          </form>
+        </Modal>
+      )}
+
       {telemetryDevice && (
-        <div className="fixed inset-0 bg-black/75 backdrop-blur-sm flex items-center justify-center z-50 p-4">
-          <div className="bg-dark-900 border border-zinc-800 rounded-2xl p-6 w-full max-w-2xl shadow-2xl text-zinc-100 animate-in fade-in zoom-in-95 duration-150">
-            <div className="flex items-center justify-between pb-3 border-b border-zinc-800 mb-4">
-              <div>
-                <h3 className="text-base font-bold text-zinc-100 flex items-center gap-2">
-                  <ChartBarIcon className="w-5 h-5 text-sky-400" />
-                  {telemetryDevice.name} — Lịch Sử Telemetry
-                </h3>
-                <p className="text-xs text-zinc-400 font-mono mt-0.5">
-                  ID: {telemetryDevice.device_id} • Giao thức: {telemetryDevice.protocol.toUpperCase()}
-                </p>
-              </div>
-              <button
-                onClick={() => setTelemetryDevice(null)}
-                className="text-zinc-400 hover:text-zinc-200 p-1 rounded-lg"
-              >
-                <XMarkIcon className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="space-y-4 max-h-[65vh] overflow-y-auto">
-              {(telemetrySeries.temp.length > 0 || telemetrySeries.hum.length === 0) && (
-                <TelemetryChart
-                  data={telemetrySeries.temp}
-                  title={`Nhiệt độ — ${telemetryDevice.name}`}
-                  unit="°C"
-                  color="blue"
-                  loading={loadingTelemetry}
-                  height={190}
-                />
-              )}
-              {!loadingTelemetry && telemetrySeries.hum.length > 0 && (
-                <TelemetryChart
-                  data={telemetrySeries.hum}
-                  title={`Độ ẩm — ${telemetryDevice.name}`}
-                  unit="%"
-                  color="emerald"
-                  height={190}
-                />
-              )}
-            </div>
-
-            <div className="mt-4 flex justify-end">
-              <button
-                onClick={() => setTelemetryDevice(null)}
-                className="px-4 py-2 bg-zinc-800 hover:bg-zinc-750 text-zinc-300 text-xs font-medium rounded-lg transition-colors border border-zinc-700"
-              >
-                Đóng cửa sổ
-              </button>
-            </div>
+        <Modal title={telemetryDevice.name} onClose={() => setTelemetryDevice(null)} wide>
+          <div className="space-y-8">
+            {(telemetrySeries.temp.length > 0 || telemetrySeries.hum.length === 0) && (
+              <TelemetryChart
+                data={telemetrySeries.temp}
+                title="Nhiệt độ"
+                unit="°C"
+                color="var(--temp)"
+                loading={loadingTelemetry}
+              />
+            )}
+            {!loadingTelemetry && telemetrySeries.hum.length > 0 && (
+              <TelemetryChart data={telemetrySeries.hum} title="Độ ẩm" unit="%" color="var(--hum)" />
+            )}
           </div>
-        </div>
+        </Modal>
       )}
 
-      {/* Delete Confirmation */}
       <ConfirmDialog
         isOpen={!!deleteDevice}
-        message={`Bạn có chắc muốn xóa thiết bị "${deleteDevice?.name}" (${deleteDevice?.device_id})? Thao tác này không thể hoàn tác.`}
+        message={`Xóa thiết bị "${deleteDevice?.name}" (${deleteDevice?.device_id})? Các quy tắc và ngưỡng cảnh báo của thiết bị cũng bị xóa. Không thể hoàn tác.`}
         confirmText="Xóa thiết bị"
         onConfirm={handleDelete}
         onCancel={() => setDeleteDevice(null)}
       />
-    </div>
+    </Page>
   )
 }
 

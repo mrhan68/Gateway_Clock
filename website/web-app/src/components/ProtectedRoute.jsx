@@ -23,8 +23,8 @@ export default function ProtectedRoute({ children }) {
 
   if (restoring) {
     return (
-      <div className="min-h-screen bg-zinc-950 flex items-center justify-center text-xs text-zinc-400">
-        Đang khôi phục phiên đăng nhập...
+      <div className="min-h-screen bg-zinc-950 flex items-center justify-center text-sm text-zinc-400">
+        Đang khôi phục phiên đăng nhập…
       </div>
     )
   }

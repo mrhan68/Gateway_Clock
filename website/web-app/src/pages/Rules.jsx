@@ -1,50 +1,22 @@
 import React, { useState, useEffect } from 'react'
-import {
-  PlusIcon,
-  AdjustmentsHorizontalIcon,
-  BoltIcon,
-  SignalIcon,
-  ArrowRightIcon,
-  PencilSquareIcon,
-  TrashIcon,
-  ArrowPathIcon,
-  XMarkIcon,
-} from '@heroicons/react/24/outline'
+import { PlusIcon } from '@heroicons/react/24/outline'
 import ConfirmDialog from '../components/ConfirmDialog'
 import useGatewayRole from '../components/useGatewayRole'
-import ReadOnlyBadge from '../components/ReadOnlyBadge'
 import Toast from '../components/Toast'
+import { btnPrimary, btnSecondary, checkbox, heading, input, list, note } from '../components/styles'
+import { EditDelete, EmptyState, Field, LoadingRows, Modal, ModalActions, NoGateway, Page, PageHeader, Switch } from '../components/ui'
+import { commandLabel, conditionText, releaseText } from '../utils/dashboard'
+import { deviceOptions, nameOfDevice } from '../utils/telemetry'
 import { getActiveGateway, rulesAPI, devicesAPI } from '../api/client'
 
-const CONDITION_SYMBOLS = {
-  gt: { symbol: '>', label: 'Lớn hơn (Greater than)' },
-  lt: { symbol: '<', label: 'Nhỏ hơn (Less than)' },
-  eq: { symbol: '=', label: 'Bằng (Equal to)' },
-}
-
 const METRICS = {
-  temperature: { label: 'Nhiệt độ (temperature)', short: 'Nhiệt độ', unit: '°C', hysteresis: 1.5 },
-  humidity: { label: 'Độ ẩm (humidity)', short: 'Độ ẩm', unit: '%', hysteresis: 2.0 },
+  temperature: { unit: '°C', hysteresis: 1.5 },
+  humidity: { unit: '%', hysteresis: 2.0 },
 }
 
 const getDefaultHysteresis = (metric) => (METRICS[metric]?.hysteresis ?? 1.5)
 
 const getSensorUnit = (metric) => METRICS[metric]?.unit || ''
-
-const formatProtectionSummary = (conditionType, threshold, hysteresis, unit) => {
-  const t = Number(threshold)
-  const h = Number(hysteresis)
-  if (!Number.isFinite(t) || !Number.isFinite(h)) return ''
-  if (conditionType === 'gt') {
-    const offAt = (t - h).toFixed(1)
-    return `Bảo vệ chống bật/tắt: Bật ≥ ${t.toFixed(1)}${unit} • Tự tắt ≤ ${offAt}${unit} (Trễ ±${h}${unit})`
-  }
-  if (conditionType === 'lt') {
-    const offAt = (t + h).toFixed(1)
-    return `Bảo vệ chống bật/tắt: Bật ≤ ${t.toFixed(1)}${unit} • Tự tắt ≥ ${offAt}${unit} (Trễ ±${h}${unit})`
-  }
-  return `Bảo vệ chống bật/tắt: Kích hoạt = ${t.toFixed(1)}${unit} (Trễ ±${h}${unit})`
-}
 
 function Rules() {
   const { isViewer } = useGatewayRole()
@@ -102,7 +74,7 @@ function Rules() {
   const handleSubmit = async (e) => {
     e.preventDefault()
     if (!METRICS[formState.metric]) {
-      setNotification({ type: 'error', message: 'Vui lòng chọn đại lượng đo (nhiệt độ hoặc độ ẩm)' })
+      setNotification({ type: 'error', message: 'Vui lòng chọn số đo (nhiệt độ hoặc độ ẩm)' })
       return
     }
     const sensorId = formState.sensor_device_id.trim()
@@ -127,10 +99,10 @@ function Rules() {
     try {
       if (editRule) {
         await rulesAPI.update(gatewayId, editRule.id, payload)
-        setNotification({ type: 'success', message: 'Đã cập nhật quy tắc tự động hóa' })
+        setNotification({ type: 'success', message: 'Đã cập nhật quy tắc' })
       } else {
         await rulesAPI.create(gatewayId, payload)
-        setNotification({ type: 'success', message: 'Đã tạo mới quy tắc tự động hóa' })
+        setNotification({ type: 'success', message: 'Đã tạo mới quy tắc' })
       }
       setShowModal(false)
       setEditRule(null)
@@ -153,7 +125,7 @@ function Rules() {
       )
       setNotification({
         type: 'success',
-        message: `Quy tắc ${rule.sensor_device_id}: ${enabled ? 'Đã kích hoạt' : 'Đã tạm dừng'}`,
+        message: enabled ? 'Đã bật quy tắc' : 'Đã tắt quy tắc',
       })
     } catch (err) {
       setNotification({ type: 'error', message: err.message || 'Không thể chuyển trạng thái quy tắc' })
@@ -164,7 +136,7 @@ function Rules() {
     if (!deleteRule) return
     try {
       await rulesAPI.delete(gatewayId, deleteRule.id)
-      setNotification({ type: 'success', message: 'Đã xóa quy tắc tự động hóa' })
+      setNotification({ type: 'success', message: 'Đã xóa quy tắc' })
       setDeleteRule(null)
       loadRules()
     } catch (err) {
@@ -189,7 +161,7 @@ function Rules() {
   }
   const openAdd = () => {
     setEditRule(null)
-    const defaultSensor = sensorDevices[0]?.device_id || 'sensor_temp_01'
+    const defaultSensor = sensorDevices[0]?.device_id || ''
     setFormState({
       sensor_device_id: defaultSensor,
       metric: 'temperature',
@@ -207,295 +179,109 @@ function Rules() {
   const actuatorDevices = devices.filter((d) => d.device_type === 'actuator')
   const sensorDevices = devices.filter((d) => d.device_type === 'sensor')
 
-  if (!gatewayId) {
+  if (!gatewayId) return <NoGateway />
+
+  const enabledCount = rules.filter((r) => r.enabled).length
+  const setField = (key) => (e) => setFormState((prev) => ({ ...prev, [key]: e.target.value }))
+  const closeForm = () => {
+    setShowModal(false)
+    setEditRule(null)
+  }
+
+  const describe = (rule) => {
+    const sensor = nameOfDevice(rule.sensor_device_id, devices)
+    const target = nameOfDevice(rule.target_device_id, devices).toLowerCase()
+    return {
+      condition: `${sensor}: ${conditionText(rule)}`,
+      action: `${commandLabel(rule.action_command)} ${target}`,
+    }
+  }
+
+  const renderRule = (rule) => {
+    const { condition, action } = describe(rule)
+    const release = releaseText({ ...rule, hysteresis: rule.hysteresis ?? getDefaultHysteresis(rule.metric) })
     return (
-      <div className="max-w-md mx-auto text-center py-20">
-        <div className="w-12 h-12 rounded-xl bg-zinc-900 border border-zinc-800 text-zinc-400 flex items-center justify-center mx-auto mb-4">
-          <AdjustmentsHorizontalIcon className="w-6 h-6" />
+      <li key={rule.id} className="flex items-center gap-4 py-4">
+        <div className="flex-1 min-w-0">
+          <h2 className={`font-medium ${rule.enabled ? 'text-zinc-100' : 'text-zinc-400'}`}>{action}</h2>
+          <p className={rule.enabled ? 'text-zinc-200' : 'text-zinc-400'}>khi {condition}</p>
+          <p className={`${note} mt-0.5`}>
+            {[!rule.enabled && 'Đang tắt', release, `cách nhau ít nhất ${rule.cooldown_s ?? 60} giây`]
+              .filter(Boolean)
+              .join(' · ')}
+          </p>
         </div>
-        <h2 className="text-base font-semibold text-zinc-100">Chưa chọn Gateway</h2>
-        <p className="text-xs text-zinc-400 mt-1.5">
-          Vui lòng chọn Gateway trên thanh điều hướng để xem quy tắc tự động hóa.
-        </p>
-      </div>
+        <div className="flex flex-col-reverse sm:flex-row items-center gap-x-3">
+          {!isViewer && <EditDelete name={action} onEdit={() => openEdit(rule)} onDelete={() => setDeleteRule(rule)} />}
+          <Switch
+            name={`${action} khi ${condition}`}
+            isOn={rule.enabled}
+            readOnly={isViewer}
+            onToggle={() => handleToggleRule(rule, !rule.enabled)}
+          />
+        </div>
+      </li>
     )
   }
 
+  const unit = getSensorUnit(formState.metric)
+
   return (
-    <div className="space-y-6">
-      {/* Toast Notification */}
+    <Page>
       {notification && (
-        <Toast
-          message={notification.message}
-          type={notification.type}
-          onClose={() => setNotification(null)}
-        />
+        <Toast message={notification.message} type={notification.type} onClose={() => setNotification(null)} />
       )}
 
-      {/* Header Bar */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2.5">
-            <h1 className="text-xl font-bold tracking-tight text-zinc-100">Quy Tắc Tự Động Hóa</h1>
-            <span className="text-xs font-mono px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-300 border border-zinc-700">
-              {rules.length}
-            </span>
-          </div>
-          <p className="text-xs text-zinc-400 mt-1">
-            Bộ máy Rules Engine cục bộ trên ESP32: Tự động kích hoạt rơ-le khi cảm biến đo vượt ngưỡng an toàn.
-          </p>
-        </div>
-
-        <div className="flex items-center gap-3">
-          <button
-            onClick={() => {
-              loadRules()
-              loadDevices()
-            }}
-            disabled={loading}
-            className="p-2 rounded-lg bg-dark-900 border border-zinc-800 text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/80 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
-            title="Làm mới danh sách"
-          >
-            <ArrowPathIcon className={`w-4 h-4 ${loading ? 'animate-spin text-emerald-400' : ''}`} />
+      <PageHeader
+        title="Quy tắc"
+        summary={
+          rules.length > 0
+            ? `${enabledCount}/${rules.length} quy tắc đang bật. Gateway tự chạy quy tắc, kể cả khi mất mạng.`
+            : ''
+        }
+        readOnly={isViewer}
+        onRefresh={() => {
+          loadRules()
+          loadDevices()
+        }}
+        refreshing={loading}
+      >
+        {!isViewer && (
+          <button type="button" onClick={openAdd} className={btnPrimary}>
+            <PlusIcon className="w-5 h-5" />
+            Thêm quy tắc
           </button>
-          {isViewer && <ReadOnlyBadge />}
-          {!isViewer && <button
-            onClick={openAdd}
-            className="inline-flex items-center gap-2 px-3.5 py-2 bg-emerald-500 hover:bg-emerald-400 text-dark-950 font-semibold text-xs rounded-lg transition-colors shadow-[0_0_15px_rgba(52,211,153,0.25)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
-          >
-            <PlusIcon className="w-4 h-4 stroke-[2.5]" />
-            <span>Thêm quy tắc</span>
-          </button>}
-        </div>
-      </div>
+        )}
+      </PageHeader>
 
-      {/* Rules List */}
       {loading && rules.length === 0 ? (
-        <div className="space-y-3">
-          {[...Array(3)].map((_, i) => (
-            <div key={i} className="h-28 bg-dark-900 border border-zinc-800 rounded-xl animate-pulse" />
-          ))}
-        </div>
+        <LoadingRows count={3} />
       ) : rules.length === 0 ? (
-        <div className="bg-dark-900 border border-zinc-800 rounded-xl p-12 text-center">
-          <div className="w-12 h-12 rounded-xl bg-zinc-950 border border-zinc-800 text-zinc-500 flex items-center justify-center mx-auto mb-3">
-            <AdjustmentsHorizontalIcon className="w-6 h-6" />
-          </div>
-          <h3 className="text-sm font-semibold text-zinc-200">Chưa có quy tắc tự động hóa</h3>
-          <p className="text-xs text-zinc-400 mt-1 max-w-sm mx-auto">
-            Tạo quy tắc để tự động bật quạt khi nhiệt độ phòng quá cao hoặc ngắt thiết bị khi độ ẩm vượt ngưỡng.
-          </p>
-          {!isViewer && <button
-            onClick={openAdd}
-            className="mt-4 inline-flex items-center gap-2 px-3.5 py-2 bg-emerald-500 hover:bg-emerald-400 text-dark-950 font-semibold text-xs rounded-lg transition-colors shadow-sm"
-          >
-            <PlusIcon className="w-4 h-4 stroke-[2.5]" />
-            <span>Tạo quy tắc đầu tiên</span>
-          </button>}
-        </div>
+        <EmptyState title="Chưa có quy tắc">
+          Tạo quy tắc để thiết bị tự bật tắt theo số đo, ví dụ bật quạt khi phòng nóng trên 30 °C.
+        </EmptyState>
       ) : (
-        <div className="space-y-3.5">
-          {rules.map((rule) => {
-            const cond = CONDITION_SYMBOLS[rule.condition_type] || { symbol: '?', label: rule.condition_type }
-            const sensorObj = devices.find((d) => d.device_id === rule.sensor_device_id)
-            const targetObj = devices.find((d) => d.device_id === rule.target_device_id)
-
-            return (
-              <div
-                key={rule.id}
-                className={`bg-dark-900 border rounded-xl p-4.5 transition-all duration-150 flex flex-col md:flex-row md:items-center justify-between gap-4 ${
-                  rule.enabled
-                    ? 'border-zinc-800 hover:border-zinc-700/80 shadow-sm'
-                    : 'border-zinc-900/80 opacity-70 bg-dark-950/60'
-                }`}
-              >
-                <div className="flex-1 min-w-0">
-                  {/* Logic Flow Diagram */}
-                  <div className="flex flex-wrap items-center gap-2">
-                    {/* IF Block */}
-                    <span className="text-xs font-bold text-zinc-500 uppercase tracking-wider">
-                      NẾU (IF)
-                    </span>
-
-                    {/* Sensor Badge */}
-                    <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-sky-950/40 border border-sky-800/40 text-sky-300 text-xs font-medium">
-                      <SignalIcon className="w-3.5 h-3.5 text-sky-400" />
-                      <span className="font-mono">{sensorObj?.name || rule.sensor_device_id}</span>
-                    </div>
-
-                    {/* Metric */}
-                    <span className="inline-flex items-center px-2 py-1 rounded-lg bg-sky-950/40 border border-sky-800/40 text-sky-300 text-[11px] font-medium">
-                      {METRICS[rule.metric]?.short || rule.metric || 'Chưa rõ'}
-                    </span>
-
-                    {/* Condition & Threshold */}
-                    <div className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-950/40 border border-amber-800/40 text-amber-300 text-xs font-mono font-semibold">
-                      <span className="text-amber-400 text-sm font-bold">{cond.symbol}</span>
-                      <span className="tabular-nums">{rule.threshold}</span>
-                    </div>
-
-                    {/* THEN Connector */}
-                    <div className="flex items-center gap-1 text-zinc-500 px-1">
-                      <ArrowRightIcon className="w-3.5 h-3.5 text-zinc-500" />
-                      <span className="text-xs font-bold text-zinc-500 uppercase tracking-wider">
-                        THÌ (THEN)
-                      </span>
-                    </div>
-
-                    {/* Target Actuator & Command */}
-                    <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-950/40 border border-emerald-800/40 text-emerald-300 text-xs font-medium">
-                      <BoltIcon className="w-3.5 h-3.5 text-emerald-400" />
-                      <span className="font-mono">{targetObj?.name || rule.target_device_id}</span>
-                      <span className="text-zinc-600">=</span>
-                      <span className="font-bold text-emerald-400 font-mono">{rule.action_command}</span>
-                    </div>
-                  </div>
-
-                  {/* Equipment Protection / Hysteresis Badge */}
-                  {(() => {
-                    const hyst = rule.hysteresis ?? getDefaultHysteresis(rule.metric)
-                    const cooldown = rule.cooldown_s ?? 60
-                    const unit = getSensorUnit(rule.metric)
-                    const summary = formatProtectionSummary(rule.condition_type, rule.threshold, hyst, unit)
-                    return (
-                      <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-950/50 border border-indigo-700/40 text-indigo-300 text-[11px] font-medium">
-                          <span>{summary}</span>
-                        </span>
-                        <span className="inline-flex items-center px-2 py-1 rounded-lg bg-zinc-900 border border-zinc-800 text-zinc-400 text-[11px] font-mono">
-                          Cooldown: {cooldown}s
-                        </span>
-                      </div>
-                    )
-                  })()}
-
-                  {/* Subtext info */}
-                  <div className="mt-2 flex items-center gap-3 text-xs text-zinc-500">
-                    <span>
-                      Loại: <span className="font-medium text-zinc-400">{cond.label}</span>
-                    </span>
-                    <span>•</span>
-                    <span>
-                      Độ trễ kích hoạt: <span className="font-mono text-zinc-400">&lt; 100ms (cục bộ)</span>
-                    </span>
-                  </div>
-                </div>
-
-                {/* Right Actions & Toggle */}
-                <div className="flex items-center justify-end gap-3 flex-shrink-0 pt-3 md:pt-0 border-t md:border-t-0 border-zinc-800/80">
-                  {/* Tactile Enable / Disable switch */}
-                  <div className="flex items-center gap-2">
-                    <span className="text-[11px] font-mono text-zinc-400">
-                      {rule.enabled ? 'Đang chạy' : 'Đã ngắt'}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => handleToggleRule(rule, !rule.enabled)}
-                      disabled={isViewer}
-                      aria-label="Kích hoạt/vô hiệu hóa quy tắc"
-                      className={`relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 ${
-                        rule.enabled ? 'bg-emerald-500' : 'bg-zinc-700'
-                      }`}
-                    >
-                      <span
-                        className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
-                          rule.enabled ? 'translate-x-5' : 'translate-x-0'
-                        }`}
-                      />
-                    </button>
-                  </div>
-
-                  <div className="h-4 w-px bg-zinc-800 mx-1" />
-
-                  {/* Edit button */}
-                  {!isViewer && <button
-                    onClick={() => openEdit(rule)}
-                    className="p-1.5 text-zinc-400 hover:text-zinc-200 bg-zinc-800/60 hover:bg-zinc-800 border border-zinc-750 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
-                    title="Chỉnh sửa quy tắc"
-                  >
-                    <PencilSquareIcon className="w-4 h-4" />
-                  </button>}
-
-                  {/* Delete button */}
-                  {!isViewer && <button
-                    onClick={() => setDeleteRule(rule)}
-                    className="p-1.5 text-rose-400 hover:text-rose-300 bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/20 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
-                    title="Xóa quy tắc"
-                  >
-                    <TrashIcon className="w-4 h-4" />
-                  </button>}
-                </div>
-              </div>
-            )
-          })}
-        </div>
+        <ul className={list}>{rules.map(renderRule)}</ul>
       )}
 
-      {/* Add / Edit Modal */}
       {showModal && (
-        <div className="fixed inset-0 bg-black/75 backdrop-blur-sm flex items-center justify-center z-50 p-4">
-          <div className="bg-dark-900 border border-zinc-800 rounded-2xl p-6 w-full max-w-md shadow-2xl text-zinc-100 max-h-[90vh] overflow-y-auto animate-in fade-in zoom-in-95 duration-150">
-            <div className="flex items-center justify-between pb-3 border-b border-zinc-800 mb-4">
-              <h2 className="text-base font-semibold text-zinc-100 flex items-center gap-2">
-                <AdjustmentsHorizontalIcon className="w-5 h-5 text-emerald-400" />
-                {editRule ? 'Chỉnh sửa quy tắc' : 'Tạo quy tắc mới'}
-              </h2>
-              <button
-                onClick={() => {
-                  setShowModal(false)
-                  setEditRule(null)
-                }}
-                className="text-zinc-400 hover:text-zinc-200 p-1 rounded-lg"
-              >
-                <XMarkIcon className="w-5 h-5" />
-              </button>
-            </div>
-
-            <form onSubmit={handleSubmit} className="space-y-4">
-              {/* Trigger Section */}
-              <div className="space-y-3 p-3 bg-zinc-950/60 border border-zinc-800 rounded-xl">
-                <span className="text-[11px] font-semibold text-sky-400 uppercase tracking-wider block">
-                  1. Cảm biến kích hoạt (Trigger)
-                </span>
-                <div>
-                  <label className="block text-xs font-medium text-zinc-300 mb-1">
-                    Chọn cảm biến đầu vào *
-                  </label>
+        <Modal title={editRule ? 'Sửa quy tắc' : 'Thêm quy tắc'} onClose={closeForm}>
+          <form onSubmit={handleSubmit} className="space-y-6">
+            <fieldset className="space-y-4">
+              <legend className={`${heading} mb-3`}>Khi</legend>
+              <Field label="Cảm biến">
+                <select value={formState.sensor_device_id} onChange={setField('sensor_device_id')} className={input} required>
+                  <option value="">Chọn cảm biến</option>
+                  {deviceOptions(sensorDevices, formState.sensor_device_id).map((id) => (
+                    <option key={id} value={id}>
+                      {nameOfDevice(id, devices)} ({id})
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <div className="grid sm:grid-cols-[1fr_1.7fr_1fr] gap-4">
+                <Field label="Số đo">
                   <select
-                    name="sensor_device_id"
-                    value={formState.sensor_device_id}
-                    onChange={(e) => {
-                      const nextSensor = e.target.value
-                      setFormState((prev) => ({
-                        ...prev,
-                        sensor_device_id: nextSensor,
-                      }))
-                    }}
-                    className="w-full px-3 py-2 text-xs bg-zinc-900 border border-zinc-750 rounded-lg text-zinc-100 focus:outline-none focus:border-emerald-500"
-                    required
-                  >
-                    <option value="">-- Chọn cảm biến --</option>
-                    {sensorDevices.map((d) => (
-                      <option key={d.id} value={d.device_id}>
-                        {d.name} ({d.device_id})
-                      </option>
-                    ))}
-                    {/* Fallback if sensors not loaded */}
-                    {sensorDevices.length === 0 && (
-                      <>
-                        <option value="sensor_temp_01">sensor_temp_01 (Nhiệt độ)</option>
-                        <option value="sensor_hum_01">sensor_hum_01 (Độ ẩm)</option>
-                      </>
-                    )}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-zinc-300 mb-1">
-                    Đại lượng đo (Metric) *
-                  </label>
-                  <select
-                    name="metric"
                     value={formState.metric}
                     onChange={(e) => {
                       const nextMetric = e.target.value
@@ -505,193 +291,134 @@ function Rules() {
                         hysteresis: editRule ? prev.hysteresis : String(getDefaultHysteresis(nextMetric)),
                       }))
                     }}
-                    className="w-full px-3 py-2 text-xs bg-zinc-900 border border-zinc-750 rounded-lg text-zinc-100 focus:outline-none focus:border-emerald-500"
+                    className={input}
                     required
                   >
-                    <option value="">-- Chọn đại lượng --</option>
-                    <option value="temperature">{METRICS.temperature.label}</option>
-                    <option value="humidity">{METRICS.humidity.label}</option>
+                    <option value="">Chọn số đo</option>
+                    <option value="temperature">Nhiệt độ</option>
+                    <option value="humidity">Độ ẩm</option>
                   </select>
-                </div>
-
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-medium text-zinc-300 mb-1">
-                      Điều kiện
-                    </label>
-                    <select
-                      name="condition_type"
-                      value={formState.condition_type}
-                      onChange={(e) => setFormState((prev) => ({ ...prev, condition_type: e.target.value }))}
-                      className="w-full px-3 py-2 text-xs bg-zinc-900 border border-zinc-750 rounded-lg text-zinc-100 focus:outline-none focus:border-emerald-500"
-                    >
-                      <option value="gt">Lớn hơn (&gt;)</option>
-                      <option value="lt">Nhỏ hơn (&lt;)</option>
-                      <option value="eq">Bằng (=)</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-zinc-300 mb-1">
-                      Ngưỡng giá trị (Threshold) *
-                    </label>
-                    <input
-                      name="threshold"
-                      type="number"
-                      step="0.1"
-                      placeholder="vd: 30.0"
-                      value={formState.threshold}
-                      onChange={(e) => setFormState((prev) => ({ ...prev, threshold: e.target.value }))}
-                      className="w-full px-3 py-2 text-xs bg-zinc-900 border border-zinc-750 rounded-lg text-zinc-100 font-mono tabular-nums focus:outline-none focus:border-emerald-500"
-                      required
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-medium text-zinc-300 mb-1">
-                      Độ trễ bảo vệ (Hysteresis)
-                    </label>
-                    <input
-                      name="hysteresis"
-                      type="number"
-                      min="0"
-                      step="0.1"
-                      placeholder="vd: 1.5"
-                      value={formState.hysteresis}
-                      onChange={(e) => setFormState((prev) => ({ ...prev, hysteresis: e.target.value }))}
-                      className="w-full px-3 py-2 text-xs bg-zinc-900 border border-zinc-750 rounded-lg text-zinc-100 font-mono tabular-nums focus:outline-none focus:border-emerald-500"
-                      required
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-zinc-300 mb-1">
-                      Thời gian nghỉ (Cooldown, s)
-                    </label>
-                    <input
-                      name="cooldown_s"
-                      type="number"
-                      min="0"
-                      step="1"
-                      placeholder="60"
-                      value={formState.cooldown_s}
-                      onChange={(e) => setFormState((prev) => ({ ...prev, cooldown_s: e.target.value }))}
-                      className="w-full px-3 py-2 text-xs bg-zinc-900 border border-zinc-750 rounded-lg text-zinc-100 font-mono tabular-nums focus:outline-none focus:border-emerald-500"
-                      required
-                    />
-                  </div>
-                </div>
-
-                {formState.threshold !== '' && (
-                  <p className="text-[11px] text-indigo-300 bg-indigo-950/40 border border-indigo-800/40 rounded-lg px-2.5 py-1.5">
-                    {formatProtectionSummary(
-                      formState.condition_type,
-                      formState.threshold,
-                      formState.hysteresis || getDefaultHysteresis(formState.metric),
-                      getSensorUnit(formState.metric)
-                    )}
-                  </p>
-                )}
+                </Field>
+                <Field label="Điều kiện">
+                  <select value={formState.condition_type} onChange={setField('condition_type')} className={input}>
+                    <option value="gt">Từ mức này trở lên</option>
+                    <option value="lt">Từ mức này trở xuống</option>
+                    <option value="eq">Bằng</option>
+                  </select>
+                </Field>
+                <Field label={`Mức${unit ? ` (${unit})` : ''}`}>
+                  <input
+                    type="number"
+                    step="0.1"
+                    placeholder="30"
+                    value={formState.threshold}
+                    onChange={setField('threshold')}
+                    className={input}
+                    required
+                  />
+                </Field>
               </div>
+            </fieldset>
 
-              {/* Action Section */}
-              <div className="space-y-3 p-3 bg-zinc-950/60 border border-zinc-800 rounded-xl">
-                <span className="text-[11px] font-semibold text-emerald-400 uppercase tracking-wider block">
-                  2. Hành động thực thi (Action)
-                </span>
-                <div>
-                  <label className="block text-xs font-medium text-zinc-300 mb-1">
-                    Thiết bị nhận lệnh (Rơ-le / Chấp hành) *
-                  </label>
+            <fieldset className="space-y-4">
+              <legend className={`${heading} mb-3`}>Thì</legend>
+              <div className="grid sm:grid-cols-2 gap-4">
+                <Field label="Thiết bị">
                   <select
-                    name="target_device_id"
                     value={formState.target_device_id}
-                    onChange={(e) => setFormState((prev) => ({ ...prev, target_device_id: e.target.value }))}
-                    className="w-full px-3 py-2 text-xs bg-zinc-900 border border-zinc-750 rounded-lg text-zinc-100 focus:outline-none focus:border-emerald-500"
+                    onChange={setField('target_device_id')}
+                    className={input}
                     required
                   >
-                    <option value="">-- Chọn thiết bị chấp hành --</option>
-                    {actuatorDevices.map((d) => (
-                      <option key={d.id} value={d.device_id}>
-                        {d.name} ({d.device_id})
+                    <option value="">Chọn thiết bị</option>
+                    {deviceOptions(
+                      actuatorDevices.length > 0
+                        ? actuatorDevices
+                        : ['fan_01', 'heater_01', 'dehumidifier_01', 'aux_01'].map((id) => ({ device_id: id })),
+                      formState.target_device_id
+                    ).map((id) => (
+                      <option key={id} value={id}>
+                        {nameOfDevice(id, devices)} ({id})
                       </option>
                     ))}
-                    {actuatorDevices.length === 0 && (
-                      <>
-                        <option value="fan_01">fan_01 (relay_1)</option>
-                        <option value="heater_01">heater_01 (relay_2)</option>
-                        <option value="dehumidifier_01">dehumidifier_01 (relay_3)</option>
-                        <option value="aux_01">aux_01 (relay_4)</option>
-                      </>
+                  </select>
+                </Field>
+                <Field label="Hành động">
+                  <select value={formState.action_command} onChange={setField('action_command')} className={input}>
+                    <option value="ON">Bật</option>
+                    <option value="OFF">Tắt</option>
+                    {!['ON', 'OFF'].includes(formState.action_command) && (
+                      <option value={formState.action_command}>{formState.action_command}</option>
                     )}
                   </select>
-                </div>
+                </Field>
+              </div>
+            </fieldset>
 
-                <div>
-                  <label className="block text-xs font-medium text-zinc-300 mb-1">
-                    Lệnh thực thi *
-                  </label>
+            <fieldset className="space-y-4">
+              <legend className={`${heading} mb-3`}>Tránh bật tắt liên tục</legend>
+              <div className="grid sm:grid-cols-2 gap-4">
+                <Field label={`Khoảng đệm${unit ? ` (${unit})` : ''}`}>
                   <input
-                    name="action_command"
-                    type="text"
-                    placeholder="ON, OFF hoặc SET:50"
-                    value={formState.action_command}
-                    onChange={(e) => setFormState((prev) => ({ ...prev, action_command: e.target.value }))}
-                    className="w-full px-3 py-2 text-xs bg-zinc-900 border border-zinc-750 rounded-lg text-zinc-100 font-mono focus:outline-none focus:border-emerald-500"
+                    type="number"
+                    min="0"
+                    step="0.1"
+                    value={formState.hysteresis}
+                    onChange={setField('hysteresis')}
+                    className={input}
                     required
                   />
-                </div>
-              </div>
-
-              {/* Enabled toggle */}
-              <div className="pt-1">
-                <label className="flex items-center gap-2 cursor-pointer select-none">
+                </Field>
+                <Field label="Nghỉ giữa hai lần chạy (giây)">
                   <input
-                    type="checkbox"
-                    name="enabled"
-                    checked={formState.enabled}
-                    onChange={(e) => setFormState((prev) => ({ ...prev, enabled: e.target.checked }))}
-                    className="w-4 h-4 rounded border-zinc-700 bg-zinc-950 text-emerald-500 focus:ring-emerald-500"
+                    type="number"
+                    min="0"
+                    step="1"
+                    value={formState.cooldown_s}
+                    onChange={setField('cooldown_s')}
+                    className={input}
+                    required
                   />
-                  <span className="text-xs text-zinc-300 font-medium">
-                    Kích hoạt quy tắc này ngay sau khi lưu
-                  </span>
-                </label>
+                </Field>
               </div>
+              {formState.threshold !== '' && METRICS[formState.metric] && (
+                <p className="rounded-lg bg-dark-900 px-4 py-3 text-sm text-zinc-200">
+                  Chạy khi {conditionText(formState)}
+                  {releaseText(formState) && `; ${releaseText(formState)}`}.
+                </p>
+              )}
+            </fieldset>
 
-              {/* Form Buttons */}
-              <div className="flex gap-3 pt-3 border-t border-zinc-800">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowModal(false)
-                    setEditRule(null)
-                  }}
-                  className="flex-1 px-4 py-2 bg-zinc-800 hover:bg-zinc-750 text-zinc-300 rounded-lg text-xs font-medium transition-colors border border-zinc-700"
-                >
-                  Hủy
-                </button>
-                <button
-                  type="submit"
-                  className="flex-1 px-4 py-2 bg-emerald-500 hover:bg-emerald-400 text-dark-950 rounded-lg text-xs font-semibold transition-colors shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
-                >
-                  {editRule ? 'Lưu thay đổi' : 'Tạo quy tắc'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+            <label className="flex items-center gap-2.5">
+              <input
+                type="checkbox"
+                checked={formState.enabled}
+                onChange={(e) => setFormState((prev) => ({ ...prev, enabled: e.target.checked }))}
+                className={checkbox}
+              />
+              Bật quy tắc này
+            </label>
+
+            <ModalActions>
+              <button type="button" onClick={closeForm} className={btnSecondary}>
+                Hủy
+              </button>
+              <button type="submit" className={btnPrimary}>
+                {editRule ? 'Lưu thay đổi' : 'Thêm quy tắc'}
+              </button>
+            </ModalActions>
+          </form>
+        </Modal>
       )}
 
-      {/* Delete Confirmation */}
       <ConfirmDialog
         isOpen={!!deleteRule}
-        message={`Bạn có chắc muốn xóa quy tắc tự động hóa nếu ${deleteRule?.sensor_device_id} → ${deleteRule?.action_command}?`}
+        message={deleteRule ? `Xóa quy tắc "${describe(deleteRule).action} khi ${describe(deleteRule).condition}"? Không thể hoàn tác.` : ''}
         confirmText="Xóa quy tắc"
         onConfirm={handleDelete}
         onCancel={() => setDeleteRule(null)}
       />
-    </div>
+    </Page>
   )
 }
 

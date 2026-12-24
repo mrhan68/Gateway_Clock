@@ -53,6 +53,10 @@ export const refreshSession = () => {
   return refreshPromise
 }
 
+// Left behind by old versions; the session no longer lives in localStorage.
+localStorage.removeItem('authToken')
+localStorage.removeItem('authUser')
+
 // --- Gateway selection ---
 // In this simple MVP, one gateway is active. In a multi-user app,
 // this would be stored in auth context.

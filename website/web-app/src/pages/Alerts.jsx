@@ -1,11 +1,14 @@
 import React, { useState, useEffect, useCallback } from 'react'
-import { BellAlertIcon, ArrowPathIcon, PlusIcon, TrashIcon, PencilSquareIcon } from '@heroicons/react/24/outline'
+import { PlusIcon } from '@heroicons/react/24/outline'
 import ConfirmDialog from '../components/ConfirmDialog'
 import Toast from '../components/Toast'
-import ReadOnlyBadge from '../components/ReadOnlyBadge'
+import { btnPrimary, btnSecondary, checkbox, heading, input, list, note } from '../components/styles'
+import { EditDelete, EmptyState, Field, LoadingRows, Modal, ModalActions, Page, PageHeader, Tabs } from '../components/ui'
 import useGatewayRole from '../components/useGatewayRole'
 import { getActiveGateway, devicesAPI } from '../api/client'
 import { alertsAPI, alertRulesAPI, toList } from '../api/alerts'
+import { formatPoint } from '../utils/chart'
+import { nameOfDevice } from '../utils/telemetry'
 
 const TYPE_LABELS = {
   threshold: 'Vượt ngưỡng',
@@ -13,11 +16,7 @@ const TYPE_LABELS = {
   gateway_offline: 'Gateway mất kết nối',
   login_failures: 'Đăng nhập sai nhiều lần',
 }
-const SEVERITY_STYLES = {
-  info: 'bg-sky-500/10 text-sky-300 border-sky-500/30',
-  warning: 'bg-amber-500/10 text-amber-300 border-amber-500/30',
-  critical: 'bg-rose-500/10 text-rose-300 border-rose-500/30',
-}
+const SEVERITY_STYLES = { info: 'text-zinc-400', warning: 'text-amber-400', critical: 'text-rose-400' }
 const SEVERITY_LABELS = { info: 'Thông tin', warning: 'Cảnh báo', critical: 'Nghiêm trọng' }
 const EMPTY_FORM = {
   device_id: '',
@@ -29,10 +28,8 @@ const EMPTY_FORM = {
   severity: 'warning',
   enabled: true,
 }
-const inputCls =
-  'w-full px-3 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-lg text-zinc-100 focus:outline-none focus:border-emerald-500'
 
-const fmt = (iso) => (iso ? new Date(iso).toLocaleString('vi-VN') : '—')
+const fmt = (iso) => (iso ? formatPoint(new Date(iso).getTime()) : '—')
 
 function Alerts() {
   const gatewayId = getActiveGateway()
@@ -69,7 +66,7 @@ function Alerts() {
       const dl = Array.isArray(d.data) ? d.data : d.data?.devices || []
       setDevices(dl.filter((x) => (x.device_type || x.deviceType) === 'sensor'))
     } catch (err) {
-      setNotification({ type: 'error', message: err.message || 'Không thể tải quy tắc cảnh báo' })
+      setNotification({ type: 'error', message: err.message || 'Không thể tải ngưỡng cảnh báo' })
     }
   }, [gatewayId])
 
@@ -124,10 +121,10 @@ function Alerts() {
       if (editRule) await alertRulesAPI.update(gatewayId, editRule.id, payload)
       else await alertRulesAPI.create(gatewayId, payload)
       setShowForm(false)
-      setNotification({ type: 'success', message: 'Đã lưu quy tắc cảnh báo' })
+      setNotification({ type: 'success', message: 'Đã lưu ngưỡng cảnh báo' })
       await loadRules()
     } catch (err) {
-      setNotification({ type: 'error', message: err.message || 'Không thể lưu quy tắc cảnh báo' })
+      setNotification({ type: 'error', message: err.message || 'Không thể lưu ngưỡng cảnh báo' })
     } finally {
       setSaving(false)
     }
@@ -138,249 +135,235 @@ function Alerts() {
     setDeleteRule(null)
     try {
       await alertRulesAPI.delete(gatewayId, r.id)
-      setNotification({ type: 'success', message: 'Đã xóa quy tắc cảnh báo' })
+      setNotification({ type: 'success', message: 'Đã xóa ngưỡng cảnh báo' })
       await loadRules()
     } catch (err) {
-      setNotification({ type: 'error', message: err.message || 'Không thể xóa quy tắc' })
+      setNotification({ type: 'error', message: err.message || 'Không thể xóa ngưỡng cảnh báo' })
     }
   }
 
   const setField = (k) => (e) => setForm({ ...form, [k]: e.target.type === 'checkbox' ? e.target.checked : e.target.value })
 
+  const describeAlert = (a) => {
+    // `devices` are those of the selected gateway; another gateway may use the same id for another sensor
+    const name = a.device_id ? nameOfDevice(a.device_id, a.gateway_id === gatewayId ? devices : []) : ''
+    // Known messages only repeat the type in English; the others carry details worth showing
+    const message =
+      a.type === 'threshold' && a.message
+        ? a.message.replace(a.device_id, '').replace('temperature', 'nhiệt độ').replace('humidity', 'độ ẩm').replace(/(\d)\.(\d)/g, '$1,$2').trim()
+        : TYPE_LABELS[a.type] && a.type !== 'login_failures'
+          ? ''
+          : a.message
+    return [name, message, a.gateway_id && `gateway ${a.gateway_id}`]
+      .filter(Boolean)
+      .join(' · ')
+  }
+
+  const describeRule = (r) => {
+    const unit = r.metric === 'humidity' ? '%' : '°C'
+    const metric = r.metric === 'humidity' ? 'độ ẩm' : 'nhiệt độ'
+    const compare = r.condition === 'lt' ? 'dưới' : 'trên'
+    return `${nameOfDevice(r.device_id, devices)}: ${metric} ${compare} ${Number(r.threshold).toLocaleString('vi-VN')} ${unit}`
+  }
+
   return (
-    <div className="space-y-6 max-w-5xl">
+    <Page>
       {notification && (
         <Toast message={notification.message} type={notification.type} onClose={() => setNotification(null)} />
       )}
 
-      <div className="flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
-          <BellAlertIcon className="w-6 h-6 text-amber-400" />
-          <h1 className="text-xl font-bold tracking-tight text-zinc-100">Cảnh báo</h1>
-          {isViewer && <ReadOnlyBadge />}
-        </div>
-        <button
-          onClick={() => {
-            loadAlerts()
-            loadRules()
-          }}
-          className="p-2 rounded-lg bg-dark-900 border border-zinc-800 text-zinc-400 hover:text-zinc-200"
-          title="Tải lại"
-        >
-          <ArrowPathIcon className={`w-4 h-4 ${loading ? 'animate-spin text-emerald-400' : ''}`} />
-        </button>
+      <PageHeader
+        title="Cảnh báo"
+        summary="Gồm mọi gateway trong tài khoản của bạn."
+        readOnly={isViewer}
+        onRefresh={() => {
+          loadAlerts()
+          loadRules()
+        }}
+        refreshing={loading}
+      />
+
+      <div className="mb-4">
+        <Tabs
+          label="Trạng thái cảnh báo"
+          value={status}
+          onChange={setStatus}
+          options={[
+            { id: 'open', label: 'Đang mở' },
+            { id: 'closed', label: 'Đã đóng' },
+            { id: 'all', label: 'Tất cả' },
+          ]}
+        />
       </div>
 
-      <div className="flex gap-2">
-        {[
-          ['open', 'Đang mở'],
-          ['closed', 'Đã đóng'],
-          ['all', 'Tất cả'],
-        ].map(([id, label]) => (
-          <button
-            key={id}
-            onClick={() => setStatus(id)}
-            className={`px-3 py-1.5 text-xs rounded-lg border ${
-              status === id
-                ? 'bg-zinc-800 text-emerald-400 border-zinc-700'
-                : 'text-zinc-400 border-zinc-800 hover:bg-zinc-800/50'
-            }`}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
-
-      <div className="bg-dark-900 border border-zinc-800 rounded-xl overflow-x-auto">
-        {alerts.length === 0 ? (
-          <p className="p-8 text-center text-xs text-zinc-400">
-            {loading ? 'Đang tải…' : 'Không có cảnh báo nào.'}
-          </p>
-        ) : (
-          <table className="w-full text-xs">
-            <thead>
-              <tr className="text-left text-zinc-500 border-b border-zinc-800">
-                <th className="p-3">Loại</th>
-                <th className="p-3">Mức độ</th>
-                <th className="p-3">Trạng thái</th>
-                <th className="p-3">Gateway / Cảm biến</th>
-                <th className="p-3">Giá trị</th>
-                <th className="p-3">Mở lúc</th>
-                <th className="p-3">Đóng lúc</th>
-              </tr>
-            </thead>
-            <tbody>
-              {alerts.map((a) => (
-                <tr key={a.id} className="border-b border-zinc-800/60 text-zinc-300 align-top">
-                  <td className="p-3">
-                    <div className="font-medium text-zinc-200">{TYPE_LABELS[a.type] || a.type}</div>
-                    {a.message && <div className="text-[11px] text-zinc-500 mt-0.5">{a.message}</div>}
-                  </td>
-                  <td className="p-3">
-                    <span className={`px-2 py-0.5 rounded-full border text-[10px] ${SEVERITY_STYLES[a.severity] || ''}`}>
-                      {SEVERITY_LABELS[a.severity] || a.severity}
-                    </span>
-                  </td>
-                  <td className="p-3">{a.status === 'open' ? 'Đang mở' : 'Đã đóng'}</td>
-                  <td className="p-3 font-mono">
-                    {a.gateway_id || '—'}
-                    {a.device_id ? ` / ${a.device_id}` : ''}
-                  </td>
-                  <td className="p-3 font-mono">{a.value ?? '—'}</td>
-                  <td className="p-3 tabular-nums">{fmt(a.opened_at)}</td>
-                  <td className="p-3 tabular-nums">{fmt(a.closed_at)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-      </div>
+      {loading && alerts.length === 0 ? (
+        <LoadingRows count={2} />
+      ) : alerts.length === 0 ? (
+        <EmptyState title={status === 'open' ? 'Không có cảnh báo nào đang mở' : 'Không có cảnh báo'}>
+          Cảnh báo tự mở khi cảm biến hoặc gateway mất kết nối, hoặc khi số đo vượt ngưỡng bạn đặt bên dưới.
+        </EmptyState>
+      ) : (
+        <ul className={list}>
+          {alerts.map((a) => (
+            <li
+              key={a.id}
+              className="grid grid-cols-[minmax(0,1fr)_auto] md:grid-cols-[minmax(0,1fr)_16rem_7rem] items-baseline gap-x-6 gap-y-1 py-3.5"
+            >
+              <div className="min-w-0">
+                <h2 className="font-medium text-zinc-100">{TYPE_LABELS[a.type] || a.type}</h2>
+                <p className={note}>{describeAlert(a)}</p>
+              </div>
+              <p className="row-start-2 md:row-start-auto text-sm text-zinc-400">
+                {a.status === 'open' ? `Mở từ ${fmt(a.opened_at)}` : `${fmt(a.opened_at)} đến ${fmt(a.closed_at)}`}
+              </p>
+              <span className={`text-sm font-medium text-right ${SEVERITY_STYLES[a.severity] || 'text-zinc-400'}`}>
+                {SEVERITY_LABELS[a.severity] || a.severity}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
 
       {gatewayId && (
-        <div className="bg-dark-900 border border-zinc-800 rounded-xl p-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-zinc-100">Quy tắc cảnh báo của Gateway {gatewayId}</h2>
+        <section className="mt-12">
+          <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+            <h2 className={heading}>Ngưỡng cảnh báo của gateway này</h2>
             {isOwner && (
-              <button
-                onClick={openAdd}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-500 hover:bg-emerald-400 text-dark-950 text-xs font-semibold rounded-lg"
-              >
-                <PlusIcon className="w-4 h-4" />
-                Thêm quy tắc
+              <button type="button" onClick={openAdd} className={btnPrimary}>
+                <PlusIcon className="w-5 h-5" />
+                Thêm ngưỡng
               </button>
             )}
           </div>
-          {isViewer && (
-            <p className="text-xs text-zinc-500">Chỉ chủ sở hữu Gateway mới được thay đổi quy tắc cảnh báo.</p>
-          )}
+          {isViewer && <p className={`${note} mb-3`}>Chỉ chủ sở hữu gateway được thay đổi ngưỡng cảnh báo.</p>}
           {rules.length === 0 ? (
-            <p className="text-xs text-zinc-400">Chưa có quy tắc cảnh báo.</p>
+            <p className="border-t border-zinc-800 py-4 text-zinc-400">
+              Chưa đặt ngưỡng nào. Thêm ngưỡng để được báo khi nhiệt độ hoặc độ ẩm quá cao hay quá thấp.
+            </p>
           ) : (
-            <ul className="space-y-2">
+            <ul className={list}>
               {rules.map((r) => (
-                <li
-                  key={r.id}
-                  className="flex items-center justify-between gap-3 p-3 bg-zinc-950 border border-zinc-800 rounded-lg text-xs text-zinc-300"
-                >
-                  <div>
-                    <span className="font-mono text-zinc-200">{r.device_id}</span>{' '}
-                    {r.metric === 'humidity' ? 'độ ẩm' : 'nhiệt độ'} {r.condition === 'lt' ? '<' : '>'} {r.threshold}
-                    <span className="text-zinc-500">
-                      {' '}
-                      · trễ {r.hysteresis} · đóng sau {r.close_delay_s}s ·{' '}
-                      {SEVERITY_LABELS[r.severity] || r.severity} · {r.enabled === false ? 'tắt' : 'bật'}
-                    </span>
+                <li key={r.id} className="flex items-center justify-between gap-4 py-3.5">
+                  <div className="min-w-0">
+                    <h3 className={`font-medium ${r.enabled === false ? 'text-zinc-400' : 'text-zinc-100'}`}>
+                      {describeRule(r)}
+                    </h3>
+                    <p className={note}>
+                      {[
+                        r.enabled === false && 'Đang tắt',
+                        `mức ${(SEVERITY_LABELS[r.severity] || r.severity).toLowerCase()}`,
+                        `khoảng đệm ${Number(r.hysteresis).toLocaleString('vi-VN')}`,
+                        `tự đóng sau ${r.close_delay_s} giây`,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </p>
                   </div>
                   {isOwner && (
-                    <div className="flex gap-2">
-                      <button onClick={() => openEdit(r)} className="p-1.5 text-zinc-400 hover:text-zinc-200" aria-label="Sửa">
-                        <PencilSquareIcon className="w-4 h-4" />
-                      </button>
-                      <button onClick={() => setDeleteRule(r)} className="p-1.5 text-rose-400 hover:text-rose-300" aria-label="Xóa">
-                        <TrashIcon className="w-4 h-4" />
-                      </button>
-                    </div>
+                    <EditDelete name={describeRule(r)} onEdit={() => openEdit(r)} onDelete={() => setDeleteRule(r)} />
                   )}
                 </li>
               ))}
             </ul>
           )}
-        </div>
+        </section>
       )}
 
       {showForm && (
-        <div className="fixed inset-0 bg-black/70 backdrop-blur-sm flex items-center justify-center z-50 p-4">
-          <form
-            onSubmit={handleSubmit}
-            className="bg-dark-900 border border-zinc-800 rounded-xl p-6 w-full max-w-md space-y-3 text-zinc-100"
-          >
-            <h2 className="text-base font-semibold">{editRule ? 'Sửa quy tắc cảnh báo' : 'Thêm quy tắc cảnh báo'}</h2>
-            <label className="block text-xs text-zinc-300">
-              Cảm biến
+        <Modal title={editRule ? 'Sửa ngưỡng cảnh báo' : 'Thêm ngưỡng cảnh báo'} onClose={() => setShowForm(false)}>
+          <form onSubmit={handleSubmit} className="space-y-4">
+            <Field label="Mã cảm biến" hint="Chọn trong danh sách gợi ý hoặc tự nhập.">
               <input
-                className={inputCls}
+                className={input}
                 list="alert-sensors"
                 value={form.device_id}
                 onChange={setField('device_id')}
                 maxLength={32}
                 required
               />
-              <datalist id="alert-sensors">
-                {devices.map((d) => (
-                  <option key={d.id ?? (d.device_id || d.deviceId)} value={d.device_id || d.deviceId}>
-                    {d.name}
-                  </option>
-                ))}
-              </datalist>
-            </label>
-            <div className="grid grid-cols-2 gap-3">
-              <label className="block text-xs text-zinc-300">
-                Đại lượng
-                <select className={inputCls} value={form.metric} onChange={setField('metric')}>
+            </Field>
+            <datalist id="alert-sensors">
+              {devices.map((d) => (
+                <option key={d.id ?? (d.device_id || d.deviceId)} value={d.device_id || d.deviceId}>
+                  {d.name}
+                </option>
+              ))}
+            </datalist>
+            <div className="grid sm:grid-cols-3 gap-4">
+              <Field label="Số đo">
+                <select className={input} value={form.metric} onChange={setField('metric')}>
                   <option value="temperature">Nhiệt độ</option>
                   <option value="humidity">Độ ẩm</option>
                 </select>
-              </label>
-              <label className="block text-xs text-zinc-300">
-                Điều kiện
-                <select className={inputCls} value={form.condition} onChange={setField('condition')}>
-                  <option value="gt">Lớn hơn</option>
-                  <option value="lt">Nhỏ hơn</option>
+              </Field>
+              <Field label="Báo khi">
+                <select className={input} value={form.condition} onChange={setField('condition')}>
+                  <option value="gt">Cao hơn</option>
+                  <option value="lt">Thấp hơn</option>
                 </select>
-              </label>
-              <label className="block text-xs text-zinc-300">
-                Ngưỡng
-                <input className={inputCls} type="number" step="any" value={form.threshold} onChange={setField('threshold')} required />
-              </label>
-              <label className="block text-xs text-zinc-300">
-                Độ trễ (hysteresis)
-                <input className={inputCls} type="number" step="any" min="0" value={form.hysteresis} onChange={setField('hysteresis')} />
-              </label>
-              <label className="block text-xs text-zinc-300">
-                Đóng sau (giây)
-                <input className={inputCls} type="number" min="0" max="86400" value={form.close_delay_s} onChange={setField('close_delay_s')} />
-              </label>
-              <label className="block text-xs text-zinc-300">
-                Mức độ
-                <select className={inputCls} value={form.severity} onChange={setField('severity')}>
+              </Field>
+              <Field label={`Ngưỡng (${form.metric === 'humidity' ? '%' : '°C'})`}>
+                <input
+                  className={input}
+                  type="number"
+                  step="any"
+                  value={form.threshold}
+                  onChange={setField('threshold')}
+                  required
+                />
+              </Field>
+              <Field label="Khoảng đệm">
+                <input
+                  className={input}
+                  type="number"
+                  step="any"
+                  min="0"
+                  value={form.hysteresis}
+                  onChange={setField('hysteresis')}
+                />
+              </Field>
+              <Field label="Đóng sau (giây)">
+                <input
+                  className={input}
+                  type="number"
+                  min="0"
+                  max="86400"
+                  value={form.close_delay_s}
+                  onChange={setField('close_delay_s')}
+                />
+              </Field>
+              <Field label="Mức độ">
+                <select className={input} value={form.severity} onChange={setField('severity')}>
                   <option value="info">Thông tin</option>
                   <option value="warning">Cảnh báo</option>
                   <option value="critical">Nghiêm trọng</option>
                 </select>
-              </label>
+              </Field>
             </div>
-            <label className="flex items-center gap-2 text-xs text-zinc-300">
-              <input type="checkbox" checked={form.enabled} onChange={setField('enabled')} className="accent-emerald-500" />
-              Bật quy tắc
+            <label className="flex items-center gap-2.5">
+              <input type="checkbox" checked={form.enabled} onChange={setField('enabled')} className={checkbox} />
+              Bật ngưỡng này
             </label>
-            <div className="flex gap-2.5 pt-2">
-              <button
-                type="button"
-                onClick={() => setShowForm(false)}
-                className="flex-1 px-4 py-2 bg-zinc-800 text-zinc-300 rounded-lg text-xs border border-zinc-700"
-              >
-                Hủy bỏ
+            <ModalActions>
+              <button type="button" onClick={() => setShowForm(false)} className={btnSecondary}>
+                Hủy
               </button>
-              <button
-                type="submit"
-                disabled={saving}
-                className="flex-1 px-4 py-2 bg-emerald-500 text-dark-950 rounded-lg text-xs font-semibold disabled:opacity-50"
-              >
-                {saving ? 'Đang lưu…' : 'Lưu'}
+              <button type="submit" disabled={saving} className={btnPrimary}>
+                {saving ? 'Đang lưu…' : editRule ? 'Lưu thay đổi' : 'Thêm ngưỡng'}
               </button>
-            </div>
+            </ModalActions>
           </form>
-        </div>
+        </Modal>
       )}
 
       <ConfirmDialog
         isOpen={Boolean(deleteRule)}
-        message="Xóa quy tắc cảnh báo này?"
-        confirmText="Xóa"
+        message={deleteRule ? `Xóa ngưỡng "${describeRule(deleteRule)}"? Không thể hoàn tác.` : ''}
+        confirmText="Xóa ngưỡng"
         onConfirm={handleDelete}
         onCancel={() => setDeleteRule(null)}
       />
-    </div>
+    </Page>
   )
 }
 

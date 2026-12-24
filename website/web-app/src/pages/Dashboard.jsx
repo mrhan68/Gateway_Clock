@@ -1,20 +1,16 @@
 import React, { useState, useEffect, useRef } from 'react'
 import { Link } from 'react-router-dom'
-import {
-  ArrowPathIcon,
-  BoltIcon,
-  ClockIcon,
-  CpuChipIcon,
-  SignalIcon,
-  BellAlertIcon,
-  FireIcon,
-  InformationCircleIcon,
-} from '@heroicons/react/24/outline'
-import StatusBadge from '../components/StatusBadge'
+import { ArrowPathIcon } from '@heroicons/react/24/outline'
 import useGatewayRole from '../components/useGatewayRole'
 import ReadOnlyBadge from '../components/ReadOnlyBadge'
-import TelemetryChart from '../components/TelemetryChart'
-import { latestSensor, normalizeTelemetry, withoutRelayAliases } from '../utils/telemetry'
+import RelayTimeline, { LANE_COLUMNS } from '../components/RelayTimeline'
+import TimePlot from '../components/TimePlot'
+import { link as linkStyle } from '../components/styles'
+import { NoGateway } from '../components/ui'
+import { formatPoint } from '../utils/chart'
+import { describeEvent, formatRunDay, upcomingRuns } from '../utils/dashboard'
+import { plannedRuns, relayHistory } from '../utils/relayTimeline'
+import { latestSensor, nameOfDevice, normalizeTelemetry, relayOf, withoutRelayAliases } from '../utils/telemetry'
 import {
   getActiveGateway,
   gatewaysAPI,
@@ -24,24 +20,60 @@ import {
   telemetryAPI,
 } from '../api/client'
 
-// 4 Hardware Relay Channels on ESP32-S3 (GPIO 15..18)
-const DEFAULT_RELAYS = [
-  { id: 'relay_1', target: 'fan_01', name: 'Quạt Thông Gió', gpio: 'GPIO 15', icon: BoltIcon },
-  { id: 'relay_2', target: 'heater_01', name: 'Sưởi Nhiệt', gpio: 'GPIO 16', icon: FireIcon },
-  { id: 'relay_3', target: 'dehumidifier_01', name: 'Máy Hút Ẩm', gpio: 'GPIO 17', icon: ArrowPathIcon },
-  { id: 'relay_4', target: 'aux_01', name: 'Còi Báo Động (Aux)', gpio: 'GPIO 18', icon: BellAlertIcon },
+// The 4 hardware relay channels of the gateway
+const RELAYS = [
+  { id: 'relay_1', target: 'fan_01' },
+  { id: 'relay_2', target: 'heater_01' },
+  { id: 'relay_3', target: 'dehumidifier_01' },
+  { id: 'relay_4', target: 'aux_01' },
 ]
 
-const RELAY_ALIAS_MAP = {
-  ...Object.fromEntries(DEFAULT_RELAYS.flatMap((r) => [[r.id, r.id], [r.target, r.id]])),
-  light_01: 'relay_4',
+const RANGES = [
+  { id: 'recent', label: 'Gần đây', bucket: '' },
+  { id: 'today', label: 'Hôm nay', bucket: '1h', days: 0 },
+  { id: 'week', label: '7 ngày', bucket: '1h', days: 7 },
+  { id: 'month', label: '30 ngày', bucket: '1d', days: 30 },
+]
+
+const METRICS = [
+  { id: 'temp', label: 'Nhiệt độ', unit: '°C', color: 'var(--temp)' },
+  { id: 'hum', label: 'Độ ẩm', unit: '%', color: 'var(--hum)' },
+]
+
+const EVENT_LEVELS = {
+  warning: { className: 'text-amber-400', label: 'Cảnh báo' },
+  error: { className: 'text-rose-400', label: 'Lỗi' },
 }
 
-const TELEMETRY_BUCKETS = [
-  { value: '', label: 'Chi tiết' },
-  { value: '1h', label: '1 giờ' },
-  { value: '1d', label: '1 ngày' },
-]
+const MAX_EVENTS = 200 // the most the API returns in one request
+const ONLINE_WINDOW_MS = 300_000
+
+const telemetryRows = (payload) =>
+  Array.isArray(payload) ? payload : payload?.buckets || payload?.items || payload?.data || []
+
+/** Local midnight `offset` days from today. */
+const midnight = (offset = 0) => {
+  const d = new Date()
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + offset).getTime()
+}
+
+const toPoints = (series) => series.map((p) => ({ t: new Date(p.recorded_at).getTime(), value: p.value }))
+
+const commandOf = (schedule) => String(schedule.action_command || '').toUpperCase()
+
+function ListSection({ title, link, linkText, children }) {
+  return (
+    <section className="min-w-0">
+      <div className="flex items-baseline justify-between gap-4 pb-2.5">
+        <h2 className="text-[17px] font-semibold text-zinc-100">{title}</h2>
+        <Link to={link} className={linkStyle}>
+          {linkText}
+        </Link>
+      </div>
+      {children}
+    </section>
+  )
+}
 
 function Dashboard() {
   const gatewayId = getActiveGateway()
@@ -49,30 +81,28 @@ function Dashboard() {
   const [gateway, setGateway] = useState(null)
   const [devices, setDevices] = useState([])
   const [events, setEvents] = useState([])
+  const [todayEvents, setTodayEvents] = useState(null) // null until loaded
   const [schedules, setSchedules] = useState([])
-  const [telemetryData, setTelemetryData] = useState([])
-  const [liveSensor, setLiveSensor] = useState(null) // the sensor telemetryData belongs to
+  const [chart, setChart] = useState(null) // { range, rows }
+  const [liveRows, setLiveRows] = useState([]) // newest single readings, never averages
+  const [liveSensor, setLiveSensor] = useState(null)
   const liveSensorId = useRef(null)
-  const [bucket, setBucket] = useState('')
+  const [range, setRange] = useState('today')
+  const [metricId, setMetricId] = useState('temp')
+  const [loadError, setLoadError] = useState(false)
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
-  const [lastRefreshed, setLastRefreshed] = useState(new Date())
+  const [lastRefreshed, setLastRefreshed] = useState(null)
+  const lastRequest = useRef(0)
 
-  // Real-time ticking clock
-  const [currentTime, setCurrentTime] = useState(new Date())
-
-  // Relay states & pending toggles
-  const [relayStates, setRelayStates] = useState({
-    relay_1: false,
-    relay_2: false,
-    relay_3: false,
-    relay_4: false,
-  })
+  const [relayStates, setRelayStates] = useState({}) // a missing key means the state is unknown
   const [relayPending, setRelayPending] = useState({})
-  const [actionMessage, setActionMessage] = useState('')
+  const [actionMessage, setActionMessage] = useState(null) // { text, isError }
 
+  // Re-render once a minute for the clock and the "now" line
+  const [, setMinute] = useState(0)
   useEffect(() => {
-    const timer = setInterval(() => setCurrentTime(new Date()), 1000)
+    const timer = setInterval(() => setMinute(Math.floor(Date.now() / 60000)), 1000)
     return () => clearInterval(timer)
   }, [])
 
@@ -82,511 +112,416 @@ function Dashboard() {
       const interval = setInterval(loadData, 20000)
       return () => clearInterval(interval)
     }
-  }, [gatewayId, bucket])
+  }, [gatewayId, range])
 
   const loadData = async () => {
     if (!gatewayId) return
+    const request = ++lastRequest.current
+    const isOutdated = () => request !== lastRequest.current
     setRefreshing(true)
     try {
-      const [gwRes, devRes, eventRes, schedRes] = await Promise.all([
-        gatewaysAPI.get(gatewayId).catch(() => ({ data: null })),
-        devicesAPI.list(gatewayId).catch(() => ({ data: [] })),
-        eventsAPI.list(gatewayId, { limit: 8 }).catch(() => ({ data: [] })),
-        schedulesAPI.list(gatewayId).catch(() => ({ data: [] })),
+      const today = new Date(midnight()).toISOString()
+      const [gwRes, devRes, eventRes, todayRes, schedRes] = await Promise.all([
+        gatewaysAPI.get(gatewayId).catch(() => null),
+        devicesAPI.list(gatewayId).catch(() => null),
+        eventsAPI.list(gatewayId, { limit: 6 }).catch(() => null),
+        eventsAPI.list(gatewayId, { from: today, limit: MAX_EVENTS }).catch(() => null),
+        schedulesAPI.list(gatewayId).catch(() => null),
       ])
+      if (isOutdated()) return
 
+      // A failed request keeps what is on screen; showing zeros would look like real data
+      const failed = !gwRes || !devRes || !eventRes || !todayRes || !schedRes
+      setLoadError(failed)
+      if (gwRes) setGateway(gwRes.data)
+      if (eventRes) setEvents(eventRes.data || [])
+      if (todayRes) setTodayEvents(todayRes.data || [])
+      if (schedRes) setSchedules(schedRes.data || [])
+      if (!failed) setLastRefreshed(Date.now())
+      if (!devRes) return
       const devList = devRes.data || []
-      setGateway(gwRes.data)
       setDevices(withoutRelayAliases(devList))
-      setEvents(eventRes.data || [])
-      setSchedules(schedRes.data || [])
-      setLastRefreshed(new Date())
 
       // Resolve relay states from physical IDs (relay_1..4) and aliases via latest last_seen
       const latestByRelay = {}
       devList.forEach((d) => {
-        const relayId = RELAY_ALIAS_MAP[d.device_id]
+        const relayId = relayOf(d.device_id)
         if (!relayId || d.last_value === null || d.last_value === undefined) return
-        const parsedTs = d.last_seen ? new Date(d.last_seen).getTime() : 0
-        const ts = Number.isNaN(parsedTs) ? 0 : parsedTs
+        const ts = (d.last_seen && new Date(d.last_seen).getTime()) || 0
         const prev = latestByRelay[relayId]
-        if (!prev || ts >= prev.ts) {
-          latestByRelay[relayId] = { ts, value: Number(d.last_value) === 1 }
-        }
+        if (!prev || ts >= prev.ts) latestByRelay[relayId] = { ts, value: Number(d.last_value) === 1 }
       })
-      setRelayStates((prev) => {
-        const next = { ...prev }
-        Object.entries(latestByRelay).forEach(([relayId, entry]) => {
-          next[relayId] = entry.value
-        })
-        return next
-      })
+      setRelayStates((prev) => ({
+        ...prev,
+        ...Object.fromEntries(Object.entries(latestByRelay).map(([id, entry]) => [id, entry.value])),
+      }))
 
       // Chart the sensor that is actually reporting, not just the first one in the list
-      const sensorDevice = latestSensor(devList, liveSensorId.current)
-      liveSensorId.current = sensorDevice?.device_id ?? null
-      if (!sensorDevice) {
-        setTelemetryData([])
-        setLiveSensor(null)
+      const sensor = latestSensor(devList, liveSensorId.current)
+      liveSensorId.current = sensor?.device_id ?? null
+      setLiveSensor(sensor)
+      if (!sensor) {
+        setChart({ range, rows: [] })
+        setLiveRows([])
+        return
       }
-      if (sensorDevice) {
-        try {
-          const telemRes = await telemetryAPI.list(
-            gatewayId,
-            sensorDevice.device_id,
-            bucket ? { limit: 30, bucket } : { limit: 30 }
-          )
-          const payload = telemRes.data
-          const rows = Array.isArray(payload)
-            ? payload
-            : payload?.buckets || payload?.items || payload?.data || []
-          setTelemetryData(rows)
-        } catch {
-          setTelemetryData([])
-        }
-        setLiveSensor(sensorDevice)
-      }
+      const { bucket, days } = RANGES.find((r) => r.id === range)
+      const list = (params) => telemetryAPI.list(gatewayId, sensor.device_id, params)
+      const [chartRes, liveRes] = await Promise.all([
+        list(bucket ? { bucket, from: new Date(midnight(-days)).toISOString() } : { limit: 30 }),
+        bucket ? list({ limit: 10 }) : null,
+      ])
+      if (isOutdated()) return
+      const rows = telemetryRows(chartRes.data)
+      setChart({ range, rows })
+      setLiveRows(liveRes ? telemetryRows(liveRes.data) : rows)
     } catch (err) {
       console.error('Failed to load dashboard data:', err)
+      if (!isOutdated()) setLoadError(true)
     } finally {
-      setLoading(false)
-      setRefreshing(false)
+      if (!isOutdated()) {
+        setLoading(false)
+        setRefreshing(false)
+      }
     }
   }
 
-  // Handle tactile relay switch with optimistic UI
-  const handleToggleRelay = async (relayId, target) => {
-    const currentState = relayStates[relayId] || false
-    const nextState = !currentState
-    const command = nextState ? 'ON' : 'OFF'
+  // The switch and its timeline change at once and go back if the command fails
+  const handleToggleRelay = async (relay) => {
+    const previous = relayStates[relay.id]
+    const next = !previous
+    const verb = next ? 'bật' : 'tắt'
+    const name = nameOfDevice(relay.id, devices).toLowerCase()
+    const change = {
+      id: `local-${Date.now()}`,
+      event_type: 'relay_state_changed',
+      device_id: relay.id,
+      occurred_at: new Date().toISOString(),
+      payload: { state: next ? 'ON' : 'OFF', reason: 'MANUAL_CMD' },
+    }
 
-    // Optimistic UI state
-    setRelayStates((prev) => ({ ...prev, [relayId]: nextState }))
-    setRelayPending((prev) => ({ ...prev, [relayId]: true }))
-    setActionMessage(`Đang gửi lệnh ${command} tới ${target}…`)
-
+    setRelayStates((prev) => ({ ...prev, [relay.id]: next }))
+    setTodayEvents((prev) => prev && [change, ...prev])
+    setRelayPending((prev) => ({ ...prev, [relay.id]: true }))
+    setActionMessage(null)
     try {
-      await devicesAPI.sendCommand(gatewayId, target, command)
-      setActionMessage(`Lệnh ${command} gửi thành công tới ${target}`)
-      setTimeout(() => setActionMessage(''), 3500)
+      await devicesAPI.sendCommand(gatewayId, relay.target, next ? 'ON' : 'OFF')
+      setActionMessage({ text: `Đã gửi lệnh ${verb} ${name}` })
+      setTimeout(() => setActionMessage(null), 3500)
     } catch (err) {
-      // Revert state on failure
-      setRelayStates((prev) => ({ ...prev, [relayId]: currentState }))
-      setActionMessage(`Lỗi gửi lệnh: ${err.message || 'Không thể điều khiển'}`)
-      setTimeout(() => setActionMessage(''), 4000)
+      setRelayStates((prev) => ({ ...prev, [relay.id]: previous }))
+      setTodayEvents((prev) => prev && prev.filter((e) => e.id !== change.id))
+      setActionMessage({ text: `Không ${verb} được ${name}: ${err.message || 'không rõ lý do'}`, isError: true })
+      setTimeout(() => setActionMessage(null), 6000)
     } finally {
-      setRelayPending((prev) => ({ ...prev, [relayId]: false }))
+      setRelayPending((prev) => ({ ...prev, [relay.id]: false }))
     }
   }
 
-  const onlineCount = devices.filter((d) => d.status === 'online').length
-  const offlineCount = devices.filter((d) => d.status === 'offline').length
-  const activeSchedulesCount = schedules.filter((s) => s.enabled).length
+  if (!gatewayId) return <NoGateway />
 
-  const { temp: tempTelemetry, hum: humTelemetry } = normalizeTelemetry(telemetryData)
-
-  // "Live" tiles show nothing rather than the last value of a sensor that went silent
-  const isLive = liveSensor?.status === 'online'
-  const liveCaption = !liveSensor
-    ? 'Chưa có cảm biến'
-    : isLive
-      ? liveSensor.name
-      : `${liveSensor.name} · mất kết nối`
-  const latestTemp = isLive && tempTelemetry.length > 0 ? tempTelemetry[tempTelemetry.length - 1].value : null
-  const latestHum = isLive && humTelemetry.length > 0 ? humTelemetry[humTelemetry.length - 1].value : null
-  const upcomingSchedules = schedules.slice(0, 4)
-
-  if (!gatewayId) {
-    return (
-      <div className="max-w-md mx-auto text-center py-20">
-        <div className="w-12 h-12 rounded-xl bg-zinc-900 border border-zinc-800 text-zinc-400 flex items-center justify-center mx-auto mb-4">
-          <InformationCircleIcon className="w-6 h-6" />
-        </div>
-        <h2 className="text-base font-semibold text-zinc-100">Chưa chọn Gateway</h2>
-        <p className="text-xs text-zinc-400 mt-1.5">
-          Vui lòng chọn hoặc ghép nối Gateway qua menu bên trái để bắt đầu giám sát.
-        </p>
-      </div>
-    )
-  }
-
-  // Shimmer skeleton when loading initially
   if (loading && !gateway) {
     return (
-      <div className="space-y-6 animate-pulse">
-        <div className="h-28 bg-dark-900 border border-zinc-800 rounded-xl" />
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-          {[...Array(4)].map((_, i) => (
-            <div key={i} className="h-24 bg-dark-900 border border-zinc-800 rounded-xl" />
-          ))}
-        </div>
-        <div className="h-64 bg-dark-900 border border-zinc-800 rounded-xl" />
+      <div className="max-w-6xl mx-auto animate-pulse" role="status" aria-label="Đang tải">
+        <div className="h-7 w-48 bg-dark-900 rounded" />
+        <div className="h-4 w-72 bg-dark-900 rounded mt-3" />
+        <div className="h-64 bg-dark-900 rounded mt-10" />
+        <div className="h-64 bg-dark-900 rounded mt-6" />
       </div>
     )
+  }
+
+  const now = Date.now()
+  const dayStart = midnight()
+  const dayEnd = midnight(1)
+
+  const lastSeen = gateway?.lastSeen || gateway?.last_seen
+  const lastSeenAt = lastSeen ? new Date(lastSeen).getTime() : null
+  const isOnline = gateway?.status === 'online' && (!lastSeenAt || now - lastSeenAt <= ONLINE_WINDOW_MS)
+  const firmware = gateway?.firmware_version || gateway?.firmwareVersion
+  const onlineCount = devices.filter((d) => d.status === 'online').length
+
+  // Big readings show nothing rather than the last value of a sensor that went silent
+  const isLive = liveSensor?.status === 'online'
+  const live = normalizeTelemetry(liveRows)
+  const metric = METRICS.find((m) => m.id === metricId)
+  const { bucket, days } = RANGES.find((r) => r.id === range)
+
+  // Rows of the previous range must not be drawn on the axis of the new one
+  const chartReady = chart?.range === range
+  const points = chartReady ? toPoints(normalizeTelemetry(chart.rows)[metricId]) : []
+  if (range === 'today') {
+    // An hourly average is drawn at the start of its hour; end the line at the newest reading
+    const newest = toPoints(live[metricId]).pop()
+    if (newest && newest.t >= dayStart && newest.t > (points[points.length - 1]?.t ?? 0)) points.push(newest)
+  }
+  const domain =
+    range === 'today'
+      ? [dayStart, dayEnd]
+      : bucket && points.length > 0
+        ? [Math.min(midnight(-days), points[0].t), Math.max(now, points[points.length - 1].t)]
+        : undefined
+
+  const deviceName = (id) => nameOfDevice(id, devices)
+
+  const runs = upcomingRuns(schedules, new Date(now), schedules.length)
+
+  // With a full page of events, anything older than the last one is unknown
+  const historyFrom =
+    todayEvents?.length >= MAX_EVENTS
+      ? Math.min(...todayEvents.map((e) => new Date(e.occurred_at).getTime()))
+      : dayStart
+  // Nothing is known about an offline gateway after it was last heard
+  const historyTo = isOnline || !lastSeenAt ? now : lastSeenAt
+  const lanes = RELAYS.map((relay) => {
+    const isOn = relayStates[relay.id]
+    return {
+      ...relay,
+      name: deviceName(relay.id),
+      isOn,
+      isPending: Boolean(relayPending[relay.id]),
+      historyFrom,
+      history:
+        todayEvents && isOn !== undefined && historyTo > historyFrom
+          ? relayHistory(
+              todayEvents.filter((e) => relayOf(e.device_id) === relay.id),
+              isOn,
+              historyFrom,
+              historyTo
+            )
+          : null,
+      plans: plannedRuns(
+        runs
+          .filter(({ schedule }) => relayOf(schedule.target_device_id) === relay.id)
+          .filter(({ schedule }) => ['ON', 'OFF'].includes(commandOf(schedule)))
+          .map(({ schedule, run }) => ({ t: run.getTime(), command: commandOf(schedule) })),
+        dayEnd
+      ),
+      onToggle: () => handleToggleRelay(relay),
+    }
+  })
+
+  const scheduleText = (s) => {
+    const device = s.target_device_id && deviceName(s.target_device_id).toLowerCase()
+    const verb = { ON: 'Bật', OFF: 'Tắt' }[commandOf(s)]
+    const action = device && verb ? `${verb} ${device}` : ''
+    return { main: s.title || action || 'Không có tiêu đề', detail: s.title ? action : '' }
   }
 
   return (
-    <div className="space-y-6">
-      {/* Top Banner / RTC Clock Widget */}
-      <div className="bg-dark-900 border border-zinc-800 rounded-xl p-5 shadow-sm">
-        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-          <div>
-            <div className="flex items-center gap-3">
-              <h1 className="text-lg font-semibold tracking-tight text-zinc-100">
-                {gateway?.name || gatewayId}
-              </h1>
-              <StatusBadge
-                status={
-                  gateway?.status === 'online' &&
-                  (!(gateway?.lastSeen || gateway?.last_seen) ||
-                    Date.now() - new Date(gateway.lastSeen || gateway.last_seen).getTime() <= 300_000)
-                    ? 'online'
-                    : 'offline'
-                }
-              />
-            </div>
-            <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-zinc-400 font-mono">
-              <span>ID: {gatewayId}</span>
-              <span className="text-zinc-600">•</span>
-              <span>Firmware: v{gateway?.firmware_version || gateway?.firmwareVersion || '1.6.0'}</span>
-              <span className="text-zinc-600">•</span>
-              <span>Timezone: {gateway?.timezone || 'ICT-7'}</span>
-              <span className="text-zinc-600">•</span>
-              <span className="text-zinc-500">Đồng bộ: {lastRefreshed.toLocaleTimeString('vi-VN')}</span>
-            </div>
-          </div>
-
-          {/* OLED Digital Clock Panel */}
-          <div className="flex items-center gap-4 bg-zinc-950/80 border border-zinc-800 px-4 py-2.5 rounded-xl">
-            <div className="text-right">
-              <div className="text-2xl font-bold font-mono text-emerald-400 tabular-nums tracking-wider shadow-[0_0_12px_rgba(52,211,153,0.3)]">
-                {currentTime.toLocaleTimeString('vi-VN', { hour12: false })}
-              </div>
-              <div className="text-[11px] text-zinc-500 font-mono uppercase tracking-wider">
-                {currentTime.toLocaleDateString('vi-VN', {
-                  weekday: 'short',
-                  year: 'numeric',
-                  month: '2-digit',
-                  day: '2-digit',
-                })}
-              </div>
-            </div>
-            {isViewer && <ReadOnlyBadge />}
-            <button
-              onClick={loadData}
-              disabled={refreshing}
-              className="p-2 rounded-lg bg-zinc-900 border border-zinc-800 text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
-              aria-label="Refresh data"
-              title="Làm mới tức thì"
-            >
-              <ArrowPathIcon className={`w-4 h-4 ${refreshing ? 'animate-spin text-emerald-400' : ''}`} />
-            </button>
-          </div>
+    <div className="max-w-6xl mx-auto text-[15px] leading-normal">
+      <header className="flex flex-wrap items-start justify-between gap-x-8 gap-y-3">
+        <div className="min-w-0">
+          <h1 className="text-2xl font-semibold text-zinc-100 truncate">{gateway?.name || gatewayId}</h1>
+          <p className="mt-1 text-sm text-zinc-400">
+            {isOnline ? (
+              'Đang kết nối'
+            ) : (
+              <span className="font-medium text-rose-400">
+                Mất kết nối{lastSeenAt ? ` từ ${formatPoint(lastSeenAt, '', now)}` : ''}
+              </span>
+            )}
+            {' · '}
+            {devices.length ? `${onlineCount}/${devices.length} thiết bị trực tuyến` : 'Chưa có thiết bị'}
+            {firmware && ` · Firmware ${firmware}`}
+          </p>
         </div>
-
-        {/* Action toast notification */}
-        {actionMessage && (
-          <div className="mt-3 p-2 text-xs bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 rounded-lg flex items-center gap-2 animate-in fade-in">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
-            <span>{actionMessage}</span>
+        <div className="flex items-center gap-3">
+          {isViewer && <ReadOnlyBadge />}
+          <div className="lg:text-right">
+            <p className="text-zinc-100 first-letter:uppercase">
+              {new Date(now).toLocaleDateString('vi-VN', { weekday: 'long', day: '2-digit', month: '2-digit' })}
+              <span className="font-semibold tabular-nums ml-2">{formatPoint(now, '', now)}</span>
+            </p>
+            {lastRefreshed && (
+              <p className="text-[13px] text-zinc-400 tabular-nums">
+                Cập nhật lúc {new Date(lastRefreshed).toLocaleTimeString('vi-VN')}
+              </p>
+            )}
           </div>
-        )}
-      </div>
-
-      {/* 4-Channel Relay Actuator Controls */}
-      <div>
-        <div className="flex items-center justify-between mb-3 px-0.5">
-          <div className="flex items-center gap-2">
-            <BoltIcon className="w-4 h-4 text-emerald-400" />
-            <h2 className="text-xs font-semibold text-zinc-400 uppercase tracking-wider">
-              Bộ Điều Khiển Rơ-Le Phần Cứng (ESP32 GPIO 15..18)
-            </h2>
-          </div>
-          <span className="text-[11px] text-zinc-500 font-mono">Active HIGH / 10A 250VAC</span>
+          <button
+            type="button"
+            onClick={loadData}
+            disabled={refreshing}
+            className="w-10 h-10 flex items-center justify-center rounded-lg border border-zinc-700 text-zinc-400 hover:text-zinc-100 hover:bg-dark-900 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
+            aria-label="Làm mới dữ liệu"
+            title="Làm mới dữ liệu"
+          >
+            <ArrowPathIcon className={`w-5 h-5 ${refreshing ? 'animate-spin motion-reduce:animate-none' : ''}`} />
+          </button>
         </div>
+      </header>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-          {DEFAULT_RELAYS.map((relay) => {
-            const Icon = relay.icon
-            const isOn = relayStates[relay.id] || false
-            const isPending = relayPending[relay.id] || false
+      {loadError && (
+        <p role="alert" className="mt-5 px-4 py-2.5 rounded-lg text-sm bg-amber-500/10 text-amber-300">
+          Không tải được một phần dữ liệu. Số liệu bên dưới có thể đã cũ; trang tự thử lại sau 20 giây.
+        </p>
+      )}
 
-            return (
-              <div
-                key={relay.id}
-                className={`p-4 rounded-xl border transition-all duration-200 relative overflow-hidden ${
-                  isOn
-                    ? 'bg-zinc-900/90 border-emerald-500/40 shadow-[0_0_20px_-5px_rgba(16,185,129,0.2)]'
-                    : 'bg-dark-900 border-zinc-800 hover:border-zinc-700'
-                }`}
-              >
-                <div className="flex items-start justify-between">
-                  <div className="flex items-center gap-2.5">
-                    <div
-                      className={`w-8 h-8 rounded-lg flex items-center justify-center border transition-colors ${
-                        isOn
-                          ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.5)]'
-                          : 'bg-zinc-950 border-zinc-800 text-zinc-500'
-                      }`}
-                    >
-                      <Icon className="w-4 h-4" />
-                    </div>
-                    <div>
-                      <h3 className="text-xs font-semibold text-zinc-100">{relay.name}</h3>
-                      <p className="text-[10px] text-zinc-500 font-mono">{relay.gpio}</p>
-                    </div>
-                  </div>
-
-                  {/* Pulsing Status LED */}
-                  <div className="flex items-center gap-1.5">
-                    <span
-                      className={`w-2 h-2 rounded-full transition-all ${
-                        isOn
-                          ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)] animate-pulse'
-                          : 'bg-zinc-700'
-                      }`}
-                    />
-                    <span className="text-[11px] font-mono text-zinc-400">
-                      {isOn ? 'ON' : 'OFF'}
-                    </span>
-                  </div>
-                </div>
-
-                {/* Tactile Toggle Button */}
-                <div className="mt-4 pt-3 border-t border-zinc-800/80 flex items-center justify-between">
-                  <span className="text-[11px] text-zinc-500 font-mono">
-                    ID: {relay.target}
-                  </span>
-                  <button
-                    onClick={() => handleToggleRelay(relay.id, relay.target)}
-                    disabled={isPending || isViewer}
-                    title={isViewer ? 'Chỉ xem: không thể điều khiển' : undefined}
-                    className={`px-3 py-1 rounded-md text-xs font-semibold transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 ${
-                      isOn
-                        ? 'bg-rose-500/20 text-rose-300 hover:bg-rose-500/30 border border-rose-500/40'
-                        : 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30 border border-emerald-500/40'
-                    } disabled:opacity-50`}
-                  >
-                    {isPending ? 'Đang gửi…' : isOn ? 'Tắt Ngay' : 'Bật Ngay'}
-                  </button>
-                </div>
-              </div>
-            )
-          })}
-        </div>
-      </div>
-
-      {/* KPI Stats Overview */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
-        <div className="bg-dark-900 border border-zinc-800 rounded-xl p-4">
-          <div className="flex items-center justify-between">
-            <span className="text-xs text-zinc-400">Thiết Bị Online</span>
-            <CpuChipIcon className="w-4 h-4 text-emerald-400" />
-          </div>
-          <div className="text-2xl font-bold font-mono text-zinc-100 mt-2 tabular-nums">
-            {onlineCount}
-            <span className="text-xs text-zinc-500 font-normal ml-1">/ {devices.length}</span>
-          </div>
-          <div className="text-[10px] text-zinc-500 font-mono mt-1">
-            {offlineCount > 0 ? `${offlineCount} ngoại tuyến` : 'Toàn bộ trực tuyến'}
-          </div>
-        </div>
-
-        <div className="bg-dark-900 border border-zinc-800 rounded-xl p-4">
-          <div className="flex items-center justify-between">
-            <span className="text-xs text-zinc-400">Nhiệt Độ Live</span>
-            <SignalIcon className="w-4 h-4 text-sky-400" />
-          </div>
-          <div className="text-2xl font-bold font-mono text-sky-400 mt-2 tabular-nums">
-            {latestTemp !== null ? `${latestTemp} °C` : '—'}
-          </div>
-          <div className="text-[10px] text-zinc-500 font-mono mt-1 truncate">{liveCaption}</div>
-        </div>
-
-        <div className="bg-dark-900 border border-zinc-800 rounded-xl p-4">
-          <div className="flex items-center justify-between">
-            <span className="text-xs text-zinc-400">Độ Ẩm Không Khí</span>
-            <ArrowPathIcon className="w-4 h-4 text-emerald-400" />
-          </div>
-          <div className="text-2xl font-bold font-mono text-emerald-400 mt-2 tabular-nums">
-            {latestHum !== null ? `${latestHum} %` : '—'}
-          </div>
-          <div className="text-[10px] text-zinc-500 font-mono mt-1 truncate">{liveCaption}</div>
-        </div>
-
-        <div className="bg-dark-900 border border-zinc-800 rounded-xl p-4">
-          <div className="flex items-center justify-between">
-            <span className="text-xs text-zinc-400">Lịch Biểu Kích Hoạt</span>
-            <ClockIcon className="w-4 h-4 text-amber-400" />
-          </div>
-          <div className="text-2xl font-bold font-mono text-amber-400 mt-2 tabular-nums">
-            {activeSchedulesCount}
-            <span className="text-xs text-zinc-500 font-normal ml-1">/ {schedules.length}</span>
-          </div>
-          <div className="text-[10px] text-zinc-500 font-mono mt-1">Local RTC Guard</div>
-        </div>
-      </div>
-
-      {/* Real-time Environmental Telemetry Charts */}
-      <div className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
-          <h2 className="text-xs font-semibold text-zinc-400 uppercase tracking-wider">
-            Biểu Đồ Đo Đạc Môi Trường Theo Thời Gian
-          </h2>
-          <div className="flex items-center gap-3">
-            <div
-              className="inline-flex rounded-lg bg-zinc-950 border border-zinc-800 p-0.5"
-              role="group"
-              aria-label="Độ phân giải biểu đồ"
-            >
-              {TELEMETRY_BUCKETS.map((opt) => (
+      <section aria-label="Nhiệt độ và độ ẩm" className={`mt-8 grid ${LANE_COLUMNS} gap-y-5`}>
+        <div>
+          <div role="group" aria-label="Số đo trên biểu đồ" className="flex lg:flex-col items-start gap-x-8 gap-y-5">
+            {METRICS.map((m) => {
+              const selected = m.id === metricId
+              const newest = isLive ? live[m.id][live[m.id].length - 1] : null
+              return (
                 <button
-                  key={opt.value || 'raw'}
+                  key={m.id}
                   type="button"
-                  onClick={() => setBucket(opt.value)}
-                  aria-pressed={bucket === opt.value}
-                  className={`px-2.5 py-1 text-[11px] font-medium rounded-md transition-colors ${
-                    bucket === opt.value
-                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                      : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
+                  aria-pressed={selected}
+                  onClick={() => setMetricId(m.id)}
+                  className={`text-left border-b-[3px] pb-1.5 transition-colors rounded-t focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 ${
+                    selected ? 'border-current' : 'border-transparent text-zinc-400 hover:text-zinc-100'
+                  }`}
+                  style={selected ? { color: m.color } : undefined}
+                >
+                  <span className="block">{m.label}</span>
+                  <span className="block text-[44px] lg:text-[52px] leading-[1.1] font-medium tabular-nums whitespace-nowrap">
+                    {newest ? newest.value.toLocaleString('vi-VN', { maximumFractionDigits: 1 }) : '—'}
+                    {newest && <span className="text-2xl ml-1">{m.unit}</span>}
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+          <p className="mt-3 text-[13px] text-zinc-400 lg:pr-4">
+            {!liveSensor ? 'Chưa có cảm biến' : isLive ? liveSensor.name : `${liveSensor.name} mất kết nối`}
+          </p>
+        </div>
+
+        <div className="min-w-0 lg:col-span-2">
+          <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-1 mb-2 lg:pl-10">
+            <div role="group" aria-label="Khoảng thời gian" className="flex gap-1 -ml-2.5">
+              {RANGES.map((r) => (
+                <button
+                  key={r.id}
+                  type="button"
+                  aria-pressed={range === r.id}
+                  onClick={() => setRange(r.id)}
+                  className={`px-2.5 py-1.5 rounded-md text-sm whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 ${
+                    range === r.id
+                      ? 'bg-dark-900 text-zinc-100 font-medium'
+                      : 'text-zinc-400 hover:text-zinc-100 hover:bg-dark-900/60'
                   }`}
                 >
-                  {opt.label}
+                  {r.label}
                 </button>
               ))}
             </div>
-            <Link
-              to="/devices"
-              className="text-xs text-emerald-400 hover:text-emerald-300 font-medium transition-colors"
-            >
-              Quản lý cảm biến →
-            </Link>
+            <span className="text-[13px] text-zinc-400">
+              {{ '1h': 'Trung bình mỗi giờ', '1d': 'Trung bình mỗi ngày' }[bucket] || 'Từng lần đo'}
+            </span>
+          </div>
+          <div className="lg:mr-16 min-h-[240px]">
+            {points.length > 0 ? (
+              <TimePlot
+                key={`${range}-${metricId}`}
+                points={points}
+                label={metric.label}
+                unit={metric.unit}
+                bucket={bucket}
+                stroke={metric.color}
+                domain={domain}
+                now={range === 'today' ? now : undefined}
+                height={240}
+              />
+            ) : (
+              <p className="h-[240px] flex items-center justify-center text-center px-6 rounded-lg bg-dark-900 text-sm text-zinc-400">
+                {chartReady || loadError
+                  ? 'Chưa có số đo nào trong khoảng này. Biểu đồ sẽ hiện khi cảm biến gửi dữ liệu.'
+                  : 'Đang tải số đo…'}
+              </p>
+            )}
           </div>
         </div>
+      </section>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <TelemetryChart
-            data={tempTelemetry}
-            title="Biểu Đồ Nhiệt Độ (°C)"
-            unit="°C"
-            color="blue"
-            loading={loading && telemetryData.length === 0}
-            height={190}
-          />
-          <TelemetryChart
-            data={humTelemetry}
-            title="Biểu Đồ Độ Ẩm (%RH)"
-            unit="%"
-            color="emerald"
-            loading={loading && telemetryData.length === 0}
-            height={190}
-          />
-        </div>
+      <div className="mt-8">
+        <RelayTimeline
+          lanes={lanes}
+          dayStart={dayStart}
+          dayEnd={dayEnd}
+          now={now}
+          isStale={!isOnline}
+          readOnly={isViewer}
+        />
       </div>
 
-      {/* Bottom Row: Upcoming Alarms & Recent Audit Trail */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        {/* Upcoming Schedules (FSD §6.2.1) */}
-        <div className="bg-dark-900 border border-zinc-800 rounded-xl p-5 shadow-sm">
-          <div className="flex items-center justify-between pb-3 border-b border-zinc-800 mb-3">
-            <div>
-              <h3 className="text-sm font-semibold text-zinc-100">Lịch Biểu & Báo Thức Sắp Đến</h3>
-              <p className="text-[11px] text-zinc-500">Đồng bộ tự động từ bộ nhớ Flash LittleFS</p>
-            </div>
-            <Link
-              to="/schedules"
-              className="text-xs text-emerald-400 hover:text-emerald-300 font-medium"
-            >
-              Tất cả ({schedules.length}) →
-            </Link>
-          </div>
-
-          {upcomingSchedules.length === 0 ? (
-            <p className="text-xs text-zinc-500 py-6 text-center italic font-mono">
-              Chưa có lịch biểu nào được kích hoạt.
+      <div className="mt-12 grid lg:grid-cols-2 gap-x-14 gap-y-10">
+        <ListSection title="Sắp chạy" link="/schedules" linkText={`Tất cả lịch (${schedules.length})`}>
+          {runs.length === 0 ? (
+            <p className="py-4 border-t border-zinc-800 text-zinc-400">
+              {schedules.length === 0
+                ? 'Chưa có lịch nào. Tạo lịch để tự bật tắt thiết bị hoặc đặt báo thức.'
+                : 'Không có lịch nào sắp chạy: các lịch hiện có đều đã tắt hoặc đã qua.'}
             </p>
           ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              {upcomingSchedules.map((s) => (
-                <div
-                  key={s.id}
-                  className="p-3 rounded-lg bg-zinc-950/70 border border-zinc-800/80 flex items-center justify-between"
-                >
-                  <div>
-                    <span className="text-[10px] font-semibold uppercase tracking-wider text-emerald-400 font-mono">
-                      {s.type}
+            <ul className="divide-y divide-zinc-800 border-t border-zinc-800">
+              {runs.slice(0, 5).map(({ schedule, run }) => {
+                const { main, detail } = scheduleText(schedule)
+                return (
+                  <li key={schedule.id} className="flex items-baseline gap-4 py-2.5">
+                    <time dateTime={run.toISOString()} className="w-12 flex-shrink-0 font-medium text-zinc-100">
+                      {formatPoint(run.getTime(), '', run.getTime())}
+                    </time>
+                    <span className="flex-1 min-w-0 text-zinc-100">
+                      {main}
+                      {detail && <span className="block text-[13px] text-zinc-400">{detail}</span>}
                     </span>
-                    <div className="text-lg font-bold font-mono text-zinc-100 tabular-nums">
-                      {String(s.hour).padStart(2, '0')}:{String(s.minute).padStart(2, '0')}
-                    </div>
-                    <div className="text-xs text-zinc-400 truncate max-w-[140px]">
-                      {s.title || s.action_command || 'Báo thức'}
-                    </div>
-                  </div>
-                  <span
-                    className={`text-[10px] px-2 py-0.5 rounded-full font-medium border ${
-                      s.enabled
-                        ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
-                        : 'bg-zinc-800 text-zinc-500 border-zinc-700'
-                    }`}
-                  >
-                    {s.enabled ? 'Active' : 'Off'}
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-
-        {/* Recent Events Audit Trail */}
-        <div className="bg-dark-900 border border-zinc-800 rounded-xl p-5 shadow-sm">
-          <div className="flex items-center justify-between pb-3 border-b border-zinc-800 mb-3">
-            <div>
-              <h3 className="text-sm font-semibold text-zinc-100">Nhật Ký Sự Kiện Gần Nhất</h3>
-              <p className="text-[11px] text-zinc-500">Bản tin ACK & Cảnh báo an toàn</p>
-            </div>
-            <Link
-              to="/events"
-              className="text-xs text-emerald-400 hover:text-emerald-300 font-medium"
-            >
-              Chi tiết →
-            </Link>
-          </div>
-
-          {events.length === 0 ? (
-            <p className="text-xs text-zinc-500 py-6 text-center italic font-mono">
-              Chưa có bản ghi sự kiện mới.
-            </p>
-          ) : (
-            <ul className="space-y-2 max-h-56 overflow-y-auto pr-1">
-              {events.map((event) => (
-                <li
-                  key={event.id}
-                  className="p-2 rounded-lg bg-zinc-950/60 border border-zinc-800/60 flex items-center justify-between text-xs"
-                >
-                  <div className="flex items-center gap-2 truncate">
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 flex-shrink-0" />
-                    <span className="font-medium text-zinc-200 truncate">
-                      {event.event_type}
-                    </span>
-                    {event.device_id && (
-                      <span className="text-[11px] font-mono text-zinc-500 truncate">
-                        [{event.device_id}]
-                      </span>
-                    )}
-                  </div>
-                  <span className="text-[10px] text-zinc-500 font-mono tabular-nums flex-shrink-0 ml-2">
-                    {new Date(event.occurred_at).toLocaleTimeString([], {
-                      hour: '2-digit',
-                      minute: '2-digit',
-                      second: '2-digit',
-                    })}
-                  </span>
-                </li>
-              ))}
+                    <span className="text-sm text-zinc-400 whitespace-nowrap">{formatRunDay(run, new Date(now))}</span>
+                  </li>
+                )
+              })}
             </ul>
           )}
-        </div>
+        </ListSection>
+
+        <ListSection title="Vừa xảy ra" link="/events" linkText="Tất cả sự kiện">
+          {events.length === 0 ? (
+            <p className="py-4 border-t border-zinc-800 text-zinc-400">
+              Chưa có sự kiện. Lệnh điều khiển và cảnh báo sẽ xuất hiện tại đây.
+            </p>
+          ) : (
+            <ul className="divide-y divide-zinc-800 border-t border-zinc-800">
+              {events.map((event) => {
+                const { level, label } = describeEvent(event.event_type, event.payload)
+                const flag = EVENT_LEVELS[level]
+                const at = new Date(event.occurred_at)
+                return (
+                  <li key={event.id} className="flex items-baseline gap-4 py-2.5">
+                    <time
+                      dateTime={event.occurred_at}
+                      title={at.toLocaleString('vi-VN')}
+                      className="w-12 flex-shrink-0 font-medium text-zinc-100"
+                    >
+                      {formatPoint(at.getTime(), '', now)}
+                    </time>
+                    <span className="flex-1 min-w-0 text-zinc-100">
+                      {label}
+                      {event.device_id && (
+                        <span className="block text-[13px] text-zinc-400">{deviceName(event.device_id)}</span>
+                      )}
+                    </span>
+                    {flag && <span className={`text-sm font-medium whitespace-nowrap ${flag.className}`}>{flag.label}</span>}
+                  </li>
+                )
+              })}
+            </ul>
+          )}
+        </ListSection>
+      </div>
+
+      {/* Stays in view while scrolling, so a phone user sees the result of the switch */}
+      <div role="status" className="sticky bottom-0 z-10 flex justify-center pointer-events-none">
+        {actionMessage && (
+          <p
+            className={`px-4 py-2.5 rounded-lg text-sm font-medium text-white shadow-lg ${
+              actionMessage.isError ? 'bg-rose-500' : 'bg-zinc-200'
+            }`}
+          >
+            {actionMessage.text}
+          </p>
+        )}
       </div>
     </div>
   )

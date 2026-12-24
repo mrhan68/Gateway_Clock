@@ -7,6 +7,29 @@ const ALIAS_TO_RELAY = {
   light_01: 'relay_4',
 }
 
+/** 'relay_1'..'relay_4' for a relay or one of its aliases, else undefined. */
+export const relayOf = (id) => (/^relay_[1-4]$/.test(id) ? id : ALIAS_TO_RELAY[id])
+
+const RELAY_NAMES = {
+  relay_1: 'Quạt thông gió',
+  relay_2: 'Sưởi nhiệt',
+  relay_3: 'Máy hút ẩm',
+  relay_4: 'Còi báo động',
+}
+
+/** Name to show for a device id: its own name, else that of the relay it stands for. */
+export function nameOfDevice(id, devices) {
+  const relay = relayOf(id)
+  const named = (key) => devices.find((d) => d.device_id === key && d.name && d.name !== key)?.name
+  return (relay && named(relay)) || named(id) || RELAY_NAMES[relay] || id
+}
+
+/** Ids to offer in a select; the current one stays available even if its device is gone. */
+export function deviceOptions(devices, current) {
+  const ids = devices.map((d) => d.device_id)
+  return current && !ids.includes(current) ? [...ids, current] : ids
+}
+
 /** Drops alias rows whose physical relay is listed too, so one relay is shown once. */
 export function withoutRelayAliases(devices) {
   const ids = new Set(devices.map((d) => d.device_id))
@@ -54,4 +77,14 @@ export function normalizeTelemetry(rows) {
   })
   const byTime = (a, b) => new Date(a.recorded_at) - new Date(b.recorded_at)
   return { temp: temp.sort(byTime), hum: hum.sort(byTime) }
+}
+
+// The server keeps one latest reading per sensor: the temperature, or the humidity
+// when the device id contains "hum" or the sensor measures nothing else.
+export function lastValueUnit(device) {
+  const capabilities = Array.isArray(device.capabilities) ? device.capabilities : []
+  const temperature = capabilities.includes('temperature')
+  const humidity = capabilities.includes('humidity')
+  if (temperature !== humidity) return humidity ? '%' : '°C'
+  return String(device.device_id).toLowerCase().includes('hum') ? '%' : '°C'
 }
