@@ -210,6 +210,26 @@ stateDiagram-v2
 3. Sau khi khởi động lại, `supervisor_task` bắt đầu chu kỳ đếm an toàn **120 giây** (`BOOTLOOP_STABLE_S`). Nếu toàn bộ 7 production tasks đều sống (`alive_m == 0x7F`) và không ở Safe Mode (`!s_safe_mode`), hệ thống gọi `esp_ota_mark_app_valid_cancel_rollback()` để cố định bản cập nhật.
 4. Nếu xảy ra hiện tượng Crash Loop, TWDT kích hoạt reset hoặc task bị deadlock trong giai đoạn kiểm định, chip ESP32-S3 tự động hoàn nguyên (Rollback) về phân vùng đang chạy ổn định trước đó.
 
+> [!WARNING]
+> **Rủi ro còn lại — Secure Boot chưa bật:** fw 2.4.0 không bật Secure Boot và Flash Encryption. Chữ ký ECDSA-P256 chỉ được kiểm tra khi nạp qua `POST /api/system/ota`; ROM và bootloader không kiểm tra chữ ký lúc khởi động. Vì vậy người cầm được thiết bị có thể nạp firmware bất kỳ qua cáp USB, hoặc đọc flash để lấy bí mật trong NVS (mật khẩu Wi-Fi, API key).
+
+### 4.4 Chờ Giờ NTP Trước Khi Nối MQTTS (VD-05)
+
+Kiểm tra hạn dùng của chứng chỉ TLS cần giờ đúng (`CONFIG_MBEDTLS_HAVE_TIME_DATE=y`). Khi có Wi-Fi (`EVT_WIFI_CONNECTED`), [mqtt_adapter.c](file:///home/chien/ai-workspace/qwen-test/firmware/main/mqtt_adapter.c) xử lý như sau:
+
+1. **Đồng hồ đã tin cậy** (`rtc_is_valid()`, thường nhờ DS3231): nối MQTTS ngay, kiểm tra X.509 đầy đủ.
+2. **Đồng hồ chưa tin cậy:** hoãn `esp_mqtt_client_start()` tối đa **20 giây** (`MQTT_NTP_WAIT_TIMEOUT_US`) để chờ NTP. Có giờ trong lúc chờ (`EVT_TIME_SYNCED`) thì nối ngay với kiểm tra đầy đủ.
+3. **Hết 20 giây vẫn chưa có giờ** (hoặc không tạo được timer): vẫn nối MQTTS để không kẹt ngoại tuyến, nhưng ở chế độ dự phòng. Chứng chỉ có `valid_to` trước ngày build (`2026-12-19`) bị từ chối; chỉ lỗi "chưa đến ngày hiệu lực" được bỏ qua; các kiểm tra khác của CA bundle giữ nguyên. Trong lúc này telemetry không có `ts`.
+4. **NTP đồng bộ sau đó:** tắt chế độ dự phòng, các lần bắt tay TLS tiếp theo kiểm tra đầy đủ.
+
+Mất Wi-Fi thì huỷ timer chờ và chế độ dự phòng; lần kết nối sau bắt đầu lại từ đầu.
+
+### 4.5 Bảo Vệ Web LAN: API Key và Công Tắc Bật/Tắt (VD-09)
+
+- **API key:** mọi endpoint `/api/*` gọi từ mạng LAN phải có header `X-API-Key` đúng, nếu không trả `401`. Ngoại lệ chỉ dành cho máy khách nối qua SoftAP khi cài đặt Wi-Fi; danh sách cụ thể ở [03-data-contracts-and-schemas.md](03-data-contracts-and-schemas.md), mục 7.
+- **Công tắc web LAN:** bật/tắt bằng `POST /api/system/web_lan` (`{"enabled": true|false}`, cần API key) hoặc CLI `config set weblan <on|off>`. Giá trị lưu ở NVS key `web_lan_en`, mặc định bật, còn nguyên sau khi khởi động lại.
+- **Khi tắt:** yêu cầu từ LAN nhận `403` (`{"error":"Web LAN disabled"}`), và HTTP server dừng hẳn khi SoftAP không bật. Khi SoftAP bật, server vẫn chạy để người dùng cài lại Wi-Fi. Đã tắt web LAN thì phải bật lại bằng CLI hoặc qua SoftAP kèm API key.
+
 ---
 
 ## 5. Vòng Đời Khởi Động và Chế Độ Tự Thích Ứng Ngoại Vi (Dynamic Peripheral Masking)

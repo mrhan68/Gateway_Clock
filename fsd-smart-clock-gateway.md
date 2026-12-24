@@ -1,9 +1,9 @@
 # Functional Specification Document (FSD)
 # Smart Clock as Edge IoT Gateway
 
-**Phiên bản:** 1.4.0 (mục tiêu firmware 2.4.0: Đợt 2 bảo mật & độ tin cậy — VD-08/VD-28 telemetry `v` + `ts`, VD-26 khử trùng lệnh + TTL an toàn, VD-05 xác thực thời gian X.509 + chờ NTP 20 s, VD-09 bắt buộc API key cho `/api/*` trên LAN + tắt/bật web LAN, VD-06 OTA ký ECDSA-P256 + rollback + chống hạ cấp; kế thừa v1.3.3 — fw 2.3.3 SD-11, v1.3.2 — SD-10, v1.3.1 — SD-09, v1.3 — fw 2.3.0; xem "Thay đổi v1.4.0" ở §0)  
+**Phiên bản:** 1.4.0 (mục tiêu firmware 2.4.0: Đợt 2 bảo mật & độ tin cậy — VD-08/VD-28 telemetry `v` + `ts`, VD-26 khử trùng lệnh + TTL an toàn, VD-05 xác thực thời gian X.509 + chờ NTP 20 s, VD-09 bắt buộc API key cho `/api/*` trên LAN + tắt/bật web LAN, VD-06 OTA ký ECDSA-P256 + rollback + chống hạ cấp; kế thừa v1.3.3 — fw 2.3.3 SD-11, v1.3.2 — fw 2.3.2 SD-10, v1.3.1 — fw 2.3.1 SD-09, v1.3 — fw 2.3.0; xem "Thay đổi v1.4.0" ở §0)  
 **Ngày tạo:** 2026-08-14  
-**Sửa đổi:** 2026-12-13 — đối soát toàn bộ với code, xem `report/Doi_Soat_FSD_Code.md`; 2026-12-14 — v1.3 mô hình cảm biến (Đợt 3); 2026-12-17 — v1.3.1 SD-09; 2026-12-18 — v1.3.2 SD-10; 2026-12-19 — v1.3.3 SD-11; 2026-12-20 — v1.4.0 Đợt 2 (fw 2.4.0, VD-05/06/08/09/26/28)  
+**Sửa đổi:** 2026-12-13 — đối soát toàn bộ với code, xem `report/Doi_Soat_FSD_Code.md`; 2026-12-14 — v1.3 mô hình cảm biến (Đợt 3); 2026-12-17 — v1.3.1 SD-09; 2026-12-18 — v1.3.2 SD-10; 2026-12-19 — v1.3.3 SD-11; 2026-12-20 — v1.4.0 Đợt 2 (fw 2.4.0, VD-05/06/08/09/26/28); 2026-12-24 — v1.4.0 chỉnh cho khớp code: mã lỗi ACK, giờ của ACK/sự kiện, BE-10, BE-14  
 **Dự án:** Xây dựng đồng hồ thông minh tích hợp Edge IoT Gateway và hệ thống điều khiển tự động hóa  
 
 ---
@@ -595,12 +595,12 @@ typedef struct {
     char     device_id[32];        // "relay_1", "relay_2", ...
     bool     state;                // true: ON, false: OFF
     char     reason[32];           // "MANUAL_CMD", "RULE_TRIGGER", "SAFETY_CUTOFF", "SENSOR_OFFLINE", "COOLING_OVERRIDE"
-    uint32_t timestamp;            // Epoch
+    uint32_t timestamp;            // UTC epoch; 0 khi chưa có giờ tin cậy
     int64_t  monotonic_time_us;    // esp_timer_get_time() thời điểm chuyển mạch
 } relay_state_changed_t;
 
 typedef struct {
-    char     command_id[36];       // UUID v4 định danh lệnh (chống trùng lặp & đối soát ACK)
+    char     command_id[40];       // UUID v4 định danh lệnh (chống trùng lặp & đối soát ACK)
     char     target_device_id[32]; // Thiết bị nhận lệnh ("relay_1".."relay_4")
     char     action[32];           // "ON", "OFF", "SET:75", "TOGGLE"
     uint32_t ttl_seconds;          // Thời hạn hiệu lực của lệnh (mặc định 60s)
@@ -608,16 +608,16 @@ typedef struct {
 } device_command_req_t;
 
 typedef struct {
-    char     command_id[36];       // Khớp command_id của yêu cầu gửi xuống
+    char     command_id[40];       // Khớp command_id của yêu cầu gửi xuống
     char     target_device_id[32]; // Thiết bị thực thi
     bool     success;              // true nếu thực thi thành công
-    int      error_code;           // 0: OK, 1: TIMEOUT, 2: INVALID_CMD, 3: INTERLOCK_CONFLICT, 4: DWELL_LOCKED, 5: LOCKOUT_ACTIVE
+    int      error_code;           // 0: OK, 1: TIMEOUT, 2: INVALID_CMD, 3: EXPIRED hoặc INTERLOCK_CONFLICT (phân biệt bằng message), 4: DWELL_LOCKED, 5: LOCKOUT_ACTIVE
     char     message[64];          // Mô tả kết quả thực thi
-    uint32_t executed_at;          // Thời điểm thực thi xong
+    uint32_t executed_at;          // UTC epoch lúc thực thi xong; 0 khi chưa có giờ tin cậy (§9.2)
 } command_ack_t;
 
 typedef struct {
-    char     command_id[36];       // Tự sinh UUID cho action do Rule kích hoạt
+    char     command_id[40];       // Tự sinh UUID cho action do Rule kích hoạt
     char     target_device_id[32]; // Relay đích ("relay_1", "relay_2", ...)
     char     command[32];          // VD: "ON", "OFF"
     uint32_t timestamp;            // Epoch kích hoạt
@@ -1157,6 +1157,7 @@ Protocol Adapter phía MQTT — giao tiếp với Backend và các thiết bị 
 - **Khử trùng lệnh:** ring buffer **16 slot** (`MQTT_CMD_GUARD_RING_SIZE = 16`). Lệnh trùng `command_id` khi slot đã có ACK (`ack_ready = true`) → phát lại đúng ACK cũ (`MQTT_CMD_VERDICT_REPLAY_ACK`), không thực thi lại. Lệnh trùng khi đang `IN_FLIGHT` < **5 s** (`MQTT_CMD_GUARD_INFLIGHT_WINDOW_MS`) → bỏ qua âm thầm (`MQTT_CMD_VERDICT_DROP_INFLIGHT`). `mqtt_cmd_guard_complete()` bỏ qua sentinel `"cmd-webui"` và ID lạ để thao tác cục bộ không chiếm/đẩy slot MQTT.
 - **Kiểm tra hợp lệ:** từ chối bản tin `retained`, thiếu/rỗng `command_id`/`action`/`target_device_id`, hoặc `issued_at`/`timestamp` < `1704067200` (2024-01-01 UTC) → ACK `success=false`, `error_code=2`, `"INVALID_CMD"`.
 - **TTL & đồng hồ chưa tin cậy:** `ttl_seconds` kẹp trong `[1, 300]` s (mặc định `60` s), độ lệch tương lai tối đa `300` s (`MQTT_CMD_GUARD_MAX_FUTURE_S`). Khi `rtc_is_valid()` → so với `wall_now_s` (xoá neo cũ). Khi chưa có giờ tin cậy → neo tương đối theo `issued_at` của lệnh hợp lệ đầu tiên và đồng hồ đơn điệu (`mono_now_ms / 1000`), chỉ tiến neo về phía trước trong cửa sổ `300` s. Quá hạn hoặc lệch tương lai > 300 s → ACK `success=false`, `error_code=3`, `"EXPIRED"`, đồng thời lưu ACK vào ring để khử trùng.
+- Mã `error_code=3` còn được `relay_controller.c` dùng cho xung đột interlock (RC-01); bảng mã đầy đủ ở §9.2.
 - `[implemented]` — `mqtt_cmd_guard.{c,h}` (Đợt 2, fw 2.4.0)
 
 **MA-05 — Announce không chứa bí mật.** `gateway/{id}/announce` (retained) chứa `gateway_id`, `imei`, `mac`, `fw_version`, `reset_reason` — **không** chứa claim PIN dạng rõ. Backend xác thực PIN bằng `claim_pin_hash = SHA-256(pin ‖ imei)` có trong announce.
@@ -1201,7 +1202,7 @@ void mqtt_adapter_reconnect(void);
 | `device/{did}/command_ack` | GW → cloud | 1 | Không | kết quả lệnh | `[implemented]` |
 | `schedule/sync`, `rules/sync` | GW → cloud | 1 | Không | sửa cấu hình tại chỗ (MA-06) | `[implemented]`, gửi lại: `[deviation]` |
 | `config/ack` | GW → cloud | 1 | Không | kết quả áp cấu hình (§4.7 RE-09) | `[deviation]` (mới) |
-| `device/{did}/command` | cloud → GW | 1 | Không | `{command, command_id, ttl_seconds, issued_at}` | `[implemented]`, TTL: `[deviation]` |
+| `device/{did}/command` | cloud → GW | 1 | Không | `{command, command_id, ttl_seconds, issued_at}` | `[implemented]`, gồm cả TTL và khử trùng (MA-04, fw 2.4.0) |
 | `config/schedule` | cloud → GW | 1 | Có | gộp `{schedules, rules, timezone, ble_sensors}`; `ble_sensors` giữ để tương thích fw ≤ 2.2.1 (ST-07) | `[implemented]` |
 | `config/devices` | cloud → GW | 1 | Có | danh sách cảm biến BLE đã đăng ký `{"devices":[{"device_id","mac_address"}],"updated_at"}` (ST-07, BA-11, BE-19); backend xoá retained khi factory reset | `[deviation]` (mới) — mục tiêu fw 2.3.0 |
 | `system/unclaim` | cloud → GW | 1 | Không | đổi claim PIN, announce lại | `[implemented]` |
@@ -2058,7 +2059,7 @@ Bảng đầy đủ là output của lệnh `help` (`serial_cli.c:53–101`); FS
 | GET | `/api/telemetry`, `/api/devices`, `/api/sensors`, `/api/rules`, `/api/schedules` | **API key bắt buộc** (VD-09) |
 | POST | `/api/relay`, `/api/sensors/register`, `/api/rules`, `/api/rules/test`, `/api/schedules`, `/api/alarm`, `/api/time`, `/api/mqtt/control`, `/api/softap/set_password` | API key |
 | DELETE | `/api/sensors`, `/api/rules`, `/api/schedules` | API key |
-| GET/POST | `/scan`, `/api/wifi/saved`, `/api/wifi/save`, `/api/wifi/delete`, `/api/wifi/connect`, `/save` | API key **hoặc** client đang ở SoftAP (`POST /save` mở khi chưa cấu hình Wi-Fi) |
+| GET/POST | `/scan`, `/api/wifi/saved`, `/api/wifi/save`, `/api/wifi/delete`, `/api/wifi/connect`, `/save` | API key **hoặc** client nối qua SoftAP |
 | POST | `/api/system/reboot`, `/api/system/factory_reset` (body `{"confirm":true}`, §4.4 WP-07), `/api/system/web_lan` (body `{"enabled":true\|false}`, VD-09), `/api/system/ota` (trailer `SOTA` 128 B ký ECDSA-P256, VD-06) | API key |
 
 API key gửi qua header `X-API-Key`, 8–32 ký tự, so sánh thời gian hằng (`constant_time_eq()`). Trang Dashboard LAN lưu key trong `localStorage.k`, tự gửi kèm header `X-API-Key` và bật `prompt()` yêu cầu nhập lại nếu gặp HTTP `401`.
@@ -2308,7 +2309,9 @@ Backend (Node.js/Express 4, Prisma 5, PostgreSQL trên Aiven, triển khai Rende
 - **Trạng thái:** `[deviation]` — Đợt 3
 
 **BE-10 — Chịu được việc backend ngủ.** MQTT client của backend dùng `clientId` cố định từ env `MQTT_CLIENT_ID` và `clean: false`, subscribe QoS 1 → broker giữ bản tin QoS 1 khi Render ngủ.
-- Không đặt `MQTT_CLIENT_ID` (chạy local) → clientId ngẫu nhiên + clean session, để bản local không chiếm phiên của Render. Bản tin chỉ được giữ trong thời hạn phiên mà EMQX cho phép.
+- Không đặt `MQTT_CLIENT_ID` (chạy local) → clientId ngẫu nhiên + clean session, để bản local không chiếm phiên của Render.
+- Khi có `MQTT_CLIENT_ID`, backend nối bằng MQTT 5 và xin `sessionExpiryInterval` 7 ngày (604800 s); phiên MQTT 3.1.1 trên EMQX Serverless chỉ được giữ 2 giờ. Broker giữ tối đa 1000 bản tin mỗi phiên.
+- Khi nhận SIGTERM, backend bỏ subscribe telemetry trực tiếp và cảm biến phát hiện (vẫn giữ `telemetry/batch`), để hàng đợi dành cho sự kiện.
 - `[implemented]` — Đợt 1: `broker.js` `startBroker`, `render.yaml` `MQTT_CLIENT_ID`. Test: `website/backend/tests/dot1_backend.test.js` › BE-10
 
 **BE-11 — Giới hạn khớp với firmware.** Từ chối (400) cấu hình có > 16 rule, > 16 lịch, > 16 cảm biến mỗi gateway; rule thiếu `metric`.
@@ -2319,7 +2322,11 @@ Backend (Node.js/Express 4, Prisma 5, PostgreSQL trên Aiven, triển khai Rende
 
 **BE-13 — Lưu trữ telemetry có hạn.** Xoá `TelemetryLog` cũ hơn 30 ngày (biến `TELEMETRY_RETENTION_DAYS`), chạy lúc khởi động và mỗi 24 h khi tiến trình còn thức. `[implemented]` — Đợt 1, `jobs/telemetryRetention.js`. Test: `website/backend/tests/dot1_backend.test.js` › BE-13
 
-**BE-14 — Thời gian của số đo.** Telemetry trực tiếp: `recordedAt` = `measured_at` của gateway nếu có và gateway báo giờ tin cậy, ngược lại giờ server. Backfill: luôn dùng giờ gateway; bản ghi có cờ `uptime` (§4.11 SD-07) được lưu với `recordedAt = null` và `uptimeS`. `[deviation]` — đối soát 7.6
+**BE-14 — Thời gian của số đo và sự kiện.**
+- **Telemetry trực tiếp:** `recordedAt` = `ts` của gateway (chấp nhận tên cũ `timestamp`); gateway chỉ gửi `ts` khi giờ tin cậy (MA-09). Vắng `ts` → giờ server. `ts` sai định dạng, quá 5 phút ở tương lai hoặc cũ hơn 365 ngày → từ chối bản tin. `[implemented]` — `broker.js`, `validation/telemetry.js`
+- **Backfill có giờ:** `recordedAt` = giờ gateway, cùng giới hạn như trên. `[implemented]`
+- **Backfill có cờ `uptime`** (§4.11 SD-07): mục tiêu là lưu `recordedAt = null` và `uptimeS`; hiện backend lưu bằng giờ nhận batch. `[deviation]` — đối soát 7.6
+- **Sự kiện relay, rule, báo thức và ACK:** Backend (`eventTime()` trong `broker.js`) dùng giờ gateway khi giá trị hợp lệ và cũ hơn 10 s; ngược lại (vắng, `0`, ngoài biên, mới trong 10 s hoặc ở tương lai) dùng giờ nhận. Nhờ vậy sự kiện được broker giữ lúc backend ngủ vẫn ghi đúng lúc xảy ra. `[implemented]`
 
 **BE-15 — Migration an toàn.** Thay `prisma db push --accept-data-loss` lúc khởi động bằng `prisma migrate deploy` với migration baseline. `[deferred]` — cần sao lưu DB Aiven trước (đối soát M7)
 
@@ -3095,7 +3102,28 @@ Một đối tượng cho mỗi bản tin; `humidity` vắng khi gói không có
 {"command_id": "550e8400-...", "success": false, "error_code": 3,
  "message": "Cannot turn ON Heater while Fan is running", "executed_at": 1765612801}
 ```
-`error_code` (`mqtt_cmd_guard.h`): `0` OK, `1` TIMEOUT, `2` `INVALID_CMD` (thiếu trường, retained, `issued_at < 1704067200`), `3` `EXPIRED` (quá hạn TTL hoặc lệch tương lai > 300 s). *(Chú thích lịch sử: bản v1.0 liệt kê thêm các mã interlock/dwell/lockout của Đợt R; mã thực tế trong fw 2.4.0 dùng 0..3).*
+ACK của relay có thêm `relay_id` và `state` (`"ON"`/`"OFF"`). `executed_at` là UTC epoch (giây) khi đồng hồ gateway tin cậy (`rtc_is_valid()`). Khi chưa có giờ tin cậy, ACK từ relay và ACK `INVALID_CMD` gửi `0`; ACK `EXPIRED` gửi giờ ước lượng theo neo tương đối của bộ lọc lệnh. Trường này không bao giờ mang uptime.
+
+Các mã fw 2.4.0 thực sự gửi:
+
+| `error_code` | Nơi phát | Ý nghĩa | `message` |
+|:---:|---|---|---|
+| `0` | `relay_controller.c` | Thực thi thành công | `Relay turned ON successfully` / `Relay turned OFF successfully` |
+| `1` | — | `TIMEOUT`: có định nghĩa trong `mqtt_cmd_guard.h` nhưng fw 2.4.0 không gửi | — |
+| `2` | `mqtt_cmd_guard.c` | `INVALID_CMD`: bản tin retained, thiếu trường, hoặc `issued_at < 1704067200` | `INVALID_CMD` |
+| `2` | `relay_controller.c` | Action không hỗ trợ trên relay hợp lệ | `Unsupported action` |
+| `3` | `mqtt_cmd_guard.c` | `EXPIRED`: quá hạn TTL hoặc lệch tương lai > 300 s | `EXPIRED` |
+| `3` | `relay_controller.c` | `ERR_RELAY_INTERLOCK_CONFLICT`: bật sưởi khi quạt đang bật | `Cannot turn ON Heater while Fan is running` |
+| `4` | `relay_controller.c` | `ERR_RELAY_DWELL_LOCKED`: máy nén (relay 3) chưa đủ 180 s nghỉ | `Compressor dwell locked (180s)` |
+| `5` | `relay_controller.c` | `ERR_RELAY_LOCKOUT_ACTIVE`: sưởi (relay 2) đang bị khoá an toàn 300 s | `Heater safety lockout active (300s)` |
+
+**Mã `3` có hai nghĩa** (`EXPIRED` và xung đột interlock), nên bên nhận phải đọc thêm `message` để phân biệt: chỉ lệnh quá hạn mới có `message` đúng bằng `"EXPIRED"`.
+
+Lệnh MQTT hợp lệ nhưng gửi tới thiết bị không phải relay của gateway thì **không có ACK**: `relay_controller.c` bỏ qua lệnh đó. Lỗi `Invalid target device ID` (mã `2`) không phát sinh trên đường MQTT.
+
+Mã `6` (RC-04) và `7` (RC-07) là yêu cầu `[deviation]`, firmware chưa gửi.
+
+**Giờ của sự kiện** (`events` khi relay đổi trạng thái, `device/{did}/action`, `alarm`): có trường `timestamp` (UTC epoch) khi đồng hồ tin cậy và bỏ hẳn trường này khi chưa. Backend (`eventTime()` trong `broker.js`) dùng giờ gateway khi giá trị hợp lệ và cũ hơn 10 s; ngược lại (vắng, `0`, ngoài biên, mới trong 10 s hoặc ở tương lai) dùng giờ nhận. Nhờ vậy sự kiện được broker giữ lúc backend ngủ vẫn ghi đúng lúc xảy ra.
 
 **`status`** (retained): `"online"` / `"offline"` (LWT).
 
@@ -3431,6 +3459,7 @@ Hệ thống bảo mật ở 3 cấp độ: Backend API, MQTT Broker, và ESP32 
   1. Ký firmware: `python3 scripts/ota/sign_firmware.py firmware/build/smart_clock_gateway.bin -k <path_to_private_key.pem> -o /tmp/fw.signed.bin`.
   2. Thử upload bản chưa ký: `curl -i -X POST -H "X-API-Key: <key>" --data-binary @firmware/build/smart_clock_gateway.bin http://<ip>/api/system/ota` → xác nhận `403`.
   3. Upload bản đã ký `/tmp/fw.signed.bin` → xác nhận `200 OK`, theo dõi Serial Monitor 120 s thấy `[SUP] OTA app marked VALID after 120s (7/7 tasks healthy)`.
+- **Rủi ro còn lại — Secure Boot chưa bật:** fw 2.4.0 không bật Secure Boot và Flash Encryption. Chữ ký ECDSA-P256 chỉ được kiểm tra khi nạp qua `POST /api/system/ota`; ROM và bootloader không kiểm tra chữ ký lúc khởi động. Vì vậy người cầm được thiết bị có thể nạp firmware bất kỳ qua cáp USB, hoặc đọc flash để lấy bí mật trong NVS (mật khẩu Wi-Fi, API key). Chấp nhận trong phạm vi đồ án vì cần tiếp cận vật lý; lý do chưa bật ở §12.4.2.
 
 #### 12.4.2 NVS Encryption — Cảnh báo độ phức tạp
 

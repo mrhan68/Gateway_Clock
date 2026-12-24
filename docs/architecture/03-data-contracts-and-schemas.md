@@ -124,12 +124,13 @@ typedef struct {
     char     device_id[32]; // "relay_1", "relay_2", ...
     bool     state;         // true: ON, false: OFF
     char     reason[32];    // "MANUAL_CMD", "RULE_TRIGGER", "SAFETY_CUTOFF", "SENSOR_OFFLINE"
-    uint32_t timestamp;     // UNIX epoch
+    uint32_t timestamp;     // UTC epoch; 0 khi chưa có giờ tin cậy
+    int64_t  monotonic_time_us; // esp_timer_get_time() lúc chuyển mạch
 } relay_state_changed_t;
 
 // Payload yêu cầu điều khiển (EVT_DEVICE_COMMAND_REQUEST)
 typedef struct {
-    char     command_id[36];       // UUID v4 định danh lệnh duy nhất
+    char     command_id[40];       // UUID v4 định danh lệnh duy nhất
     char     target_device_id[32]; // Thiết bị nhận lệnh
     char     action[32];           // "ON", "OFF", "SET:75", "TOGGLE"
     uint32_t ttl_seconds;          // Thời hạn hiệu lực của lệnh (mặc định 60s)
@@ -138,17 +139,17 @@ typedef struct {
 
 // Payload phản hồi kết quả thực thi lệnh (EVT_COMMAND_RESPONSE)
 typedef struct {
-    char     command_id[36];       // Khớp chính xác với command_id của yêu cầu
+    char     command_id[40];       // Khớp chính xác với command_id của yêu cầu
     char     target_device_id[32]; // Thiết bị thực thi
     bool     success;              // true nếu hoàn thành, false nếu có lỗi
-    int      error_code;           // 0: OK, 1: TIMEOUT, 2: INVALID_CMD, 3: EXPIRED
+    int      error_code;           // 0..5, xem bảng mã ở mục 4.2 (mã 3 có hai nghĩa)
     char     message[64];          // Thông điệp kết quả
-    uint32_t executed_at;          // Thời điểm thực thi xong
+    uint32_t executed_at;          // UTC epoch; 0 khi chưa có giờ tin cậy
 } command_ack_t;
 
 // Payload hành động do Rule Engine kích hoạt (EVT_RULE_ACTION_REQUEST)
 typedef struct {
-    char     command_id[36];       // Tự sinh UUID cho action
+    char     command_id[40];       // Tự sinh UUID cho action
     char     target_device_id[32]; // Thiết bị mục tiêu
     union {
         char command[32];          // "ON", "OFF", "SET:75"
@@ -307,7 +308,11 @@ Toàn bộ thông điệp sử dụng chuẩn mã hóa chuỗi JSON UTF-8:
 ```
   - Hỗ trợ cả `"command"`/`"action"` và `"issued_at"`/`"timestamp"`. Từ chối retained, thiếu trường, hoặc `issued_at < 1704067200`.
   - `ttl_seconds` kẹp trong `[1, 300]` s (mặc định `60` s); `MAX_FUTURE_S = 300` s.
-  - Khử trùng ring **16 slot** (`MQTT_CMD_GUARD_RING_SIZE = 16`): `IN_FLIGHT` < 5 s bỏ qua âm thầm, `ack_ready` phát lại nguyên ACK cũ.
+  - **Lệnh trùng `command_id`** (ring nhớ **16 lệnh** gần nhất, `MQTT_CMD_GUARD_RING_SIZE = 16`):
+    - Lệnh trước đã có kết quả: gateway **gửi lại đúng ACK đã lưu** và **không thực thi lại**. Bước này chạy trước khi xét TTL, nên lệnh trùng đã quá hạn vẫn nhận ACK cũ. ACK `EXPIRED` cũng được lưu và gửi lại như vậy; ACK `INVALID_CMD` thì không lưu.
+    - Lệnh trước đang chạy, chưa quá 5 s: bỏ qua, không gửi ACK.
+    - Lệnh trước quá 5 s vẫn chưa có ACK: xét lại như lệnh mới, gồm cả TTL.
+  - Đồng hồ chưa tin cậy: TTL tính theo neo là `issued_at` của lệnh hợp lệ đầu tiên cộng thời gian đơn điệu đã trôi qua.
 
 #### Command ACK Uplink (`gateway/{id}/device/{did}/command_ack`):
 ```json
@@ -317,11 +322,31 @@ Toàn bộ thông điệp sử dụng chuẩn mã hóa chuỗi JSON UTF-8:
   "state": "ON",
   "success": true,
   "error_code": 0,
-  "message": "OK",
+  "message": "Relay turned ON successfully",
   "executed_at": 1765612801
 }
 ```
-  - `error_code` (`mqtt_cmd_guard.h`): `0` = OK, `1` = TIMEOUT, `2` = `INVALID_CMD`, `3` = `EXPIRED`.
+
+`relay_id` và `state` chỉ có trong ACK của relay. `executed_at` là UTC epoch (giây) khi đồng hồ gateway tin cậy (`rtc_is_valid()`). Khi chưa có giờ tin cậy, ACK từ relay và ACK `INVALID_CMD` gửi `0`; ACK `EXPIRED` gửi giờ ước lượng theo neo tương đối của bộ lọc lệnh. Trường này không bao giờ mang uptime.
+
+| `error_code` | Nơi phát | Ý nghĩa | `message` |
+|:---:|---|---|---|
+| `0` | `relay_controller.c` | Thực thi thành công | `Relay turned ON successfully` / `Relay turned OFF successfully` |
+| `1` | — | `TIMEOUT`: có định nghĩa trong `mqtt_cmd_guard.h` nhưng fw 2.4.0 không gửi | — |
+| `2` | `mqtt_cmd_guard.c` | `INVALID_CMD`: bản tin retained, thiếu trường, hoặc `issued_at < 1704067200` | `INVALID_CMD` |
+| `2` | `relay_controller.c` | Action không hỗ trợ trên relay hợp lệ | `Unsupported action` |
+| `3` | `mqtt_cmd_guard.c` | `EXPIRED`: quá hạn TTL hoặc lệch tương lai > 300 s | `EXPIRED` |
+| `3` | `relay_controller.c` | `ERR_RELAY_INTERLOCK_CONFLICT`: bật sưởi khi quạt đang bật | `Cannot turn ON Heater while Fan is running` |
+| `4` | `relay_controller.c` | `ERR_RELAY_DWELL_LOCKED`: máy nén (relay 3) chưa đủ 180 s nghỉ | `Compressor dwell locked (180s)` |
+| `5` | `relay_controller.c` | `ERR_RELAY_LOCKOUT_ACTIVE`: sưởi (relay 2) đang bị khoá an toàn 300 s | `Heater safety lockout active (300s)` |
+
+**Mã `3` có hai nghĩa** (`EXPIRED` và xung đột interlock), nên bên nhận phải đọc thêm `message` để phân biệt: chỉ lệnh quá hạn mới có `message` đúng bằng `"EXPIRED"`.
+
+Lệnh MQTT hợp lệ nhưng gửi tới thiết bị không phải relay của gateway thì **không có ACK**: `relay_controller.c` bỏ qua lệnh đó. Lỗi `Invalid target device ID` (mã `2`) không phát sinh trên đường MQTT.
+
+#### Giờ của sự kiện (`events`, `device/{did}/action`, `alarm`)
+
+Bản tin relay đổi trạng thái, rule kích hoạt và báo thức có trường `timestamp` (UTC epoch) khi đồng hồ tin cậy, và bỏ hẳn trường này khi chưa. Backend (`eventTime()` trong `broker.js`) dùng giờ gateway khi giá trị hợp lệ và cũ hơn 10 s; ngược lại (vắng, `0`, ngoài biên, mới trong 10 s hoặc ở tương lai) dùng giờ nhận. Nhờ vậy sự kiện được broker giữ lúc backend ngủ vẫn ghi đúng lúc xảy ra.
 
 #### Batch Backfill Uplink (`gateway/{id}/telemetry/batch`):
 ```json
@@ -445,7 +470,7 @@ typedef struct __attribute__((packed)) {
 ## 7. Hợp Đồng Xác Thực Web LAN (`VD-09`)
 
 - Mọi endpoint `/api/*` trên mạng LAN bắt buộc header `X-API-Key` (8–32 ký tự, so sánh thời gian hằng `constant_time_eq()`). Thiếu hoặc sai key → `HTTP 401 Unauthorized`.
-- Ngoại lệ SoftAP (`192.168.4.1`) chỉ áp dụng cho luồng provisioning (`GET /api/status` & `POST /save` khi chưa cấu hình Wi-Fi, `GET /scan`, `/api/wifi/*`).
+- Ngoại lệ cho máy khách nối qua SoftAP (`192.168.4.1`), phục vụ luồng provisioning: `GET /scan`, `POST /save` và `/api/wifi/*` không cần key; `GET /api/status` chỉ miễn key khi gateway chưa cấu hình Wi-Fi. Mọi endpoint khác vẫn cần key.
 - Dashboard LAN giữ key ở `localStorage.k`, tự gửi kèm header `X-API-Key`.
 - `POST /api/system/web_lan` (cần `X-API-Key`): body `{"enabled": true|false}`, lưu NVS key `web_lan_en` (mặc định `true`). Khi `false`, truy cập LAN trả `HTTP 403 Forbidden` (`{"error":"Web LAN disabled"}`) và HTTP server tự dừng nếu không ở chế độ SoftAP.
 - Lệnh Serial CLI tương ứng: `config set weblan <on|off>`.
