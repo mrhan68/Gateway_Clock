@@ -273,6 +273,36 @@ describe('Đợt 1 backend', () => {
       for (const [, o] of mockMqttClient.subscribe.mock.calls) expect(o.qos).toBe(1);
     });
 
+    test('persistent session uses MQTT 5 with a 7-day expiry (MQTT 3.x sessions last 2 h on EMQX Serverless)', async () => {
+      await broker.stopBroker();
+      process.env.MQTT_CLIENT_ID = 'smartclock-backend-render';
+      mqtt.connect.mockClear();
+      await broker.startBroker();
+      const opts = mqtt.connect.mock.calls[0][1];
+      expect(opts.protocolVersion).toBe(5);
+      expect(opts.properties.sessionExpiryInterval).toBe(7 * 24 * 3600);
+    });
+
+    test('going to sleep swaps live telemetry for backfill batches; a refused swap does not block', async () => {
+      await broker.stopBroker();
+      process.env.MQTT_CLIENT_ID = 'smartclock-backend-render';
+      await broker.startBroker();
+      const { subscribe, unsubscribe, connected } = mockMqttClient;
+      try {
+        mockMqttClient.connected = true;
+        mockMqttClient.unsubscribe = jest.fn((_t, cb) => cb && cb());
+        mockMqttClient.subscribe = jest.fn((_t, _o, cb) => cb && cb(new Error('refused')));
+        mockMqttClient.end.mockClear();
+        await Promise.all([broker.stopBroker(), broker.stopBroker()]); // SIGINT + SIGTERM
+        expect(mockMqttClient.end).toHaveBeenCalledTimes(1);
+        expect(mockMqttClient.unsubscribe).toHaveBeenCalledWith('gateway/+/ble/discovered', expect.any(Function));
+        expect(mockMqttClient.unsubscribe).toHaveBeenCalledWith('gateway/+/telemetry/#', expect.any(Function));
+        expect(mockMqttClient.subscribe).toHaveBeenCalledWith('gateway/+/telemetry/batch', { qos: 1 }, expect.any(Function));
+      } finally {
+        Object.assign(mockMqttClient, { subscribe, unsubscribe, connected });
+      }
+    });
+
     test('MQTT_CLIENT_ID unset → random id and clean session (local dev must not steal Render session)', async () => {
       await broker.stopBroker();
       mqtt.connect.mockClear();

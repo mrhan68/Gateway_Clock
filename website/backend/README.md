@@ -129,7 +129,7 @@ gateway/{gateway_id}/device/{device_id}/command     ← Backend → Gateway (dev
    - `JWT_SECRET` — any random string
    - `PORT` — `3000`
 5. Set the build command: `npm install && npx prisma generate && npx prisma db push`
-6. Set the start command: `npm start`
+6. Set the start command: `node src/app.js` (not `npm start`, which may keep SIGTERM from the server)
 
 ### Deploy Mosquitto separately (optional)
 

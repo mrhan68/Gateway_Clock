@@ -6,7 +6,8 @@ services:
     region: singapore
     plan: free
     buildCommand: npm ci && npx prisma generate
-    startCommand: npx prisma db push && npm start
+    # exec: node must receive SIGTERM itself, otherwise the MQTT session is not prepared for sleep
+    startCommand: npx prisma db push && exec node src/app.js
     healthCheckPath: /health
     envVars:
       - key: NODE_ENV

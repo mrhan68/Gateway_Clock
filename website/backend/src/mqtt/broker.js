@@ -20,6 +20,17 @@ const {
 
 let mqttClient = null;
 let isRunning = false;
+let persistentSession = false;
+let stopping = null;
+let mqttMsgQueue = Promise.resolve();
+
+// EMQX Serverless drops an MQTT 3.x session after a fixed 2 hours; an MQTT 5 client asks for its own
+// expiry. The broker may grant less (reported in CONNACK).
+const SESSION_EXPIRY_S = 7 * 24 * 3600;
+const STOP_TIMEOUT_MS = 8000; // Render allows 30 s between SIGTERM and SIGKILL
+const LIVE_TELEMETRY_TOPIC = 'gateway/+/telemetry/#';
+const BATCH_TELEMETRY_TOPIC = 'gateway/+/telemetry/batch';
+const DISCOVERED_TOPIC = 'gateway/+/ble/discovered';
 
 const DAY_NAMES = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
 
@@ -52,7 +63,7 @@ const MAC_RE = /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/;
 // backend at 9 filters. Messages the backend itself publishes that also match (device/+/command,
 // config/*) fall through the dispatcher untouched.
 const SUBSCRIBE_TOPICS = [
-  'gateway/+/telemetry/#',          // telemetry, telemetry/batch
+  LIVE_TELEMETRY_TOPIC,             // telemetry, telemetry/batch
   'gateway/+/device/+/+',           // device/<id>/action, device/<id>/command_ack
   'gateway/+/+/sync',               // schedule/sync, rules/sync
   'gateway/+/events',
@@ -60,7 +71,7 @@ const SUBSCRIBE_TOPICS = [
   'gateway/+/alarm',
   'gateway/+/announce',
   'gateway/+/system/factory_reset',
-  'gateway/+/ble/discovered'
+  DISCOVERED_TOPIC
 ];
 // Filters used before SUBSCRIBE_TOPICS (now covered by its wildcards).
 const LEGACY_SUBSCRIBE_TOPICS = [
@@ -373,15 +384,24 @@ async function startBroker() {
   if (!fixedClientId && process.env.NODE_ENV === 'production') {
     console.warn('[MQTT] MQTT_CLIENT_ID is not set: gateway events sent while this server sleeps are lost');
   }
+  persistentSession = Boolean(fixedClientId);
   mqttClient = mqtt.connect(brokerUri, {
     username,
     password,
     clientId: fixedClientId || 'backend_' + crypto.randomBytes(4).toString('hex'),
-    clean: !fixedClientId
+    clean: !fixedClientId,
+    ...(fixedClientId
+      ? { protocolVersion: 5, properties: { sessionExpiryInterval: SESSION_EXPIRY_S } }
+      : {})
   });
 
-  mqttClient.on('connect', () => {
+  mqttClient.on('connect', (connack) => {
     console.log('[MQTT] Connected to external broker');
+    if (persistentSession && connack) {
+      const granted = connack.properties && connack.properties.sessionExpiryInterval;
+      console.log(`[MQTT] Session ${connack.sessionPresent ? 'resumed' : 'new (nothing was kept)'}, ` +
+        `kept for ${granted ?? SESSION_EXPIRY_S} s while offline`);
+    }
     isRunning = true;
     // A persistent session (fixed clientId) still holds the pre-wildcard filters; drop them first so
     // the new filters fit in the broker's 10-subscription quota.
@@ -389,14 +409,15 @@ async function startBroker() {
     for (const t of SUBSCRIBE_TOPICS) mqttClient.subscribe(t, { qos: 1 });
   });
 
-  // A SUBACK code of 128 means the broker refused a subscription (e.g. over its per-client quota).
+  // A SUBACK code of 128 or more (MQTT 5 has several) means the broker refused a subscription,
+  // e.g. over its per-client quota.
   mqttClient.on('packetreceive', (pkt) => {
-    if (pkt && pkt.cmd === 'suback' && Array.isArray(pkt.granted) && pkt.granted.includes(128)) {
-      console.error('[MQTT] Broker refused a subscription (SUBACK 128):', JSON.stringify(pkt.granted));
+    if (pkt && pkt.cmd === 'suback' && Array.isArray(pkt.granted) && pkt.granted.some((c) => c >= 128)) {
+      console.error('[MQTT] Broker refused a subscription (SUBACK >= 128):', JSON.stringify(pkt.granted));
     }
   });
 
-  let mqttMsgQueue = Promise.resolve();
+  mqttMsgQueue = Promise.resolve();
   mqttClient.on('message', (topic, message) => {
     const payload = message.toString();
     mqttMsgQueue = mqttMsgQueue
@@ -1342,17 +1363,67 @@ async function isGatewayOnline(gatewayId) {
   return gw ? gw.status === 'online' : false;
 }
 
-async function stopBroker() {
-  if (mqttClient) {
-    if (typeof mqttClient.removeAllListeners === 'function') {
-      mqttClient.removeAllListeners('connect');
-      mqttClient.removeAllListeners('message');
-      mqttClient.removeAllListeners('error');
+/**
+ * Before sleeping, stop periodic messages (readings, discovered sensors) from filling the 1000-message
+ * offline queue, which would push out relay events. SD backfill batches (QoS 1) stay subscribed. The next
+ * connect restores the filters.
+ */
+async function prepareSessionForSleep(client) {
+  const call = (fn, ...args) => new Promise((resolve, reject) => {
+    client[fn](...args, (err) => (err ? reject(err) : resolve()));
+  });
+  let timer;
+  const timeout = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error('timed out, some messages may be lost')), STOP_TIMEOUT_MS);
+  });
+  const swapFilters = async () => {
+    // Batches are subscribed before the live wildcard goes, so none falls in between; dropping the
+    // discovered topic first keeps the session under the 10-subscription quota.
+    await call('unsubscribe', DISCOVERED_TOPIC);
+    try {
+      await call('subscribe', BATCH_TELEMETRY_TOPIC, { qos: 1 });
+    } finally {
+      await call('unsubscribe', LIVE_TELEMETRY_TOPIC);
     }
-    mqttClient.end();
-    mqttClient = null;
-    isRunning = false;
+  };
+  const work = async () => {
+    try {
+      await swapFilters();
+    } catch (err) {
+      console.error('[MQTT] Could not switch to the sleep subscriptions:', err.message);
+    }
+    await mqttMsgQueue; // already acknowledged messages must reach the database
+  };
+  try {
+    await Promise.race([work(), timeout]);
+  } catch (err) {
+    console.error('[MQTT] Shutdown wait:', err.message);
+  } finally {
+    clearTimeout(timer);
   }
+}
+
+async function closeClient() {
+  const client = mqttClient;
+  if (persistentSession && client.connected) await prepareSessionForSleep(client);
+  if (typeof client.removeAllListeners === 'function') {
+    client.removeAllListeners('connect');
+    client.removeAllListeners('message');
+    client.removeAllListeners('error');
+  }
+  // A message arriving while the client closes can still raise an error; unhandled it would end the process.
+  if (typeof client.on === 'function') client.on('error', () => {});
+  client.end();
+  mqttClient = null;
+  isRunning = false;
+}
+
+/** Safe to call twice (SIGINT and SIGTERM): both calls wait for the same shutdown. */
+async function stopBroker() {
+  if (stopping) return stopping;
+  if (!mqttClient) return undefined;
+  stopping = closeClient().finally(() => { stopping = null; });
+  return stopping;
 }
 
 module.exports = {
