@@ -468,7 +468,11 @@ async function startBroker() {
   });
 }
 
-/** Route one message to its handler. Resolves to false only when a batch could not be stored. */
+/**
+ * Route one message to its handler. Resolves to false only when a batch could not be stored.
+ * A handler must not wait for the broker to acknowledge something it publishes: the client reads nothing
+ * more from the link until this resolves, so that acknowledgement would never arrive and ingest would stop.
+ */
 async function dispatch(topic, message) {
   const payload = message.toString();
   try {
@@ -1222,7 +1226,7 @@ async function handleGatewayFactoryReset(gatewayId, payload) {
     });
     await ensureGatewayRelays(gatewayId);
     discoveredStore.delete(gatewayId);
-    await clearRetainedConfig(gatewayId);
+    clearRetainedConfig(gatewayId); // not awaited, see dispatch()
     console.log(`[MQTT] Gateway '${gatewayId}' factory reset: unclaimed, rules/schedules/devices removed`);
   } catch (err) {
     console.error('[MQTT] Failed to process factory reset:', err.message);
@@ -1353,7 +1357,7 @@ async function handleScheduleSyncFromGateway(gatewayId, payload) {
       }
     });
 
-    await publishScheduleConfig(gatewayId);
+    await publishScheduleConfig(gatewayId, { waitForAck: false });
   } catch (err) {
     console.error('[MQTT] Failed to sync schedules from gateway:', err.message);
   }
@@ -1398,13 +1402,14 @@ async function handleRulesSyncFromGateway(gatewayId, payload) {
       }
     });
 
-    await publishScheduleConfig(gatewayId);
+    await publishScheduleConfig(gatewayId, { waitForAck: false });
   } catch (err) {
     console.error('[MQTT] Failed to sync rules from gateway:', err.message);
   }
 }
 
 // FSD BE-07 (Q6): publishes exactly what the user created — nothing is added by the backend.
+// waitForAck: false resolves once the messages are handed to the client (needed inside a message handler).
 async function publishScheduleConfig(gatewayId, options = {}) {
   let schedules = [];
   let rules = [];
@@ -1485,7 +1490,8 @@ async function publishScheduleConfig(gatewayId, options = {}) {
     updated_at: Math.floor(Date.now() / 1000)
   });
 
-  const scheduleOk = await new Promise((resolve) => {
+  const waitForAck = options.waitForAck !== false;
+  const schedulePublished = new Promise((resolve) => {
     mqttClient.publish(topic, payload, { qos: 1, retain: true }, (err) => {
       if (err) {
         console.error('[MQTT] Failed to publish schedule config:', err.message);
@@ -1495,9 +1501,9 @@ async function publishScheduleConfig(gatewayId, options = {}) {
       }
     });
   });
-
+  const scheduleOk = waitForAck ? await schedulePublished : true;
   // GOAL-013: the full config also carries the retained BLE device list.
-  if (!options.skipDevices) await publishDevicesConfig(gatewayId);
+  if (!options.skipDevices) await publishDevicesConfig(gatewayId, { waitForAck });
   return scheduleOk;
 }
 
@@ -1505,7 +1511,7 @@ async function publishScheduleConfig(gatewayId, options = {}) {
  * GOAL-013 — retained gateway/<id>/config/devices, QoS 1:
  * {devices:[{device_id, mac_address|""}], updated_at}. Source of truth is the BLE Device table.
  */
-async function publishDevicesConfig(gatewayId) {
+async function publishDevicesConfig(gatewayId, { waitForAck = true } = {}) {
   let bleDevices = [];
   try {
     if (prisma.device && typeof prisma.device.findMany === 'function') {
@@ -1525,7 +1531,7 @@ async function publishDevicesConfig(gatewayId) {
     devices: bleDevices.map((d) => ({ device_id: d.deviceId, mac_address: d.macAddress || '' })),
     updated_at: Math.floor(Date.now() / 1000)
   });
-  return new Promise((resolve) => {
+  const published = new Promise((resolve) => {
     mqttClient.publish(`gateway/${gatewayId}/config/devices`, payload, { qos: 1, retain: true }, (err) => {
       if (err) {
         console.error('[MQTT] Failed to publish devices config:', err.message);
@@ -1535,6 +1541,7 @@ async function publishDevicesConfig(gatewayId) {
       }
     });
   });
+  return waitForAck ? published : true;
 }
 
 async function isGatewayOnline(gatewayId) {

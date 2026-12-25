@@ -15,6 +15,8 @@ let mockEventGate = null;
 let mockDbUp = true;
 let mockSessionPresent = true;
 let mockRefuseSubscriptions = false;
+let mockAckPublishes = false; // whether the first connection acknowledges what the backend publishes
+let mockGateway = null;
 const mockIn = (cond, v) => !cond || cond.in.some((x) => (x instanceof Date ? x.getTime() === v.getTime() : x === v));
 const mockPrisma = {
   telemetryLog: {
@@ -35,9 +37,19 @@ const mockPrisma = {
   eventLog: { create: jest.fn(async ({ data }) => { if (mockEventGate) await mockEventGate; mockDb.eventLog.push(data); return data; }) },
   device: {
     findFirst: jest.fn(async ({ where }) => mockDb.devices.find((d) => d.deviceId === where.deviceId) || null),
-    update: jest.fn(async ({ where, data }) => Object.assign(mockDb.devices.find((d) => d.id === where.id), data))
+    update: jest.fn(async ({ where, data }) => Object.assign(mockDb.devices.find((d) => d.id === where.id), data)),
+    findMany: jest.fn(async () => []),
+    deleteMany: jest.fn(async () => ({ count: 0 })),
+    createMany: jest.fn(async () => ({ count: 4 }))
   },
-  gateway: { updateMany: jest.fn(async () => ({ count: 1 })) },
+  gateway: {
+    updateMany: jest.fn(async () => ({ count: 1 })),
+    findUnique: jest.fn(async () => mockGateway),
+    findFirst: jest.fn(async () => mockGateway),
+    update: jest.fn(async ({ data }) => Object.assign(mockGateway, data))
+  },
+  automationRule: { findMany: jest.fn(async () => []), deleteMany: jest.fn(async () => ({ count: 0 })) },
+  schedule: { findMany: jest.fn(async () => []), deleteMany: jest.fn(async () => ({ count: 0 })) },
   $queryRaw: jest.fn(async () => { if (!mockDbUp) throw new Error('unreachable'); return [1]; })
 };
 jest.mock('@prisma/client', () => ({ PrismaClient: jest.fn(() => mockPrisma) }));
@@ -74,6 +86,8 @@ beforeEach(async () => {
   mockFindError = null;
   mockSessionPresent = true;
   mockRefuseSubscriptions = false;
+  mockAckPublishes = false;
+  mockGateway = { id: GW, userId: 'u1', claimCode: null, status: 'online' };
   mockEventGate = null;
   mockDbUp = true;
   broker.setStoreRetry({ delaysMs: [5, 5], reconnectMs: 40 });
@@ -88,7 +102,7 @@ beforeEach(async () => {
       if (p.cmd === 'connect') { conns.push(sock); reply({ cmd: 'connack', reasonCode: 0, sessionPresent: mockSessionPresent && conns.length > 1 }); }
       if (p.cmd === 'subscribe') reply({ cmd: 'suback', messageId: p.messageId, granted: p.subscriptions.map(() => (mockRefuseSubscriptions ? 0x97 : 1)) });
       if (p.cmd === 'unsubscribe') reply({ cmd: 'unsuback', messageId: p.messageId, granted: p.unsubscriptions.map(() => 0) });
-      if (p.cmd === 'publish' && conns.length > 1) reply({ cmd: 'puback', messageId: p.messageId, reasonCode: 0 });
+      if (p.cmd === 'publish' && (mockAckPublishes || conns.length > 1)) reply({ cmd: 'puback', messageId: p.messageId, reasonCode: 0 });
       if (p.cmd === 'puback') pubacks.push(p.messageId);
     });
     sock.on('data', (d) => parser.parse(d));
@@ -350,4 +364,29 @@ test('a subscription refused by the broker is reported in the log', async () => 
     .filter((c) => /refus|reject|denied/i.test(c.join(' '))).length;
   await broker.startBroker();
   await until(() => reports() >= broker.SUBSCRIBE_TOPICS.length);
+});
+
+// The client reads nothing more from the link until the current message is handled, so a handler that waits for
+// the broker to acknowledge its own publish would wait for ever and stop all ingest.
+test.each([
+  ['a factory reset', 'system/factory_reset', '{"reason":"factory_reset"}'],
+  ['a schedule sync', 'schedule/sync', '{"schedules":[]}'],
+  ['a rule sync', 'rules/sync', '{"rules":[]}']
+])('%s, which publishes the config back, does not block the messages behind it', async (_name, path, payload) => {
+  mockAckPublishes = true;
+  send(201, payload, false, `gateway/${GW}/${path}`);
+  send(202, batch(0, 1));
+  await until(() => pubacks.length === 2);
+  expect(pubacks).toEqual([201, 202]);
+  for (const part of ['schedule', 'devices']) {
+    await until(() => received.some((p) => p.cmd === 'publish' && p.retain && p.topic === `gateway/${GW}/config/${part}`));
+  }
+});
+
+test('the announce after a factory reset stores the new pairing PIN', async () => {
+  mockAckPublishes = true;
+  send(211, '{"reason":"factory_reset"}', false, `gateway/${GW}/system/factory_reset`);
+  send(212, JSON.stringify({ imei: '490154203237518', claim_pin: 'abc234' }), false, `gateway/${GW}/announce`);
+  await until(() => pubacks.includes(212));
+  expect(mockGateway).toMatchObject({ userId: null, status: 'unclaimed', claimCode: 'ABC234' });
 });
