@@ -10,6 +10,7 @@ const {
   consumePendingCommand
 } = require('./relayAliases');
 const alerts = require('../services/alerts');
+const { ensureGatewayRelays } = require('../services/gatewayRelays');
 const {
   LIMITS: TELEMETRY_LIMITS,
   isValidDeviceId,
@@ -1178,6 +1179,7 @@ async function handleGatewayAnnounce(gatewayId, payload) {
         }
       });
     }
+    await ensureGatewayRelays(existing ? existing.id : gwId);
   } catch (err) {
     console.error('[MQTT] Failed to process gateway announce:', err.message);
   }
@@ -1186,7 +1188,7 @@ async function handleGatewayAnnounce(gatewayId, payload) {
 /**
  * FSD §5 BE-17 — the gateway reports a factory reset (WP-07).
  * Unclaims it and deletes its rules, schedules and devices, so nothing old is pushed back down.
- * Clears the retained config/schedule. The next announce (new PIN) makes it claimable again.
+ * The built-in relays come back with their default names. Clears the retained config/schedule. The next announce (new PIN) makes it claimable again.
  */
 async function handleGatewayFactoryReset(gatewayId, payload) {
   try {
@@ -1218,6 +1220,7 @@ async function handleGatewayFactoryReset(gatewayId, payload) {
         }
       });
     });
+    await ensureGatewayRelays(gatewayId);
     discoveredStore.delete(gatewayId);
     await clearRetainedConfig(gatewayId);
     console.log(`[MQTT] Gateway '${gatewayId}' factory reset: unclaimed, rules/schedules/devices removed`);

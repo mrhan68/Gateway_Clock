@@ -4,7 +4,7 @@ import StatusBadge from '../components/StatusBadge'
 import useGatewayRole from '../components/useGatewayRole'
 import ConfirmDialog from '../components/ConfirmDialog'
 import TelemetryChart from '../components/TelemetryChart'
-import { normalizeTelemetry, withoutRelayAliases, lastValueUnit } from '../utils/telemetry'
+import { normalizeTelemetry, relayOf, withoutRelayAliases, lastValueUnit } from '../utils/telemetry'
 import Toast from '../components/Toast'
 import { btnPrimary, btnSecondary, heading, iconBtn, input, list, note } from '../components/styles'
 import { EditDelete, EmptyState, Field, LoadingRows, Modal, ModalActions, NoGateway, Page, PageHeader, Switch, Tabs } from '../components/ui'
@@ -322,7 +322,11 @@ function Devices() {
             >
               Gửi lệnh
             </button>
-            <EditDelete name={device.name} onEdit={() => openEdit(device)} onDelete={() => setDeleteDevice(device)} />
+            <EditDelete
+              name={device.name}
+              onEdit={() => openEdit(device)}
+              onDelete={relayOf(device.device_id) ? undefined : () => setDeleteDevice(device)}
+            />
           </div>
         )}
       </li>

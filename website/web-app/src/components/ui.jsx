@@ -162,21 +162,24 @@ export function Switch({ name, isOn, isPending = false, readOnly, onToggle }) {
   )
 }
 
+/** Leave out onDelete for something that can only be edited. */
 export function EditDelete({ name, onEdit, onDelete }) {
   return (
     <div className="flex">
       <button type="button" onClick={onEdit} className={iconBtn} aria-label={`Sửa ${name}`} title="Sửa">
         <PencilSquareIcon className="w-5 h-5" />
       </button>
-      <button
-        type="button"
-        onClick={onDelete}
-        className={`${iconBtn} hover:!text-rose-400 hover:!bg-rose-500/10`}
-        aria-label={`Xóa ${name}`}
-        title="Xóa"
-      >
-        <TrashIcon className="w-5 h-5" />
-      </button>
+      {onDelete && (
+        <button
+          type="button"
+          onClick={onDelete}
+          className={`${iconBtn} hover:!text-rose-400 hover:!bg-rose-500/10`}
+          aria-label={`Xóa ${name}`}
+          title="Xóa"
+        >
+          <TrashIcon className="w-5 h-5" />
+        </button>
+      )}
     </div>
   )
 }

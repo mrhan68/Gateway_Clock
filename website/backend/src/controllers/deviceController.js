@@ -9,6 +9,7 @@ const broker = require('../mqtt/broker');
 const { getAliasCandidates, recordPendingCommand } = require('../mqtt/relayAliases');
 const { effectiveStatus, effectiveDeviceStatus } = require('../services/onlineStatus');
 const alerts = require('../services/alerts');
+const { ensureGatewayRelays } = require('../services/gatewayRelays');
 const crypto = require('crypto');
 
 function safeParseJson(str, fallback = []) {
@@ -265,6 +266,8 @@ async function deleteDevice(req, res, next) {
     if (ids.length > 1 && typeof prisma.device.deleteMany === 'function') {
       await prisma.device.deleteMany({ where: { gatewayId: gateway_id, deviceId: { in: ids } } });
     }
+    // A built-in relay cannot go away: deleting it only resets its row and removes its rules.
+    if (ids.length > 1) await ensureGatewayRelays(gateway_id);
     if (ruleRefs > 0) {
       // Cascade delete — FSD says "delete device + related rules"
       await prisma.automationRule.deleteMany({ where: ruleWhere });

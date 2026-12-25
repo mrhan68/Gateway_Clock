@@ -4,6 +4,7 @@
 const crypto = require('crypto');
 const prisma = require('../config/prisma');
 const { createError } = require('../middleware/errorHandler');
+const { ensureGatewayRelays } = require('../services/gatewayRelays');
 const broker = require('../mqtt/broker');
 const { effectiveStatus } = require('../services/onlineStatus');
 
@@ -237,6 +238,7 @@ async function claimGateway(req, res, next) {
         lastSeen: now
       }
     });
+    await ensureGatewayRelays(updated.id);
 
     res.status(200).json({
       id: updated.id,

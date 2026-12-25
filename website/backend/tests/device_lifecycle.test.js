@@ -4,7 +4,7 @@
  */
 jest.mock('../src/config/prisma', () => ({
   gateway: { findUnique: jest.fn(), findMany: jest.fn(), updateMany: jest.fn() },
-  device: { findMany: jest.fn(), delete: jest.fn(), deleteMany: jest.fn() },
+  device: { findMany: jest.fn(), delete: jest.fn(), deleteMany: jest.fn(), createMany: jest.fn() },
   automationRule: { count: jest.fn(), deleteMany: jest.fn() },
   alertRule: { deleteMany: jest.fn() },
   alert: { findMany: jest.fn(), updateMany: jest.fn(), create: jest.fn() }

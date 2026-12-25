@@ -2337,6 +2337,10 @@ Backend (Node.js/Express 4, Prisma 5, PostgreSQL trên Aiven, triển khai Rende
 
 **BE-16 — Xoá gateway xoá dữ liệu con.** `EventLog`, `TelemetryLog` có `onDelete: Cascade`. `[deviation]` — đối soát 7.5
 
+**BE-20 — Bốn relay luôn có trong danh sách thiết bị.** Relay gắn liền với phần cứng gateway, nên backend tạo sẵn `relay_1`…`relay_4` (tên mặc định, `actuator`) mỗi khi gateway gửi announce, được claim, vừa reset xưởng (sau bước xoá của BE-17) hoặc khi người dùng xoá một relay. Dòng đã có được giữ nguyên, kể cả tên người dùng đặt; trạng thái bật/tắt để trống đến khi gateway báo. Không tạo rule hay lịch (BE-07) và không tạo cảm biến (BE-09). Web không có nút xoá cho relay.
+- Lý do: sau reset xưởng danh sách trống, form luật chỉ còn relay của luật đầu tiên nên không tạo được luật cho relay khác, và nút bật/tắt trên trang Tổng quan báo lỗi thiếu thiết bị.
+- `[implemented]` — `services/gatewayRelays.js`. Test: `website/backend/tests/gateway_relays.test.js`
+
 **BE-17 — Nhận reset xưởng từ gateway.** Khi nhận `gateway/{id}/system/factory_reset`: gỡ claim (`userId = null`, trạng thái `unclaimed`), xoá rule, lịch, thiết bị của gateway, xoá retained `config/schedule`, ghi `EventLog`. Bản tin announce tiếp theo (PIN mới) mở lại khả năng claim. Backend: `[implemented]` — Đợt 1, `broker.js` `handleGatewayFactoryReset`, test `website/backend/tests/dot1_backend.test.js` › BE-17. Firmware gửi bản tin: `[deviation]` — Đợt 2
 
 ### 5.3 Technology Stack (thực tế)
