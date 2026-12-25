@@ -5,12 +5,14 @@ import { authAPI } from '../api/client'
 import Toast from '../components/Toast'
 import { btnPrimary, btnSecondary, checkbox, input, link } from '../components/styles'
 import { Field } from '../components/ui'
+import { useSlow, WAKING_TEXT } from '../utils/useSlow'
 
 export default function Login() {
   const navigate = useNavigate()
   const location = useLocation()
   const [isRegister, setIsRegister] = useState(false)
   const [loading, setLoading] = useState(false)
+  const slow = useSlow(loading)
   const [notification, setNotification] = useState(null)
   const [showConfig, setShowConfig] = useState(false)
 
@@ -135,6 +137,11 @@ export default function Login() {
             <button type="submit" disabled={loading} className={`${btnPrimary} w-full`}>
               {loading ? 'Đang xử lý…' : isRegister ? 'Tạo tài khoản' : 'Đăng nhập'}
             </button>
+            {slow && (
+              <p role="status" className="text-sm text-zinc-400">
+                {WAKING_TEXT}
+              </p>
+            )}
           </form>
           <p className="mt-5 text-sm text-zinc-400">
             {isRegister ? 'Đã có tài khoản?' : 'Chưa có tài khoản?'}{' '}

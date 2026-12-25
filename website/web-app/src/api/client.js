@@ -10,6 +10,10 @@ export const getBaseURL = () => {
   return rawUrl.replace(/\/+$/, '')
 }
 
+// The free hosting tier puts the server to sleep; waking it takes about a minute. Sign-in calls wait that
+// long in a single request: a refresh cookie works once, so giving up and asking again could end the session.
+const WAKE_TIMEOUT_MS = 90000
+
 const api = axios.create({
   baseURL: getBaseURL(),
   timeout: 10000,
@@ -35,15 +39,20 @@ const clearSession = () => setSession(null, null)
 export const refreshSession = () => {
   if (!refreshPromise) {
     refreshPromise = axios
-      .post(`${getBaseURL()}/auth/refresh`, null, { withCredentials: true, timeout: 10000 })
+      .post(`${getBaseURL()}/auth/refresh`, null, { withCredentials: true, timeout: WAKE_TIMEOUT_MS })
       .then((res) => {
         if (!res.data?.access_token) throw new Error('No access token')
         setSession(res.data.access_token, res.data.user || currentUser)
         return res.data.access_token
       })
       .catch((err) => {
-        clearSession()
-        if (err && typeof err === 'object') err.refreshFailed = true
+        // Only the server's refusal ends the session; no answer (asleep, offline) does not.
+        const refused = err?.response?.status === 401 || err?.response?.status === 403
+        if (refused) clearSession()
+        if (err && typeof err === 'object') {
+          err.refreshFailed = true
+          err.sessionRefused = refused
+        }
         throw err
       })
       .finally(() => {
@@ -120,7 +129,7 @@ api.interceptors.response.use(
       } catch (retryErr) {
         // Raw axios error = refresh failed; normalized object = retried request failed.
         const refreshFailed = Boolean(retryErr?.refreshFailed || retryErr?.isAxiosError)
-        if (refreshFailed || retryErr?.status === 401) {
+        if (retryErr?.sessionRefused || retryErr?.status === 401) {
           clearSession()
           goToLogin()
         }
@@ -197,12 +206,16 @@ export const healthCheck = () => api.get('/health')
 // ─── Authentication API ───
 export const authAPI = {
   login: async (username, password) => {
-    const res = await api.post('/auth/login', { username, password })
+    const res = await api.post('/auth/login', { username, password }, { timeout: WAKE_TIMEOUT_MS })
     setSession(res.data?.access_token, res.data?.user)
     return res.data
   },
   register: async (username, password, email, consent) => {
-    const res = await api.post('/auth/register', { username, password, email, consent: consent === true })
+    const res = await api.post(
+      '/auth/register',
+      { username, password, email, consent: consent === true },
+      { timeout: WAKE_TIMEOUT_MS },
+    )
     setSession(res.data?.access_token, res.data?.user)
     return res.data
   },
@@ -210,14 +223,15 @@ export const authAPI = {
     const res = await api.get('/auth/me')
     return res.data
   },
-  // Silent session restore from the httpOnly refresh cookie. Resolves true/false.
+  // Silent session restore from the httpOnly refresh cookie. Resolves 'ok', 'refused' (sign in
+  // again) or 'unreachable' (no usable answer: the session may still be valid).
   restore: async () => {
-    if (accessToken) return true
+    if (accessToken) return 'ok'
     try {
       await refreshSession()
-      return true
-    } catch {
-      return false
+      return 'ok'
+    } catch (err) {
+      return err?.sessionRefused ? 'refused' : 'unreachable'
     }
   },
   logout: async () => {
