@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from 'react'
-import { Navigate, useLocation } from 'react-router-dom'
+import { Link, Navigate, useLocation } from 'react-router-dom'
 import { authAPI } from '../api/client'
 import { useSlow, WAKING_TEXT } from '../utils/useSlow'
-import { btnSecondary } from './styles'
+import { btnSecondary, link } from './styles'
 
 export default function ProtectedRoute({ children }) {
   const location = useLocation()
@@ -40,6 +40,9 @@ export default function ProtectedRoute({ children }) {
         <button type="button" onClick={() => setState('restoring')} className={btnSecondary}>
           Thử lại
         </button>
+        <Link to="/login" state={{ from: location }} className={link}>
+          Đến trang đăng nhập
+        </Link>
       </div>
     )
   }
