@@ -369,7 +369,8 @@ static void on_device_offline_alert(const gateway_event_t *evt)
 {
     if (evt != NULL && evt->data != NULL && evt->len >= sizeof(device_alert_t)) {
         const device_alert_t *alert = (const device_alert_t *)evt->data;
-        if (alert->alert_type == ALERT_SENSOR_OFFLINE) {
+        // Cảm biến FAULTY (ALERT_SENSOR_CORRUPTED) có cùng tác động như mất kết nối
+        if (alert->alert_type == ALERT_SENSOR_OFFLINE || alert->alert_type == ALERT_SENSOR_CORRUPTED) {
             // Nếu rơ-le 2 (Heater) đang BẬT -> Ngắt khẩn cấp tức thì (0ms trễ)
             if (relay_controller_get_state(2)) {
                 ESP_LOGE(TAG, "[FAIL-SAFE] Offline alert for sensor '%s' while Heater active! Emergency shutoff.", alert->device_id);

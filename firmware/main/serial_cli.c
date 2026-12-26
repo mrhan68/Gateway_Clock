@@ -395,8 +395,15 @@ static void handle_command(char *cmd_line)
             strncpy(r.device_id, sensor, sizeof(r.device_id) - 1);
             strncpy(r.target_device_id, target, sizeof(r.target_device_id) - 1);
             strncpy(r.action_command, cmd, sizeof(r.action_command) - 1);
-            rule_engine_add_rule(&r);
-            printf("OK: Rule #%d added.\n", id);
+            int conflict_id = 0;
+            if (rule_engine_add_rule(&r)) {
+                printf("OK: Rule #%d added.\n", id);
+            } else if (rule_engine_find_conflict(&r, &conflict_id)) {
+                printf("Error: Rule #%d conflicts with rule #%d (same sensor, metric and relay, "
+                       "overlapping trigger range). Not added.\n", id, conflict_id);
+            } else {
+                printf("Error: Rule #%d not added (rule table full, max %d).\n", id, MAX_RULES);
+            }
         } else {
             printf("Usage: rule add <id> <sensor_id> <GT|LT> <threshold> <target_id> <action_cmd> [temperature|humidity]\n");
         }

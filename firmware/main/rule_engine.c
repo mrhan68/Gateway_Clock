@@ -169,6 +169,12 @@ static void save_rules_to_storage(void)
     }
 }
 
+/* A rule whose command is OFF: it sends nothing on release and does not mirror the relay state. */
+static bool is_off_rule(const automation_rule_t *r)
+{
+    return strcasecmp(r->action_command, "OFF") == 0;
+}
+
 static bool parse_rule_item(const cJSON *item, automation_rule_t *r)
 {
     if (!item || !cJSON_IsObject(item) || !r) return false;
@@ -359,7 +365,8 @@ bool rule_engine_apply_cloud_json(const cJSON *rules_arr)
                 if (strcmp(prev_rules[p].device_id, r.device_id) == 0 &&
                     strcmp(prev_rules[p].target_device_id, r.target_device_id) == 0 &&
                     prev_rules[p].condition_type == r.condition_type &&
-                    prev_rules[p].metric == r.metric) {
+                    prev_rules[p].metric == r.metric &&
+                    is_off_rule(&prev_rules[p]) == is_off_rule(&r)) { // the state means something else for OFF rules
                     r.current_state = prev_rules[p].current_state;
                     r.last_triggered_mono_us = prev_rules[p].last_triggered_mono_us;
                     r.lockout_until_mono_us = prev_rules[p].lockout_until_mono_us;
@@ -415,6 +422,51 @@ void rule_engine_publish_sync(void)
     }
 }
 
+/* GT is active for v >= threshold, LT for v <= threshold (ends included). */
+static bool trigger_ranges_overlap(const automation_rule_t *a, const automation_rule_t *b)
+{
+    if (a->condition_type == b->condition_type) {
+        return a->condition_type == RULE_CONDITION_SENSOR_GT || a->condition_type == RULE_CONDITION_SENSOR_LT;
+    }
+    if (a->condition_type == RULE_CONDITION_SENSOR_GT && b->condition_type == RULE_CONDITION_SENSOR_LT) {
+        return a->threshold <= b->threshold;
+    }
+    if (a->condition_type == RULE_CONDITION_SENSOR_LT && b->condition_type == RULE_CONDITION_SENSOR_GT) {
+        return b->threshold <= a->threshold;
+    }
+    return false;
+}
+
+static bool find_conflict_locked(const automation_rule_t *rule, int *conflict_id)
+{
+    if (!rule->is_active) return false;
+    int relay = target_to_relay_index(rule->target_device_id);
+    if (relay < 0) return false;
+
+    for (int i = 0; i < s_rule_count; i++) {
+        const automation_rule_t *other = &s_rules[i];
+        if (other->id == rule->id || !other->is_active ||
+            other->metric != rule->metric ||
+            target_to_relay_index(other->target_device_id) != relay ||
+            strcmp(other->device_id, rule->device_id) != 0 ||
+            !trigger_ranges_overlap(rule, other)) {
+            continue;
+        }
+        if (conflict_id != NULL) *conflict_id = other->id;
+        return true;
+    }
+    return false;
+}
+
+bool rule_engine_find_conflict(const automation_rule_t *rule, int *conflict_id)
+{
+    if (rule == NULL) return false;
+    lock_rules();
+    bool found = find_conflict_locked(rule, conflict_id);
+    unlock_rules();
+    return found;
+}
+
 bool rule_engine_add_rule(const automation_rule_t *rule)
 {
     if (rule == NULL) return false;
@@ -429,6 +481,14 @@ bool rule_engine_add_rule(const automation_rule_t *rule)
     }
 
     lock_rules();
+    // Checked under the same lock as the insert; cloud and storage loads do not come through here.
+    int conflict_id = 0;
+    if (find_conflict_locked(&norm, &conflict_id)) {
+        unlock_rules();
+        ESP_LOGW(TAG, "Rule #%d refused: conflicts with rule #%d", norm.id, conflict_id);
+        return false;
+    }
+
     // Check if rule ID already exists, update it
     for (int i = 0; i < s_rule_count; i++) {
         if (s_rules[i].id == norm.id) {
@@ -610,7 +670,8 @@ int rule_engine_evaluate_telemetry(const sensor_telemetry_t *telem)
                             // Cooling Safety Override: relay_controller immediately turns OFF relay_2 (Heater).
                             // Clear current_state on any rule targeting relay_2 so this pass doesn't emit a duplicate OFF.
                             for (int j = 0; j < s_rule_count; j++) {
-                                if (target_to_relay_index(s_rules[j].target_device_id) == 1) {
+                                if (target_to_relay_index(s_rules[j].target_device_id) == 1 &&
+                                    !is_off_rule(&s_rules[j])) {
                                     s_rules[j].current_state = false;
                                 }
                             }
@@ -621,10 +682,13 @@ int rule_engine_evaluate_telemetry(const sensor_telemetry_t *telem)
                 // Edge Trigger: only turn off if currently active (bypass cooldown, 0ms delay)
                 if (r->current_state) {
                     r->current_state = false;
-                    matched_count++;
-                    ESP_LOGI(TAG, ">>> [GT EDGE-DOWN] Rule #%d RELEASED! Sensor '%s' val=%.2f <= release=%.2f -> '%s' CMD='OFF'",
-                             r->id, r->device_id, val, r->threshold - hyst, r->target_device_id);
-                    post_rule_action(r->target_device_id, "OFF", r->id, "RULE_HYSTERESIS_RELEASE");
+                    // An OFF rule only re-arms: it already switched the relay off when it triggered.
+                    if (!is_off_rule(r)) {
+                        matched_count++;
+                        ESP_LOGI(TAG, ">>> [GT EDGE-DOWN] Rule #%d RELEASED! Sensor '%s' val=%.2f <= release=%.2f -> '%s' CMD='OFF'",
+                                 r->id, r->device_id, val, r->threshold - hyst, r->target_device_id);
+                        post_rule_action(r->target_device_id, "OFF", r->id, "RULE_HYSTERESIS_RELEASE");
+                    }
                 }
             }
             // In deadband (threshold - hyst < val < threshold): preserve current state
@@ -648,10 +712,13 @@ int rule_engine_evaluate_telemetry(const sensor_telemetry_t *telem)
                 // Edge Trigger: only turn off if currently active (bypass cooldown, 0ms delay)
                 if (r->current_state) {
                     r->current_state = false;
-                    matched_count++;
-                    ESP_LOGI(TAG, ">>> [LT EDGE-DOWN] Rule #%d RELEASED! Sensor '%s' val=%.2f >= release=%.2f -> '%s' CMD='OFF'",
-                             r->id, r->device_id, val, r->threshold + hyst, r->target_device_id);
-                    post_rule_action(r->target_device_id, "OFF", r->id, "RULE_HYSTERESIS_RELEASE");
+                    // An OFF rule only re-arms: it already switched the relay off when it triggered.
+                    if (!is_off_rule(r)) {
+                        matched_count++;
+                        ESP_LOGI(TAG, ">>> [LT EDGE-DOWN] Rule #%d RELEASED! Sensor '%s' val=%.2f >= release=%.2f -> '%s' CMD='OFF'",
+                                 r->id, r->device_id, val, r->threshold + hyst, r->target_device_id);
+                        post_rule_action(r->target_device_id, "OFF", r->id, "RULE_HYSTERESIS_RELEASE");
+                    }
                 }
             }
             // In deadband (threshold < val < threshold + hyst): preserve current state
@@ -760,7 +827,7 @@ static void on_relay_state_changed(const gateway_event_t *evt)
                 automation_rule_t *r = &s_rules[i];
                 if (strcmp(r->target_device_id, rst->device_id) == 0 ||
                     (idx >= 0 && target_to_relay_index(r->target_device_id) == idx)) {
-                    if (r->current_state) {
+                    if (r->current_state && !is_off_rule(r)) {
                         any_rule_was_active = true;
                         r->current_state = false;
                     }
@@ -787,8 +854,12 @@ static void on_relay_state_changed(const gateway_event_t *evt)
             automation_rule_t *r = &s_rules[i];
             if (strcmp(r->target_device_id, rst->device_id) == 0 ||
                 (idx >= 0 && target_to_relay_index(r->target_device_id) == idx)) {
-                // Two-way synchronization: reflect actual hardware state
-                r->current_state = rst->state;
+                // Two-way synchronization: reflect actual hardware state.
+                // Not for OFF rules: their state is "condition still true", else they would re-send OFF
+                // after every cooldown, or be blocked while the relay is ON.
+                if (!is_off_rule(r)) {
+                    r->current_state = rst->state;
+                }
 
                 // FSD §4.7.5: Engage 5-minute safety lockout if shut down by safety or interlock
                 if (!rst->state && (strcmp(rst->reason, "SAFETY_CUTOFF") == 0 ||
@@ -817,6 +888,13 @@ static void on_command_response(const gateway_event_t *evt)
     if (!ack->success && strncmp(ack->command_id, "cmd-rule-", 9) == 0) {
         lock_rules();
         for (int i = 0; i < s_rule_count; i++) {
+            // An OFF rule retries only when its own command failed, not another rule's.
+            char own_prefix[24];
+            snprintf(own_prefix, sizeof(own_prefix), "cmd-rule-%d-", s_rules[i].id);
+            if (is_off_rule(&s_rules[i]) &&
+                strncmp(ack->command_id, own_prefix, strlen(own_prefix)) != 0) {
+                continue;
+            }
             if (strcmp(s_rules[i].target_device_id, ack->target_device_id) == 0) {
                 s_rules[i].current_state = false;
                 ESP_LOGW(TAG, "[RULE_ENGINE] Action rejected on '%s' (err=%d: %s). Reverted current_state=false",
@@ -840,7 +918,7 @@ static void on_device_offline_alert(const gateway_event_t *evt)
             automation_rule_t *r = &s_rules[i];
             // RE-08: only active rules of this sensor that are ON and drive relay_2/relay_3
             int t_idx = target_to_relay_index(r->target_device_id);
-            if (r->is_active && r->current_state &&
+            if (r->is_active && r->current_state && !is_off_rule(r) &&
                 (t_idx == 1 || t_idx == 2) &&
                 strcmp(r->device_id, alert->device_id) == 0) {
                 // Engage 300s lockout, mark current_state false

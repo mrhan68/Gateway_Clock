@@ -6,6 +6,7 @@
 #include "sensor_registry.h"
 #include "storage.h"
 #include "cJSON.h"
+#include <math.h>
 
 extern int64_t g_mock_esp_timer_us;
 extern int g_mock_storage_save_count;
@@ -734,8 +735,235 @@ static void test_cloud_in_list_duplicate_mac_first_claimant_wins(void)
     TEST_ASSERT_EQUAL_INT(0, sensor_registry_count());
 }
 
+/* ── input check / FAULTY / unstable (GOAL-074, GOAL-079) ────────────────── */
+
+static void at(int64_t sec) { g_mock_esp_timer_us = (1000 + sec) * S; }
+
+/* one packet as ble_adapter delivers it: seen first, then the reading */
+static bool packet(const char *id, bool in_range)
+{
+    (void)sensor_registry_mark_seen(id);
+    return sensor_registry_note_reading(id, in_range);
+}
+
+static int poll_faulty(void)
+{
+    char ids[4][SENSOR_ID_LEN];
+    return sensor_registry_poll_faulty(ids, 4);
+}
+
+static void poll_offline(void)
+{
+    char ids[4][SENSOR_ID_LEN];
+    (void)sensor_registry_poll_offline(ids, 4);
+}
+
+static void with_sensors(void)
+{
+    fresh();
+    (void)sensor_registry_add("s1", "", SENSOR_ORIGIN_LOCAL);
+    (void)sensor_registry_add("s2", "", SENSOR_ORIGIN_LOCAL);
+}
+
+/* usable at time t, then silent until the offline poll at t + 61: one drop at t + 61 */
+static void drop_cycle(const char *id, int64_t t)
+{
+    at(t);
+    (void)packet(id, true);
+    at(t + 61);
+    poll_offline();
+}
+
+static void test_reading_range_boundaries(void)
+{
+    TEST_ASSERT_TRUE(sensor_reading_in_range(-40.0f, true, 0.0f));
+    TEST_ASSERT_TRUE(sensor_reading_in_range(85.0f, true, 100.0f));
+    TEST_ASSERT_FALSE(sensor_reading_in_range(-40.01f, false, 0.0f));
+    TEST_ASSERT_FALSE(sensor_reading_in_range(85.01f, false, 0.0f));
+    TEST_ASSERT_FALSE(sensor_reading_in_range(25.0f, true, -0.01f));
+    TEST_ASSERT_FALSE(sensor_reading_in_range(25.0f, true, 100.01f));
+    TEST_ASSERT_FALSE(sensor_reading_in_range(NAN, false, 0.0f));
+    TEST_ASSERT_FALSE(sensor_reading_in_range(INFINITY, false, 0.0f));
+    TEST_ASSERT_FALSE(sensor_reading_in_range(25.0f, true, NAN));
+    TEST_ASSERT_TRUE(sensor_reading_in_range(25.0f, false, NAN));
+    TEST_ASSERT_TRUE(sensor_reading_in_range(25.0f, false, 500.0f));
+}
+
+static void test_fault_mixed_packets_stay_usable(void)
+{
+    with_sensors();
+    for (int t = 0; t <= 300; t += 30) {
+        at(t);
+        TEST_ASSERT_TRUE(packet("s1", true));
+        at(t + 15);
+        TEST_ASSERT_FALSE(packet("s1", false));
+    }
+    TEST_ASSERT_FALSE(sensor_registry_is_faulty("s1"));
+    TEST_ASSERT_EQUAL_INT(0, poll_faulty());
+    TEST_ASSERT_FALSE(sensor_registry_note_reading("nope", true));
+}
+
+static void test_fault_after_60s_from_last_valid(void)
+{
+    with_sensors();
+    at(0);  TEST_ASSERT_TRUE(packet("s1", true));
+    at(30); TEST_ASSERT_FALSE(packet("s1", false));
+    at(59); TEST_ASSERT_FALSE(packet("s1", false));
+    TEST_ASSERT_FALSE(sensor_registry_is_faulty("s1"));
+    at(61); TEST_ASSERT_FALSE(packet("s1", false));
+    TEST_ASSERT_TRUE(sensor_registry_is_faulty("s1"));
+    TEST_ASSERT_FALSE(sensor_registry_is_faulty("s2"));
+    TEST_ASSERT_EQUAL_INT(1, poll_faulty());
+    at(70); (void)packet("s1", false);
+    TEST_ASSERT_EQUAL_INT(0, poll_faulty());          /* once per episode */
+    TEST_ASSERT_TRUE(packet("s2", true));             /* other sensors unaffected */
+}
+
+static void test_fault_without_any_valid_counts_from_first_bad(void)
+{
+    with_sensors();
+    at(500); TEST_ASSERT_FALSE(packet("s1", false));
+    TEST_ASSERT_FALSE(sensor_registry_is_faulty("s1"));
+    at(559); (void)packet("s1", false);
+    TEST_ASSERT_FALSE(sensor_registry_is_faulty("s1"));
+    at(561); (void)packet("s1", false);
+    TEST_ASSERT_TRUE(sensor_registry_is_faulty("s1"));
+}
+
+static void make_faulty(void)
+{
+    with_sensors();
+    at(0);  (void)packet("s1", false);
+    at(61); (void)packet("s1", false);
+    (void)poll_faulty();
+}
+
+static void test_fault_recovery_needs_60s_of_good_readings(void)
+{
+    make_faulty();
+    at(100); TEST_ASSERT_FALSE(packet("s1", true));
+    at(130); TEST_ASSERT_FALSE(packet("s1", true));
+    at(159); TEST_ASSERT_FALSE(packet("s1", true));
+    TEST_ASSERT_TRUE(sensor_registry_is_faulty("s1"));
+    at(160); TEST_ASSERT_TRUE(packet("s1", true));
+    TEST_ASSERT_FALSE(sensor_registry_is_faulty("s1"));
+    at(200); (void)packet("s1", false);               /* 60 s counted from the recovery again */
+    TEST_ASSERT_FALSE(sensor_registry_is_faulty("s1"));
+}
+
+static void test_fault_recovery_interrupted(void)
+{
+    make_faulty();
+    at(100); TEST_ASSERT_FALSE(packet("s1", true));
+    at(150); TEST_ASSERT_FALSE(packet("s1", false));  /* bad reading restarts */
+    at(161); TEST_ASSERT_FALSE(packet("s1", true));
+    at(200); TEST_ASSERT_FALSE(packet("s1", true));
+    at(261); TEST_ASSERT_FALSE(packet("s1", true));   /* 61 s gap restarts */
+    at(320); TEST_ASSERT_FALSE(packet("s1", true));
+    at(321); TEST_ASSERT_TRUE(packet("s1", true));
+}
+
+static void test_silent_and_removal_clears_state(void)
+{
+    with_sensors();
+    at(0); (void)packet("s1", true);
+    TEST_ASSERT_FALSE(sensor_registry_is_silent("s1"));
+    at(61);
+    TEST_ASSERT_TRUE(sensor_registry_is_silent("s1"));
+    TEST_ASSERT_TRUE(sensor_registry_is_silent("nope"));
+    make_faulty();
+    TEST_ASSERT_TRUE(sensor_registry_remove("s1"));
+    TEST_ASSERT_FALSE(sensor_registry_is_faulty("s1"));
+    TEST_ASSERT_TRUE(sensor_registry_add("s1", "", SENSOR_ORIGIN_LOCAL));
+    TEST_ASSERT_FALSE(sensor_registry_is_faulty("s1"));
+    TEST_ASSERT_TRUE(packet("s1", true));
+}
+
+static void test_unstable_third_drop_and_further_drops(void)
+{
+    sensor_unstable_t r;
+    with_sensors();
+    drop_cycle("s1", 0);
+    drop_cycle("s1", 100);
+    TEST_ASSERT_FALSE(sensor_registry_next_unstable(&r));
+    drop_cycle("s1", 200);
+    at(271);
+    TEST_ASSERT_TRUE(sensor_registry_next_unstable(&r));
+    TEST_ASSERT_TRUE(strcmp(r.device_id, "s1") == 0);
+    TEST_ASSERT_EQUAL_INT(3, r.drops);
+    TEST_ASSERT_EQUAL_INT(10, (int)(r.last_drop_age_us / S));
+    TEST_ASSERT_TRUE(sensor_registry_next_unstable(&r));      /* not consumed */
+    sensor_registry_unstable_reported("s1");
+    TEST_ASSERT_FALSE(sensor_registry_next_unstable(&r));
+    /* 58 min later: only 1 older drop left in the window, still the same run */
+    drop_cycle("s1", 3720);
+    TEST_ASSERT_TRUE(sensor_registry_next_unstable(&r));
+    TEST_ASSERT_EQUAL_INT(2, r.drops);
+    sensor_registry_unstable_reported("s1");
+    /* an hour or more after the previous one: a new count starts */
+    drop_cycle("s1", 7400);
+    TEST_ASSERT_FALSE(sensor_registry_next_unstable(&r));
+}
+
+static void test_unstable_fault_counts_once(void)
+{
+    sensor_unstable_t r;
+    with_sensors();
+    drop_cycle("s1", 0);
+    drop_cycle("s1", 100);
+    at(200); (void)packet("s1", true);
+    at(261); (void)packet("s1", false);                       /* FAULTY = third drop */
+    TEST_ASSERT_TRUE(sensor_registry_next_unstable(&r));
+    TEST_ASSERT_EQUAL_INT(3, r.drops);
+    at(322); poll_offline();                                  /* then silent: no 4th drop */
+    TEST_ASSERT_TRUE(sensor_registry_next_unstable(&r));
+    TEST_ASSERT_EQUAL_INT(3, r.drops);
+}
+
+static void test_unstable_pending_expires(void)
+{
+    sensor_unstable_t r;
+    with_sensors();
+    drop_cycle("s1", 0);
+    drop_cycle("s1", 100);
+    drop_cycle("s1", 200);                                    /* last drop at 261 */
+    at(261 + 3600);
+    TEST_ASSERT_TRUE(sensor_registry_next_unstable(&r));
+    at(261 + 3601);
+    TEST_ASSERT_FALSE(sensor_registry_next_unstable(&r));
+}
+
+static void test_unstable_newer_drop_stays_pending_and_removal_clears(void)
+{
+    sensor_unstable_t r;
+    with_sensors();
+    drop_cycle("s1", 0);
+    drop_cycle("s1", 100);
+    drop_cycle("s1", 200);
+    TEST_ASSERT_TRUE(sensor_registry_next_unstable(&r));
+    drop_cycle("s1", 300);
+    sensor_registry_unstable_reported("s1");                  /* acknowledges the older one */
+    TEST_ASSERT_TRUE(sensor_registry_next_unstable(&r));
+    TEST_ASSERT_EQUAL_INT(4, r.drops);
+    TEST_ASSERT_TRUE(sensor_registry_remove("s1"));
+    TEST_ASSERT_FALSE(sensor_registry_next_unstable(&r));
+    TEST_ASSERT_TRUE(sensor_registry_add("s1", "", SENSOR_ORIGIN_LOCAL));
+    TEST_ASSERT_FALSE(sensor_registry_next_unstable(&r));
+}
+
 void run_sensor_registry_tests(void)
 {
+    RUN_TEST(test_reading_range_boundaries);
+    RUN_TEST(test_fault_mixed_packets_stay_usable);
+    RUN_TEST(test_fault_after_60s_from_last_valid);
+    RUN_TEST(test_fault_without_any_valid_counts_from_first_bad);
+    RUN_TEST(test_fault_recovery_needs_60s_of_good_readings);
+    RUN_TEST(test_fault_recovery_interrupted);
+    RUN_TEST(test_silent_and_removal_clears_state);
+    RUN_TEST(test_unstable_third_drop_and_further_drops);
+    RUN_TEST(test_unstable_fault_counts_once);
+    RUN_TEST(test_unstable_pending_expires);
+    RUN_TEST(test_unstable_newer_drop_stays_pending_and_removal_clears);
     RUN_TEST(test_reg_empty_storage_is_empty);
     RUN_TEST(test_reg_round_trip);
     RUN_TEST(test_reg_does_not_clobber_rules_store);

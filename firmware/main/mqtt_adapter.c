@@ -685,6 +685,26 @@ bool mqtt_adapter_publish_discovered(const char *payload_json)
     return mqtt_adapter_publish_ex("ble/discovered", payload_json, 1, false) >= 0;
 }
 
+bool mqtt_adapter_publish_sensor_unstable(const char *device_id, int drops, uint32_t last_drop_age_s)
+{
+    if (device_id == NULL || !s_is_connected) return false;
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL) return false;
+    cJSON_AddStringToObject(root, "type", "sensor_unstable");
+    cJSON_AddStringToObject(root, "device_id", device_id);
+    cJSON_AddNumberToObject(root, "drops", drops);
+    cJSON_AddNumberToObject(root, "last_drop_age_s", (double)last_drop_age_s);
+    if (rtc_is_valid()) {
+        cJSON_AddNumberToObject(root, "timestamp", (double)(uint32_t)time(NULL));
+    }
+    char *str = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (str == NULL) return false;
+    bool ok = mqtt_adapter_publish("events", str);
+    cJSON_free(str);
+    return ok;
+}
+
 void mqtt_adapter_set_puback_cb(mqtt_adapter_puback_cb_t cb)
 {
     s_puback_cb = cb;

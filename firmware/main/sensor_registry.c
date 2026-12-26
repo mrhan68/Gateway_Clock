@@ -8,6 +8,7 @@
 #include <string.h>
 #include <strings.h>
 #include <ctype.h>
+#include <math.h>
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -15,6 +16,7 @@
 
 #define MAC_STR_LEN 18   /* "AA:BB:CC:DD:EE:FF" + NUL */
 #define NAME_LEN    32
+#define DROP_HISTORY 16
 
 typedef struct {
     bool            used;
@@ -36,7 +38,26 @@ typedef struct {
     uint32_t seq;                       /* last update order, smallest = oldest */
 } disc_entry_t;
 
+/* Fault / drop bookkeeping of s_reg[i] (RAM only; reset when the slot gets a new sensor). */
+typedef struct {
+    int64_t  ref_us;                 /* last used reading, else first out-of-range one */
+    bool     has_ref;
+    bool     usable;                 /* a reading was used since the last drop */
+    bool     faulty;
+    bool     faulty_unpolled;
+    bool     recovering;             /* FAULTY and receiving in-range readings */
+    int64_t  recover_start_us;
+    int64_t  recover_last_us;
+    int64_t  drop_us[DROP_HISTORY];  /* [0] = newest */
+    int      drop_n;
+    bool     unstable;               /* current run of drops reached the alert threshold */
+    bool     report_pending;
+    uint32_t drop_seq;
+    uint32_t handed_seq;             /* drop_seq of the report last handed out */
+} health_t;
+
 static reg_entry_t  s_reg[SENSOR_REGISTRY_MAX];
+static health_t     s_health[SENSOR_REGISTRY_MAX];
 static disc_entry_t s_disc[SENSOR_DISCOVERED_MAX];
 static uint32_t     s_disc_seq = 0;
 static SemaphoreHandle_t s_mutex = NULL;
@@ -103,6 +124,28 @@ static int reg_count(void)
     return n;
 }
 
+static int drops_in_window(const health_t *h, int64_t now)
+{
+    int n = 0;
+    for (int i = 0; i < h->drop_n; i++)
+        if (now - h->drop_us[i] <= SENSOR_UNSTABLE_WINDOW_US) n++;
+    return n;
+}
+
+/* The sensor went offline or FAULTY; counts only if it had been usable since the last drop. */
+static void record_drop(health_t *h, int64_t now)
+{
+    if (!h->usable) return;
+    h->usable = false;
+    bool continued = h->unstable && h->drop_n > 0 && now - h->drop_us[0] < SENSOR_UNSTABLE_WINDOW_US;
+    memmove(&h->drop_us[1], &h->drop_us[0], (DROP_HISTORY - 1) * sizeof(h->drop_us[0]));
+    h->drop_us[0] = now;
+    if (h->drop_n < DROP_HISTORY) h->drop_n++;
+    h->unstable = continued || drops_in_window(h, now) >= SENSOR_UNSTABLE_DROPS;
+    h->report_pending = h->unstable;
+    h->drop_seq++;
+}
+
 static bool persist(void)
 {
     cJSON *arr = cJSON_CreateArray();
@@ -135,6 +178,7 @@ static bool upsert(const char *id, const char *mac_norm, sensor_origin_t origin)
             if (!s_reg[i].used) { idx = i; break; }
         if (idx < 0) return false;                       /* table full */
         memset(&s_reg[idx], 0, sizeof(s_reg[idx]));
+        memset(&s_health[idx], 0, sizeof(s_health[idx]));
         s_reg[idx].used = true;
         strncpy(s_reg[idx].id, id, SENSOR_ID_LEN - 1);
         s_reg[idx].last_seen = esp_timer_get_time();
@@ -150,6 +194,7 @@ static bool upsert(const char *id, const char *mac_norm, sensor_origin_t origin)
 static void init_locked(void)
 {
     memset(s_reg, 0, sizeof(s_reg));
+    memset(s_health, 0, sizeof(s_health));
     memset(s_disc, 0, sizeof(s_disc));
     s_disc_seq = 0;
 }
@@ -447,6 +492,7 @@ int sensor_registry_poll_offline(char out_ids[][SENSOR_ID_LEN], int max)
         if (!s_reg[i].used || s_reg[i].offline) continue;
         if (now - s_reg[i].last_seen > SENSOR_OFFLINE_TIMEOUT_US) {
             s_reg[i].offline = true;
+            record_drop(&s_health[i], now);
             strncpy(out_ids[n], s_reg[i].id, SENSOR_ID_LEN - 1);
             out_ids[n][SENSOR_ID_LEN - 1] = '\0';
             n++;
@@ -454,6 +500,129 @@ int sensor_registry_poll_offline(char out_ids[][SENSOR_ID_LEN], int max)
     }
     unlock();
     return n;
+}
+
+/* ── input check / FAULTY / unstable ─────────────────────────────────────── */
+
+bool sensor_reading_in_range(float temperature, bool has_humidity, float humidity)
+{
+    if (!isfinite(temperature) || temperature < SENSOR_TEMP_MIN_C || temperature > SENSOR_TEMP_MAX_C)
+        return false;
+    if (!has_humidity) return true;
+    return isfinite(humidity) && humidity >= SENSOR_HUM_MIN_PCT && humidity <= SENSOR_HUM_MAX_PCT;
+}
+
+bool sensor_registry_note_reading(const char *device_id, bool in_range)
+{
+    bool use = false;
+    lock();
+    int idx = find_id(device_id);
+    if (idx >= 0) {
+        health_t *h = &s_health[idx];
+        int64_t now = esp_timer_get_time();
+        if (!h->faulty) {
+            use = in_range;
+            if (!in_range) {
+                if (!h->has_ref) { h->has_ref = true; h->ref_us = now; }
+                if (now - h->ref_us >= SENSOR_FAULT_AFTER_US) {
+                    h->faulty = true;
+                    h->faulty_unpolled = true;
+                    h->recovering = false;
+                    record_drop(h, now);
+                }
+            }
+        } else if (!in_range) {
+            h->recovering = false;
+        } else {
+            if (!h->recovering || now - h->recover_last_us > SENSOR_OFFLINE_TIMEOUT_US) {
+                h->recovering = true;
+                h->recover_start_us = now;
+            }
+            h->recover_last_us = now;
+            if (now - h->recover_start_us >= SENSOR_RECOVER_AFTER_US) {
+                h->faulty = false;
+                h->faulty_unpolled = false;
+                h->recovering = false;
+                use = true;
+            }
+        }
+        if (use) {
+            h->has_ref = true;
+            h->ref_us = now;
+            h->usable = true;
+        }
+    }
+    unlock();
+    return use;
+}
+
+bool sensor_registry_is_faulty(const char *device_id)
+{
+    lock();
+    int idx = find_id(device_id);
+    bool r = idx >= 0 && s_health[idx].faulty;
+    unlock();
+    return r;
+}
+
+bool sensor_registry_is_silent(const char *device_id)
+{
+    lock();
+    int idx = find_id(device_id);
+    bool r = idx < 0 || s_reg[idx].offline ||
+             esp_timer_get_time() - s_reg[idx].last_seen > SENSOR_OFFLINE_TIMEOUT_US;
+    unlock();
+    return r;
+}
+
+int sensor_registry_poll_faulty(char out_ids[][SENSOR_ID_LEN], int max)
+{
+    int n = 0;
+    if (!out_ids || max <= 0) return 0;
+    lock();
+    for (int i = 0; i < SENSOR_REGISTRY_MAX && n < max; i++) {
+        if (!s_reg[i].used || !s_health[i].faulty_unpolled) continue;
+        s_health[i].faulty_unpolled = false;
+        strncpy(out_ids[n], s_reg[i].id, SENSOR_ID_LEN - 1);
+        out_ids[n][SENSOR_ID_LEN - 1] = '\0';
+        n++;
+    }
+    unlock();
+    return n;
+}
+
+bool sensor_registry_next_unstable(sensor_unstable_t *out)
+{
+    bool found = false;
+    if (!out) return false;
+    lock();
+    int64_t now = esp_timer_get_time();
+    for (int i = 0; i < SENSOR_REGISTRY_MAX && !found; i++) {
+        health_t *h = &s_health[i];
+        if (!s_reg[i].used || !h->report_pending) continue;
+        if (now - h->drop_us[0] > SENSOR_UNSTABLE_WINDOW_US) {
+            h->report_pending = false;
+            continue;
+        }
+        strncpy(out->device_id, s_reg[i].id, SENSOR_ID_LEN - 1);
+        out->device_id[SENSOR_ID_LEN - 1] = '\0';
+        out->drops = drops_in_window(h, now);
+        out->last_drop_age_us = now - h->drop_us[0];
+        h->handed_seq = h->drop_seq;
+        found = true;
+    }
+    unlock();
+    return found;
+}
+
+void sensor_registry_unstable_reported(const char *device_id)
+{
+    lock();
+    int idx = find_id(device_id);
+    /* a drop recorded after the report was handed out stays pending */
+    if (idx >= 0 && s_health[idx].handed_seq == s_health[idx].drop_seq)
+        s_health[idx].report_pending = false;
+    unlock();
 }
 
 /* ── discovered table ────────────────────────────────────────────────────── */

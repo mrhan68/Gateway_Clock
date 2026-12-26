@@ -518,7 +518,170 @@ static void test_action_payload_carries_trusted_time_only(void) {
     TEST_ASSERT_TRUE(strstr(out, "timestamp") == NULL);
 }
 
+// ── TASK-040: rule conflicts (GOAL-077) and OFF rules (GOAL-078) ──
+static automation_rule_t mk_rule(int id, rule_condition_type_t c, float thr,
+                                 const char *target, const char *cmd) {
+    automation_rule_t r = {0};
+    r.id = id;
+    strncpy(r.device_id, "sensor_a", sizeof(r.device_id) - 1);
+    r.condition_type = c;
+    r.threshold = thr;
+    r.hysteresis = 1.5f;
+    r.cooldown_s = 60;
+    strncpy(r.target_device_id, target, sizeof(r.target_device_id) - 1);
+    strncpy(r.action_command, cmd, sizeof(r.action_command) - 1);
+    r.is_active = true;
+    return r;
+}
+
+#define GT RULE_CONDITION_SENSOR_GT
+#define LT RULE_CONDITION_SENSOR_LT
+
+static void test_conflict_overlap_table(void) {
+    static const struct { rule_condition_type_t a; float ta; rule_condition_type_t b; float tb; bool clash; } cases[] = {
+        { GT, 28, GT, 35, true },  { LT, 18, LT, 10, true },
+        { GT, 28, LT, 30, true },  { LT, 30, GT, 28, true },
+        { GT, 30, LT, 30, true },  { LT, 30, GT, 30, true },
+        { GT, 30, LT, 20, false }, { LT, 20, GT, 30, false },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        reset_rule_test_env();
+        automation_rule_t a = mk_rule(1, cases[i].a, cases[i].ta, "relay_1", "ON");
+        automation_rule_t b = mk_rule(2, cases[i].b, cases[i].tb, "fan_01", "OFF");
+        TEST_ASSERT_TRUE(rule_engine_add_rule(&a));
+        int cid = -1;
+        TEST_ASSERT_TRUE(rule_engine_find_conflict(&b, &cid) == cases[i].clash);
+        TEST_ASSERT_EQUAL_INT(cases[i].clash ? 1 : -1, cid);
+        TEST_ASSERT_TRUE(rule_engine_find_conflict(&b, NULL) == cases[i].clash);
+        TEST_ASSERT_TRUE(rule_engine_add_rule(&b) == !cases[i].clash);
+        TEST_ASSERT_EQUAL_INT(cases[i].clash ? 1 : 2, rule_engine_get_rule_count());
+    }
+}
+
+static void test_conflict_scope_edit_and_reenable(void) {
+    reset_rule_test_env();
+    automation_rule_t a = mk_rule(1, GT, 28, "relay_1", "ON");
+    TEST_ASSERT_TRUE(rule_engine_add_rule(&a));
+    // Other relay, sensor or metric never conflicts.
+    automation_rule_t heater = mk_rule(2, LT, 30, "relay_2", "ON");
+    TEST_ASSERT_TRUE(rule_engine_add_rule(&heater));
+    automation_rule_t other = mk_rule(3, GT, 28, "relay_1", "ON");
+    strncpy(other.device_id, "sensor_b", sizeof(other.device_id) - 1);
+    TEST_ASSERT_TRUE(rule_engine_add_rule(&other));
+    automation_rule_t hum = mk_rule(4, GT, 28, "relay_1", "ON");
+    hum.metric = RULE_METRIC_HUMIDITY;
+    TEST_ASSERT_TRUE(rule_engine_add_rule(&hum));
+    // Editing a rule does not conflict with its own stored version.
+    a.threshold = 29;
+    TEST_ASSERT_TRUE(rule_engine_add_rule(&a));
+    // A disabled rule may overlap, and does not block others; re-enabling it is refused.
+    automation_rule_t off = mk_rule(5, LT, 40, "RELAY_1", "OFF");
+    off.is_active = false;
+    TEST_ASSERT_TRUE(rule_engine_add_rule(&off));
+    a.threshold = 27;
+    TEST_ASSERT_TRUE(rule_engine_add_rule(&a));
+
+    int saves = g_mock_storage_save_count;
+    off.is_active = true;
+    TEST_ASSERT_TRUE(!rule_engine_add_rule(&off));
+    automation_rule_t edit = heater;              // edit rule 2 onto relay_1
+    strncpy(edit.target_device_id, "fan", sizeof(edit.target_device_id) - 1);
+    TEST_ASSERT_TRUE(!rule_engine_add_rule(&edit));
+    TEST_ASSERT_EQUAL_INT(saves, g_mock_storage_save_count);
+
+    automation_rule_t out[MAX_RULES];
+    TEST_ASSERT_EQUAL_INT(5, rule_engine_get_rules(out, MAX_RULES));
+    TEST_ASSERT_TRUE(strcmp(out[1].target_device_id, "relay_2") == 0);
+    TEST_ASSERT_TRUE(!out[4].is_active);
+}
+
+static void test_conflict_not_checked_for_cloud_or_storage(void) {
+    reset_rule_test_env();
+    const char *json = "[{\"id\":1,\"sensor_device_id\":\"sensor_a\",\"metric\":\"temperature\",\"condition_type\":\"gt\","
+                       "\"threshold\":28,\"target_device_id\":\"relay_1\",\"action_command\":\"ON\"},"
+                       "{\"id\":2,\"sensor_device_id\":\"sensor_a\",\"metric\":\"temperature\",\"condition_type\":\"lt\","
+                       "\"threshold\":30,\"target_device_id\":\"relay_1\",\"action_command\":\"OFF\"}]";
+    cJSON *arr = cJSON_Parse(json);
+    TEST_ASSERT_TRUE(rule_engine_apply_cloud_json(arr));
+    cJSON_Delete(arr);
+    TEST_ASSERT_EQUAL_INT(2, rule_engine_get_rule_count());
+    mock_storage_set_rules(json);
+    rule_engine_reload_rules();
+    TEST_ASSERT_EQUAL_INT(2, rule_engine_get_rule_count());
+    mock_storage_set_rules(NULL);
+}
+
+static int eval_temp(float t) {
+    sensor_telemetry_t tl = make_telem("sensor_a", t, false, 0.0f);
+    return rule_engine_evaluate_telemetry(&tl);
+}
+
+static void test_off_rule_posts_once_per_activation(void) {
+    for (int lt = 0; lt < 2; lt++) {
+        reset_rule_test_env();
+        automation_rule_t r = mk_rule(1, lt ? LT : GT, 25, "relay_1", lt ? "off" : "OFF");
+        TEST_ASSERT_TRUE(rule_engine_add_rule(&r));
+        float on = lt ? 20.0f : 30.0f, released = lt ? 30.0f : 20.0f;
+
+        TEST_ASSERT_EQUAL_INT(1, eval_temp(on));
+        TEST_ASSERT_EQUAL_INT(1, g_mock_rule_action_count);
+        simulate_relay_state_change(1, false, "RULE_TRIGGER");   // relay_controller echoes every OFF
+        g_mock_esp_timer_us += 120LL * 1000000LL;
+        TEST_ASSERT_EQUAL_INT(0, eval_temp(on));
+        TEST_ASSERT_EQUAL_INT(1, g_mock_rule_action_count);
+
+        TEST_ASSERT_EQUAL_INT(0, eval_temp(released));           // release: silent
+        TEST_ASSERT_EQUAL_INT(1, g_mock_rule_action_count);
+        simulate_relay_state_change(1, true, "RULE_TRIGGER");    // relay ON must not block the OFF rule
+        TEST_ASSERT_EQUAL_INT(1, eval_temp(on));
+        TEST_ASSERT_EQUAL_INT(2, g_mock_rule_action_count);
+        TEST_ASSERT_TRUE(strcmp(g_mock_last_rule_action.reason, "RULE_THRESHOLD_TRIGGER") == 0);
+    }
+}
+
+static void test_cloud_edit_on_to_off_triggers_off(void) {
+    reset_rule_test_env();
+    const char *fmt = "[{\"id\":1,\"sensor_device_id\":\"sensor_a\",\"metric\":\"temperature\",\"condition_type\":\"gt\","
+                      "\"threshold\":28,\"target_device_id\":\"relay_1\",\"action_command\":\"%s\"}]";
+    char json[320];
+    snprintf(json, sizeof(json), fmt, "ON");
+    cJSON *arr = cJSON_Parse(json);
+    TEST_ASSERT_TRUE(rule_engine_apply_cloud_json(arr));
+    cJSON_Delete(arr);
+    TEST_ASSERT_EQUAL_INT(1, eval_temp(30));                 // ON sent, rule active
+    snprintf(json, sizeof(json), fmt, "OFF");
+    arr = cJSON_Parse(json);
+    TEST_ASSERT_TRUE(rule_engine_apply_cloud_json(arr));
+    cJSON_Delete(arr);
+    TEST_ASSERT_EQUAL_INT(1, eval_temp(30));                 // must send OFF, not inherit "active"
+    TEST_ASSERT_TRUE(strcmp(g_mock_last_rule_action.action_command, "OFF") == 0);
+}
+
+static void test_off_rule_manual_off_and_sensor_offline(void) {
+    reset_rule_test_env();
+    automation_rule_t off = mk_rule(1, GT, 25, "relay_2", "OFF");
+    automation_rule_t on = mk_rule(2, LT, 18, "relay_2", "ON");
+    TEST_ASSERT_TRUE(rule_engine_add_rule(&off));
+    TEST_ASSERT_TRUE(rule_engine_add_rule(&on));
+    TEST_ASSERT_EQUAL_INT(1, eval_temp(30.0f));
+    simulate_offline_alert("sensor_a");                          // OFF rule is not "ON": no extra OFF
+    TEST_ASSERT_EQUAL_INT(1, g_mock_rule_action_count);
+    simulate_relay_state_change(2, false, "MANUAL_CMD");         // agrees with the OFF rule: no override
+    TEST_ASSERT_EQUAL_INT(1, eval_temp(15.0f));
+    TEST_ASSERT_EQUAL_INT(2, g_mock_rule_action_count);
+    TEST_ASSERT_TRUE(strcmp(g_mock_last_rule_action.action_command, "ON") == 0);
+}
+
+#undef GT
+#undef LT
+
 void run_rule_engine_tests(void) {
+    RUN_TEST(test_conflict_overlap_table);
+    RUN_TEST(test_conflict_scope_edit_and_reenable);
+    RUN_TEST(test_conflict_not_checked_for_cloud_or_storage);
+    RUN_TEST(test_off_rule_posts_once_per_activation);
+    RUN_TEST(test_cloud_edit_on_to_off_triggers_off);
+    RUN_TEST(test_off_rule_manual_off_and_sensor_offline);
     RUN_TEST(test_action_payload_carries_trusted_time_only);
     RUN_TEST(test_re01_no_storage_means_empty_and_no_write);
     RUN_TEST(test_re01_unreadable_storage_means_empty);

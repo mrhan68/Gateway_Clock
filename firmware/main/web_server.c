@@ -653,7 +653,11 @@ static const char DASHBOARD_HTML[] =
 "    method: 'POST',"
 "    headers: {'Content-Type': 'application/json'},"
 "    body: JSON.stringify(payload)"
-"  }).then(r => r.json()).then(d => {"
+"  }).then(r => r.text().then(t => {"
+"    if (r.ok) return;"
+"    var m = t; try { m = JSON.parse(t).message || t; } catch (x) {}"
+"    throw new Error(m);"
+"  })).then(() => {"
 "    alert('Đã lưu quy tắc thành công!');"
 "    fetchRules();"
 "    setTimeout(fetchRules, 1500);"
@@ -1100,6 +1104,33 @@ static esp_err_t get_rules_handler(httpd_req_t *req)
     return ret;
 }
 
+/* 409 naming the stored rule that blocks the new one, by condition and threshold. */
+static esp_err_t send_rule_conflict(httpd_req_t *req, int conflict_id)
+{
+    char cond[64] = "";
+    automation_rule_t *rules = (automation_rule_t *)calloc(MAX_RULES, sizeof(automation_rule_t));
+    if (rules != NULL) {
+        int n = rule_engine_get_rules(rules, MAX_RULES);
+        for (int i = 0; i < n; i++) {
+            if (rules[i].id != conflict_id) continue;
+            bool hum = (rules[i].metric == RULE_METRIC_HUMIDITY);
+            snprintf(cond, sizeof(cond), " (%s %s %.1f %s)", hum ? "độ ẩm" : "nhiệt độ",
+                     (rules[i].condition_type == RULE_CONDITION_SENSOR_GT) ? ">=" : "<=",
+                     rules[i].threshold, hum ? "%" : "°C");
+            break;
+        }
+        free(rules);
+    }
+
+    char body[320];
+    snprintf(body, sizeof(body),
+             "{\"status\":\"error\",\"message\":\"Luật mâu thuẫn với luật #%d%s: "
+             "cùng cảm biến, cùng relay và vùng kích hoạt chồng lên nhau.\"}",
+             conflict_id, cond);
+    httpd_resp_set_status(req, "409 Conflict");
+    return httpd_resp_send(req, body, HTTPD_RESP_USE_STRLEN);
+}
+
 static esp_err_t post_rules_handler(httpd_req_t *req)
 {
     if (!check_api_auth(req)) return ESP_OK;
@@ -1168,9 +1199,12 @@ static esp_err_t post_rules_handler(httpd_req_t *req)
     set_common_headers(req, "application/json");
     if (ok) {
         return httpd_resp_send(req, "{\"status\":\"ok\",\"message\":\"Rule saved\"}", HTTPD_RESP_USE_STRLEN);
-    } else {
-        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to save rule");
     }
+    int conflict_id = 0;
+    if (rule_engine_find_conflict(&rule, &conflict_id)) {
+        return send_rule_conflict(req, conflict_id);
+    }
+    return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to save rule");
 }
 
 static esp_err_t delete_rules_handler(httpd_req_t *req)

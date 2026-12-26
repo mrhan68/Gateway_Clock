@@ -11,6 +11,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include "cJSON.h"
 
 #ifdef __cplusplus
@@ -21,6 +22,14 @@ extern "C" {
 #define SENSOR_DISCOVERED_MAX    16
 #define SENSOR_ID_LEN            32
 #define SENSOR_OFFLINE_TIMEOUT_US (60LL * 1000000LL)
+#define SENSOR_FAULT_AFTER_US     (60LL * 1000000LL)        /* no usable reading -> FAULTY */
+#define SENSOR_RECOVER_AFTER_US   (60LL * 1000000LL)        /* good readings -> usable again */
+#define SENSOR_UNSTABLE_DROPS     3
+#define SENSOR_UNSTABLE_WINDOW_US (3600LL * 1000000LL)
+#define SENSOR_TEMP_MIN_C         (-40.0f)
+#define SENSOR_TEMP_MAX_C         85.0f
+#define SENSOR_HUM_MIN_PCT        0.0f
+#define SENSOR_HUM_MAX_PCT        100.0f
 
 typedef enum {
     SENSOR_ORIGIN_LOCAL = 0,
@@ -47,6 +56,26 @@ bool   sensor_registry_resolve(const char *mac, const char *adv_name, char *out_
 bool   sensor_registry_mark_seen(const char *device_id);
 /** Ids that newly went offline (now - last_seen > 60 s), each once per offline episode. */
 int    sensor_registry_poll_offline(char out_ids[][SENSOR_ID_LEN], int max);
+/** Finite, -40..85 C and, when has_humidity, 0..100 %RH (inclusive); humidity ignored otherwise. */
+bool   sensor_reading_in_range(float temperature, bool has_humidity, float humidity);
+/** Call for every packet of a registered sensor, after sensor_registry_mark_seen().
+ *  true = use this reading; false = out of range, sensor FAULTY, or unknown id. */
+bool   sensor_registry_note_reading(const char *device_id, bool in_range);
+bool   sensor_registry_is_faulty(const char *device_id);
+/** true if unknown or silent for more than SENSOR_OFFLINE_TIMEOUT_US. */
+bool   sensor_registry_is_silent(const char *device_id);
+/** Ids that newly became FAULTY, each once per episode; call every 1 s. */
+int    sensor_registry_poll_faulty(char out_ids[][SENSOR_ID_LEN], int max);
+typedef struct {
+    char    device_id[SENSOR_ID_LEN];
+    int     drops;                 /* drops inside the last 60 min (history keeps at most 16) */
+    int64_t last_drop_age_us;
+} sensor_unstable_t;
+/** A sensor_unstable report still waiting to be sent, or false; does not consume it.
+ *  Reports whose last drop is more than 60 min old are discarded here. */
+bool   sensor_registry_next_unstable(sensor_unstable_t *out);
+/** The report last returned for this sensor was handed to MQTT. */
+void   sensor_registry_unstable_reported(const char *device_id);
 void   sensor_registry_note_discovered(const char *mac, const char *name, int rssi,
                                        float temperature, bool has_humidity, float humidity);
 int    sensor_registry_discovered_count(void);

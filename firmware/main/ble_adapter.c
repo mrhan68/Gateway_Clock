@@ -215,12 +215,21 @@ static void post_telemetry(const char *device_id, float temp, bool has_hum, floa
 }
 
 /* Delivery for an id that sensor_registry_resolve() / is_registered() already accepted.
- * Marks the sensor seen (every packet), rate-limits to 1 event / 2 s unless the value moved. */
+ * Marks the sensor seen (every packet), drops impossible readings and readings of a FAULTY
+ * sensor before anything else sees them, rate-limits to 1 event / 2 s unless the value moved. */
 static void deliver_registered(const char *device_id, const char *mac, int rssi,
                                float temp, bool has_hum, float hum, bool force)
 {
     if (sensor_registry_mark_seen(device_id)) {
         printf("[BLE] sensor %s ONLINE\n", device_id);
+        fflush(stdout);
+    }
+
+    bool was_faulty = sensor_registry_is_faulty(device_id);
+    bool use = sensor_registry_note_reading(device_id,
+                                            sensor_reading_in_range(temp, has_hum, hum));
+    if (use && was_faulty) {
+        printf("[BLE] sensor %s RECOVERED\n", device_id);
         fflush(stdout);
     }
 
@@ -231,6 +240,11 @@ static void deliver_registered(const char *device_id, const char *mac, int rssi,
         return;
     }
     st->offline = false;
+    if (!use) {                       /* last value, packet count and rate limiter untouched */
+        unlock_devices();
+        ESP_LOGD(TAG, "Reading of '%s' dropped (out of range or sensor FAULTY)", device_id);
+        return;
+    }
     TickType_t now = xTaskGetTickCount();
     bool sig_change = !st->posted_once ||
                       (fabsf(temp - st->last_value) >= 0.2f) ||
@@ -356,6 +370,19 @@ void ble_adapter_inject_test_packet(const char *device_id, float temp, bool has_
     deliver_registered(device_id, "injected", 0, temp, has_hum, hum, true);
 }
 
+/* Offline and FAULTY alerts drive the relay fail-safe (rule_engine, relay_controller). */
+static void post_sensor_alert(const char *device_id, alert_type_t type)
+{
+    device_alert_t *alert = (device_alert_t *)calloc(1, sizeof(device_alert_t));
+    if (alert != NULL) {
+        strncpy(alert->device_id, device_id, sizeof(alert->device_id) - 1);
+        alert->alert_type = type;
+        alert->monotonic_time_us = esp_timer_get_time();
+        alert->timestamp = (uint32_t)time(NULL);
+        event_bus_post(EVT_DEVICE_OFFLINE_ALERT, alert, sizeof(device_alert_t), false);
+    }
+}
+
 /* Offline checker, runs once per second from ble_scan_task. */
 static void check_offline_sensors(void)
 {
@@ -371,14 +398,34 @@ static void check_offline_sensors(void)
         if (st != NULL) st->offline = true;
         unlock_devices();
 
-        device_alert_t *alert = (device_alert_t *)calloc(1, sizeof(device_alert_t));
-        if (alert != NULL) {
-            strncpy(alert->device_id, ids[i], sizeof(alert->device_id) - 1);
-            alert->alert_type = ALERT_SENSOR_OFFLINE;
-            alert->monotonic_time_us = esp_timer_get_time();
-            alert->timestamp = (uint32_t)time(NULL);
-            event_bus_post(EVT_DEVICE_OFFLINE_ALERT, alert, sizeof(device_alert_t), false);
+        /* A FAULTY sensor already raised its alert: do not apply the fail-safe twice. */
+        if (!sensor_registry_is_faulty(ids[i])) {
+            post_sensor_alert(ids[i], ALERT_SENSOR_OFFLINE);
         }
+    }
+}
+
+static void check_faulty_sensors(void)
+{
+    char ids[8][SENSOR_ID_LEN];
+    int n = sensor_registry_poll_faulty(ids, 8);
+    for (int i = 0; i < n; i++) {
+        printf("[BLE] sensor %s FAULTY\n", ids[i]);
+        fflush(stdout);
+        ESP_LOGW(TAG, "Sensor '%s' FAULTY (only out-of-range readings for 60 s)", ids[i]);
+        post_sensor_alert(ids[i], ALERT_SENSOR_CORRUPTED);
+    }
+}
+
+/* A sensor_unstable report stays pending in the registry until MQTT accepts it. */
+static void send_unstable_report(void)
+{
+    sensor_unstable_t rep;
+    if (!mqtt_adapter_is_connected() || !sensor_registry_next_unstable(&rep)) return;
+    if (mqtt_adapter_publish_sensor_unstable(rep.device_id, rep.drops,
+                                             (uint32_t)(rep.last_drop_age_us / 1000000LL))) {
+        sensor_registry_unstable_reported(rep.device_id);
+        ESP_LOGW(TAG, "Sensor '%s' unstable (%d drops in 60 min) reported", rep.device_id, rep.drops);
     }
 }
 
@@ -395,6 +442,8 @@ static void ble_scan_task(void *pvParameters)
         }
 
         check_offline_sensors();
+        check_faulty_sensors();
+        send_unstable_report();
 
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
@@ -744,6 +793,7 @@ void ble_adapter_print_status(void)
                id ? id->valuestring : "?",
                (mac && mac->valuestring[0]) ? mac->valuestring : "Unbound",
                org ? org->valuestring : "?",
+               (id && sensor_registry_is_faulty(id->valuestring)) ? "FAULTY" :
                cJSON_IsTrue(on) ? "ONLINE" : "OFFLINE",
                tbuf,
                (unsigned long)(pc ? pc->valuedouble : 0),

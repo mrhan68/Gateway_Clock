@@ -12,6 +12,7 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "event_bus.h"
+#include "sensor_registry.h"
 #include "supervisor.h"
 #include "rtc.h"
 #include "wifi_provisioning.h"
@@ -55,6 +56,7 @@ static float s_latest_temp = 25.0f;
 static float s_latest_hum = 0.0f;          // chi dung khi s_latest_has_hum == true
 static bool s_latest_has_hum = false;      // TASK-006: no fake humidity; false until a packet carries it
 static bool s_temp_valid = false;
+static char s_latest_id[SENSOR_ID_LEN] = "";   // sensor whose reading is displayed
 
 // =========================================================================
 // SSD1327 OLED Low-Level I2C Hardware Driver
@@ -342,6 +344,15 @@ void display_show_banner(const char *line1, const char *line2)
     if (s_display_mutex != NULL) xSemaphoreGive(s_display_mutex);
 }
 
+/* Label for the displayed values when their sensor no longer delivers; NULL while current. */
+static const char *stale_label(void)
+{
+    if (!s_temp_valid) return NULL;
+    if (sensor_registry_is_faulty(s_latest_id)) return "! SENSOR FAULT";
+    if (sensor_registry_is_silent(s_latest_id)) return "! NO SIGNAL";
+    return NULL;
+}
+
 void display_render(void)
 {
     if (s_banner_frozen) return;
@@ -420,6 +431,10 @@ void display_render(void)
                             snprintf(env_buf, sizeof(env_buf), "Humi: -- %%");
                         }
                         ssd1327_draw_string(8, 72, env_buf, 0xE, 1);
+                        const char *label = stale_label();
+                        if (label != NULL) {
+                            ssd1327_draw_string(8, 80, label, 0xF, 1);
+                        }
                     } else {
                         ssd1327_draw_string(8, 56, "Temp: --.- C", 0x7, 1);
                         ssd1327_draw_string(8, 72, "Humi: --.- %", 0x7, 1);
@@ -574,6 +589,10 @@ void display_render(void)
                     printf("│ Nhiệt & Ẩm : %.1f °C  |  %.1f %%RH              │\n", s_latest_temp, s_latest_hum);
                 } else {
                     printf("│ Nhiệt & Ẩm : %.1f °C  |  -- %%RH              │\n", s_latest_temp);
+                }
+                const char *label = stale_label();
+                if (label != NULL) {
+                    printf("│ Cảm biến   : %-32s │\n", label);
                 }
             } else {
                 printf("│ Nhiệt & Ẩm : --.- °C  |  --.- %%RH              │\n");
@@ -832,6 +851,7 @@ static void on_ble_device_data(const gateway_event_t *evt)
         s_latest_has_hum = telem->has_humidity;
         s_latest_hum = telem->has_humidity ? telem->humidity : 0.0f;
         s_temp_valid = telem->valid;
+        strncpy(s_latest_id, telem->device_id, sizeof(s_latest_id) - 1);
     }
 }
 
@@ -987,5 +1007,10 @@ float display_get_latest_hum(void)
 bool display_get_latest_valid(void)
 {
     return s_temp_valid;
+}
+
+bool display_latest_is_current(void)
+{
+    return s_temp_valid && stale_label() == NULL;
 }
 

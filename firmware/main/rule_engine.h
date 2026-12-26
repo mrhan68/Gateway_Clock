@@ -84,9 +84,19 @@ void rule_engine_reload_rules(void);
 /**
  * @brief Add or update an automation rule in memory and persist to /spiffs/rules.json.
  * @param rule Pointer to automation rule struct.
- * @return true if added/updated, false if table full.
+ * @return true if added/updated; false (nothing changed, saved or published) if the table is
+ *         full or the rule conflicts with a stored one (see rule_engine_find_conflict).
  */
 bool rule_engine_add_rule(const automation_rule_t *rule);
+
+/**
+ * @brief Find an enabled stored rule that conflicts with @p rule: same sensor, metric and relay,
+ *        with overlapping trigger ranges (GT: v >= threshold, LT: v <= threshold).
+ *        A disabled rule never conflicts, nor does the stored rule with the same id.
+ * @param conflict_id Receives the id of the conflicting rule; may be NULL.
+ * @return true if there is a conflict.
+ */
+bool rule_engine_find_conflict(const automation_rule_t *rule, int *conflict_id);
 
 /**
  * @brief Clear all active automation rules.

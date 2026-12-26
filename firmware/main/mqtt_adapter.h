@@ -2,6 +2,7 @@
 #define MQTT_ADAPTER_H
 
 #include <stdbool.h>
+#include <stdint.h>
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -34,6 +35,13 @@ int mqtt_adapter_publish_ex(const char *topic_suffix, const char *payload_json, 
  * @return false when offline or enqueue failed (caller may retry later)
  */
 bool mqtt_adapter_publish_discovered(const char *payload_json);
+
+/**
+ * @brief Publish a sensor_unstable event on gateway/<id>/events (QoS 1, not retained);
+ *        "timestamp" (sending time) is omitted while the clock is not trusted.
+ * @return false when offline or enqueue failed (caller retries later)
+ */
+bool mqtt_adapter_publish_sensor_unstable(const char *device_id, int drops, uint32_t last_drop_age_s);
 
 /** Called from the MQTT task with the msg_id of every PUBACK (FSD SD-04). */
 typedef void (*mqtt_adapter_puback_cb_t)(int msg_id);

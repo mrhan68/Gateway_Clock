@@ -137,7 +137,8 @@ static void uplink_task(void *pvParameters)
                 char payload[UPLINK_GATEWAY_PAYLOAD_MAX];
                 bool time_trusted = rtc_is_valid();
                 uint32_t now_epoch = time_trusted ? (uint32_t)time(NULL) : 0U;
-                bool has_sensor = display_get_latest_valid();
+                // a value the display labels as lost / faulty is not sent as a current reading
+                bool has_sensor = display_latest_is_current();
                 float cur_temp = has_sensor ? display_get_latest_temp() : 0.0f;
                 float cur_hum = has_sensor ? display_get_latest_hum() : NAN;
                 int len = uplink_format_gateway_payload(payload, sizeof(payload),

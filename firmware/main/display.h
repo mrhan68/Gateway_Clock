@@ -84,6 +84,8 @@ float display_get_latest_temp(void);
 /** @return latest humidity, or NAN when the latest reading carried no humidity (has_humidity=false) */
 float display_get_latest_hum(void);
 bool  display_get_latest_valid(void);
+/** @return true only when there is a reading and its sensor is neither offline nor FAULTY */
+bool  display_latest_is_current(void);
 
 #ifdef __cplusplus
 }
