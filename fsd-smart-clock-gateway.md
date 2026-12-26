@@ -1,9 +1,9 @@
 # Functional Specification Document (FSD)
 # Smart Clock as Edge IoT Gateway
 
-**Phiên bản:** 1.4.0 (mục tiêu firmware 2.4.0: Đợt 2 bảo mật & độ tin cậy — VD-08/VD-28 telemetry `v` + `ts`, VD-26 khử trùng lệnh + TTL an toàn, VD-05 xác thực thời gian X.509 + chờ NTP 20 s, VD-09 bắt buộc API key cho `/api/*` trên LAN + tắt/bật web LAN, VD-06 OTA ký ECDSA-P256 + rollback + chống hạ cấp; kế thừa v1.3.3 — fw 2.3.3 SD-11, v1.3.2 — fw 2.3.2 SD-10, v1.3.1 — fw 2.3.1 SD-09, v1.3 — fw 2.3.0; xem "Thay đổi v1.4.0" ở §0)  
+**Phiên bản:** 1.5.0 (mục tiêu firmware 2.4.2: loại số đo vô lý, cảm biến FAULTY, nhãn OLED, chặn rule mâu thuẫn, cảnh báo cảm biến hay rớt; xem "Thay đổi v1.5.0" ở §0; kế thừa v1.4.0 — mục tiêu firmware 2.4.0: Đợt 2 bảo mật & độ tin cậy — VD-08/VD-28 telemetry `v` + `ts`, VD-26 khử trùng lệnh + TTL an toàn, VD-05 xác thực thời gian X.509 + chờ NTP 20 s, VD-09 bắt buộc API key cho `/api/*` trên LAN + tắt/bật web LAN, VD-06 OTA ký ECDSA-P256 + rollback + chống hạ cấp; kế thừa v1.3.3 — fw 2.3.3 SD-11, v1.3.2 — fw 2.3.2 SD-10, v1.3.1 — fw 2.3.1 SD-09, v1.3 — fw 2.3.0; xem "Thay đổi v1.4.0" ở §0)  
 **Ngày tạo:** 2026-08-14  
-**Sửa đổi:** 2026-12-13 — đối soát toàn bộ với code, xem `report/Doi_Soat_FSD_Code.md`; 2026-12-14 — v1.3 mô hình cảm biến (Đợt 3); 2026-12-17 — v1.3.1 SD-09; 2026-12-18 — v1.3.2 SD-10; 2026-12-19 — v1.3.3 SD-11; 2026-12-20 — v1.4.0 Đợt 2 (fw 2.4.0, VD-05/06/08/09/26/28); 2026-12-24 — v1.4.0 chỉnh cho khớp code: mã lỗi ACK, giờ của ACK/sự kiện, BE-10 (xác nhận sau khi ghi), BE-14  
+**Sửa đổi:** 2026-12-13 — đối soát toàn bộ với code, xem `report/Doi_Soat_FSD_Code.md`; 2026-12-14 — v1.3 mô hình cảm biến (Đợt 3); 2026-12-17 — v1.3.1 SD-09; 2026-12-18 — v1.3.2 SD-10; 2026-12-19 — v1.3.3 SD-11; 2026-12-20 — v1.4.0 Đợt 2 (fw 2.4.0, VD-05/06/08/09/26/28); 2026-12-24 — v1.4.0 chỉnh cho khớp code: mã lỗi ACK, giờ của ACK/sự kiện, BE-10 (xác nhận sau khi ghi), BE-14; 2026-12-26 — v1.5.0 (fw 2.4.2)  
 **Dự án:** Xây dựng đồng hồ thông minh tích hợp Edge IoT Gateway và hệ thống điều khiển tự động hóa  
 
 ---
@@ -107,6 +107,28 @@ Nguồn: mã nguồn Đợt 2 hiện hành (`PROJECT_VER "2.4.0"`). Mọi hạng
 | 3 | **VD-05** | Bật `CONFIG_MBEDTLS_HAVE_TIME_DATE=y`; khi chưa có giờ tin cậy, hoãn `esp_mqtt_client_start()` tối đa 20 s chờ NTP rồi fallback vẫn nối MQTTS nhưng chặn cert có `valid_to` trước ngày build (`2026-12-19`); thêm `time invalidate` CLI để kiểm thử | §4.6.2 MA-01, §4.6.7 FR-MQTT-09, §12.4.1 |
 | 4 | **VD-09** | Bắt buộc header `X-API-Key` cho mọi `/api/*` trên LAN (ngoại trừ SoftAP khi provisioning); lưu key trong `localStorage.k` của Dashboard LAN; thêm `POST /api/system/web_lan` (`{"enabled":true\|false}`) và CLI `config set weblan <on\|off>` (NVS `web_lan_en`) | §4.12.3, §4.12.4, §4.12.5 FR-CFG-03, §12.4.1 FR-SEC-02 |
 | 5 | **VD-06** | OTA ký số **ECDSA-P256 SHA-256** với trailer cố định **128 byte `SOTA`** (`ota_verify.{c,h}`, `scripts/ota/sign_firmware.py`), chống hạ cấp bằng `ota_semver_compare()` (`409 Conflict`), bật `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`, `supervisor_task` gọi `esp_ota_mark_app_valid_cancel_rollback()` sau 120 s ổn định với đủ 7/7 task sống và không ở Safe Mode | §4.12.4, §4.13.0 SUP-07, §12.4.1 FR-SEC-05 |
+
+---
+
+### Thay đổi v1.5.0 (2026-12-26) — fw 2.4.2: số đo vô lý, cảm biến lỗi, rule mâu thuẫn
+
+Nguồn: quyết định của người dùng và baseline v012 (GOAL-074…GOAL-083). Nhãn `[implemented]` ở các mục dưới đây chỉ được kiểm bằng host test (`make -C test/host`), Jest (`website/backend`) và đọc code; **chưa** có kết quả nghiệm thu trên board (thủ tục: `testing/manual/fw242-onboard-check.md`).
+
+| # | Hạng mục | Thay đổi chính | Mục |
+|---|---|---|---|
+| 1 | Giới hạn đầu vào | Số đo BLE ngoài −40..85 °C hoặc 0..100 %RH (hay không hữu hạn) bị bỏ cả gói trước khi đánh giá rule | §4.5 BA-13, §4.7 RE-04, §4.10 RC-08 |
+| 2 | Cảm biến FAULTY | 60 s chỉ toàn số đo vô lý → FAULTY; 60 s số đo hợp lệ liên tục → dùng lại | §4.5 BA-14 |
+| 3 | Nhãn OLED | Giữ số đo hợp lệ cuối, thêm nhãn phân biệt mất tín hiệu và lỗi | §4.9 DI-08 |
+| 4 | Rule mâu thuẫn | Backend trả `409 RULE_CONFLICT`; gateway từ chối ở web LAN và CLI | §4.7 RE-12, §5 BE-21, §8.5, §8.9 |
+| 5 | Rule lệnh OFF | Không gửi lệnh nào khi điều kiện kết thúc | §4.7 RE-03 |
+| 6 | Cảm biến hay rớt | Sự kiện `sensor_unstable` và một cảnh báo trên web | §4.5 BA-15, §4.6.4, §9.2, §5 BE-22 |
+
+Giới hạn đã biết:
+
+- Do cách xét chồng vùng (RE-12, BE-21), với mỗi bộ (cảm biến, đại lượng, relay) chỉ bật được tối đa **một rule "trên" và một rule "dưới"**.
+- Khởi động lại gateway xoá trạng thái FAULTY và lịch sử rớt (chỉ nằm trong RAM).
+- Backend chỉ xếp hàng việc tạo/sửa rule của một gateway trong phạm vi một tiến trình; nếu chạy nhiều instance, hai yêu cầu tạo rule cùng lúc vẫn có thể cùng được chấp nhận.
+- Rule mâu thuẫn đã có sẵn, hoặc do cloud đẩy xuống gateway, không bị chặn.
 
 ---
 
@@ -1048,6 +1070,20 @@ Quét thụ động liên tục các gói quảng bá BLE của cảm biến nhi
 - Lý do: người dùng phải đăng ký được khi không có mạng/cloud; đăng ký không cần key sẽ cho người cùng mạng LAN/SoftAP cho cảm biến lạ điều khiển relay.
 - `[deviation]` — mục tiêu fw 2.3.0 (Đợt 3) · contract: FR-BLE-08
 
+**BA-13 — Số đo vô lý bị bỏ ngay ở đầu vào (v1.5.0).** Số đo của cảm biến BLE đã đăng ký được coi là vô lý khi nhiệt độ không hữu hạn hoặc ngoài −40..85 °C, hoặc độ ẩm (khi gói có gửi) không hữu hạn hoặc ngoài 0..100 %RH (hai đầu mút là hợp lệ; cùng giới hạn với `website/backend/src/validation/telemetry.js`). Gói như vậy bị bỏ **toàn bộ** trước khi đánh giá rule: không post sự kiện telemetry, không đánh giá rule nào, tự nó không đổi relay nào (kể cả sưởi), không hiển thị, không lưu, không gửi lên cloud như một số đo, không thay giá trị cuối của cảm biến và không làm mới bộ đếm 60 s của sưởi. Gói đó vẫn được tính là "còn thấy" cảm biến (BA-04).
+- Lý do: một giá trị như 100 °C hay 150 %RH là lỗi đo, nếu dùng sẽ làm rule đóng/ngắt tải theo số sai.
+- Không thuộc điều khoản này: `valid=false` bơm qua CLI `rule test` hoặc API LAN giữ hành vi cũ (RE-04, RC-08).
+- `[implemented]` — fw 2.4.2 · contract: FR-BLE-09
+
+**BA-14 — Cảm biến chỉ gửi số vô lý bị đặt FAULTY (v1.5.0).** Khi 60 s trôi qua không có số đo hợp lệ nào (tính từ số hợp lệ cuối, hoặc từ số vô lý đầu tiên nếu chưa từng có số hợp lệ) trong khi số vô lý vẫn đến → cảm biến thành **FAULTY**: log đúng một lần `[BLE] sensor <id> FAULTY`, `ble status` hiện FAULTY, tác động relay giống cảm biến offline (RE-08: `relay_2`, `relay_3` TẮT; `relay_1`, `relay_4` giữ nguyên). Không số đo nào của cảm biến FAULTY được dùng cho tới khi nó gửi số hợp lệ suốt 60 s, không xen số vô lý và không có khoảng trống quá 60 s; khi đó tự được dùng lại, log `[BLE] sensor <id> RECOVERED`. Cảm biến khác không bị ảnh hưởng.
+- Lý do: một gói lỗi đơn lẻ không nên làm mất cảm biến, nhưng cảm biến hỏng kéo dài không được tiếp tục điều khiển tải. Yêu cầu 60 s hợp lệ tránh nhảy qua lại giữa lỗi và bình thường.
+- Trạng thái chỉ nằm trong RAM: khởi động lại hoặc xoá cảm biến thì mất.
+- `[implemented]` — fw 2.4.2 · contract: FR-BLE-10
+
+**BA-15 — Báo cảm biến hay rớt (v1.5.0).** Một lần **rớt** là cảm biến chuyển từ dùng được (đã có số đo được dùng kể từ lần rớt trước) sang offline (BA-04) hoặc FAULTY (BA-14). Khi cảm biến đã đăng ký rớt ít nhất 3 lần trong 60 phút, và ở mỗi lần rớt tiếp theo cách lần trước dưới 60 phút, gateway gửi sự kiện `sensor_unstable` (§9.2). Không có kết nối cloud → báo cáo chờ và được gửi sau khi nối lại, trừ khi lần rớt cuối đã quá 60 phút. Lịch sử rớt chỉ nằm trong RAM.
+- Lý do: một cảm biến chập chờn (pin yếu, đặt quá xa) tự hồi phục mỗi lần nên người dùng không biết nếu không được nhắc.
+- `[implemented]` — fw 2.4.2 · contract: FR-BLE-11, FR-BE-07
+
 #### 4.5.4 API (`ble_adapter.h`)
 
 ```c
@@ -1132,6 +1168,23 @@ void ble_adapter_inject_test_packet(const char *device_id, float temp, float hum
 - **Operator instructions:** thực hiện từng bước, báo output `ble status`, mã HTTP của bước 3 và ảnh/ghi chú dashboard của bước 4.
 - **Trạng thái:** `[deviation]` · `[hw-check]` cho bước 4 — mục tiêu fw 2.3.0
 
+**FR-BLE-09 — Giới hạn đầu vào (BA-13)**
+- **Tier:** host; manual trên board
+- **Stimulus / Expected:** `sensor_reading_in_range()` thật: −40 và 85 °C, 0 và 100 %RH → đúng; −40.1, 85.1, −0.1 %RH, 100.1 %RH, NaN, vô cực → sai; gói không có độ ẩm thì độ ẩm bị bỏ qua. `sensor_registry_note_reading()` trả sai cho gói ngoài giới hạn và id không đăng ký.
+- **Prohibited:** số vô lý đi vào rule engine, màn hình hoặc telemetry; relay đổi trạng thái vì một số vô lý.
+- **Trạng thái:** `[implemented]` — host test; nối dây trong đường BLE kiểm bằng đọc code; board chưa nghiệm thu
+
+**FR-BLE-10 — FAULTY và phục hồi (BA-14)**
+- **Tier:** host; manual trên board
+- **Stimulus / Expected:** `sensor_registry.c` thật với đồng hồ giả: chỉ số vô lý trong hơn 60 s → `sensor_registry_poll_faulty()` trả cảm biến đúng một lần mỗi đợt; số hợp lệ suốt 60 s không xen số vô lý, không trống quá 60 s → được dùng lại; một số vô lý hoặc khoảng trống quá 60 s giữa chừng làm đếm lại.
+- **Prohibited:** FAULTY chỉ vì một gói lỗi; số đo của cảm biến FAULTY được dùng.
+- **Trạng thái:** `[implemented]` — host test; board chưa nghiệm thu
+
+**FR-BLE-11 — Đếm lần rớt (BA-15)**
+- **Tier:** host; manual trên board
+- **Stimulus / Expected:** đồng hồ giả: 2 lần rớt trong 60 phút → không có báo cáo; lần thứ 3 → `sensor_registry_next_unstable()` có `drops`, `last_drop_age_us`; hỏi lại không tiêu thụ báo cáo cho tới `sensor_registry_unstable_reported()`; lần rớt không có số đo được dùng ở giữa không được đếm; xoá cảm biến xoá lịch sử.
+- **Trạng thái:** `[implemented]` — host test; đường gửi/gửi lại MQTT kiểm bằng đọc code; board chưa nghiệm thu
+
 ---
 
 ### 4.6 Module: MQTT Adapter (`mqtt_adapter.h/.c`)
@@ -1197,7 +1250,7 @@ void mqtt_adapter_reconnect(void);
 | `telemetry` | GW → cloud | 0 (hiện 1) | Không | số đo cảm biến (MA-09) | topic `[implemented]`; QoS 0 và tách health: `[deviation]` |
 | `health` | GW → cloud | 0 | Không | sức khoẻ hệ thống | `[deviation]` (mới) |
 | `telemetry/batch` | GW → cloud | 1 | Không | backfill từ SD (§4.11) | `[implemented]` |
-| `events` | GW → cloud | 1 | Không | relay đổi trạng thái, cutoff, rule | `[implemented]` |
+| `events` | GW → cloud | 1 | Không | relay đổi trạng thái, cutoff, rule; `sensor_unstable` (v1.5.0, BA-15, §9.2) | `[implemented]` |
 | `alarm` | GW → cloud | 1 | Không | báo thức reo/snooze/dismiss | `[implemented]` |
 | `device/{did}/command_ack` | GW → cloud | 1 | Không | kết quả lệnh | `[implemented]` |
 | `schedule/sync`, `rules/sync` | GW → cloud | 1 | Không | sửa cấu hình tại chỗ (MA-06) | `[implemented]`, gửi lại: `[deviation]` |
@@ -1362,9 +1415,11 @@ Giới hạn: `MAX_RULES = 16`.
 - `SENSOR_GT`: BẬT khi `v ≥ threshold` và `current_state=false` và đã qua cooldown; TẮT khi `v ≤ threshold − hysteresis` và `current_state=true`.
 - `SENSOR_LT`: BẬT khi `v ≤ threshold`; TẮT khi `v ≥ threshold + hysteresis`.
 - Trong vùng đệm không phát lệnh. Chỉ phát lệnh khi trạng thái logic đổi. Cooldown chỉ áp cho chiều BẬT; lệnh TẮT không bao giờ bị trì hoãn.
+- **v1.5.0:** hai gạch đầu dòng trên mô tả rule có lệnh `ON`: khi điều kiện kết thúc, rule đó vẫn post `OFF` với lý do `RULE_HYSTERESIS_RELEASE`. Rule có lệnh `OFF` (không phân biệt hoa/thường) post `OFF` khi điều kiện thành đúng và **không post gì** khi điều kiện kết thúc; sau đó có thể kích hoạt lại. Rule lệnh `OFF` không đồng bộ `current_state` theo trạng thái relay (ngoại lệ của RE-06). Lý do: một rule "tắt" không được phép tự sinh thêm lệnh lúc điều kiện hết. `[implemented]` — fw 2.4.2 · contract: FR-RULE-09
 - `[implemented]` — test: `test/host/test_rule_engine.c` (biên dịch `rule_engine.c` thật)
 
 **RE-04 — Số đo không hợp lệ.** `valid=false` → không đánh giá rule nào; post `EVT_SENSOR_VALUE_INVALID` (relay controller xử lý theo §4.10 RC-08/RC-09).
+- **Sửa v1.5.0:** số đo BLE ngoài giới hạn **không còn** sinh `valid=false` — nó bị bỏ trước khi tới rule engine (§4.5 BA-13), nên tự nó không cắt sưởi; giới hạn 60 s (RC-08, BA-14) áp dụng. `valid=false` bơm qua CLI `rule test` hoặc API LAN không đổi.
 - `[implemented]`
 
 **RE-05 — Manual override 30 phút (Q1).** Khi relay đổi trạng thái với lý do `MANUAL_CMD` (web, cloud, CLI, nút):
@@ -1387,6 +1442,11 @@ Giới hạn: `MAX_RULES = 16`.
 **RE-09 — Vượt giới hạn thì từ chối, không cắt âm thầm.** Cấu hình có > 16 rule, hoặc rule không hợp lệ (thiếu `metric`, target không tồn tại, ngưỡng không phải số) → **toàn bộ** cấu hình rule mới bị từ chối, giữ cấu hình cũ, báo lỗi lên cloud (`gateway/{id}/config/ack`, `success=false`, lý do).
 - Lý do: hiện rule thứ 17 trở đi bị bỏ âm thầm; người dùng tưởng rule đang chạy.
 - `[deviation]` — đối soát 13.3, Đợt 3
+
+**RE-12 — Gateway từ chối rule mâu thuẫn (v1.5.0).** Hai rule mâu thuẫn khi cả hai đang bật, cùng cảm biến, cùng đại lượng, cùng relay (bí danh relay tính là chính relay) và vùng kích hoạt giao nhau: `GT t` kích hoạt ở `v ≥ t`, `LT t` ở `v ≤ t`, tính cả đầu mút, **bất kể lệnh ON/OFF** và không xét hysteresis. `rule_engine_add_rule()` (web LAN và CLI dùng) từ chối rule mới, sửa hoặc bật lại như vậy: trả `false`, không đổi, không lưu, không publish gì. `POST /api/rules` trả `409` kèm thông báo tiếng Việt nêu rule đang mâu thuẫn, trang LAN hiện thông báo đó thay cho thông báo thành công; CLI `rule add` in lỗi thay vì OK. Rule không mâu thuẫn với chính nó (cùng id); rule đang tắt không mâu thuẫn. Rule nạp từ storage hoặc do cloud đẩy xuống được áp nguyên trạng, kể cả khi mâu thuẫn.
+- Lý do: ví dụ "trên 28 °C bật quạt" và "dưới 30 °C tắt quạt" cùng đúng trong khoảng 28..30 °C, hệ thống không có cách xử lý nhất quán. Chặn lúc tạo, không đợi tới lúc gặp.
+- Hệ quả: với mỗi (cảm biến, đại lượng, relay) chỉ có tối đa một rule "trên" và một rule "dưới" đang bật. Rule trên cảm biến, đại lượng hoặc relay khác nhau không bao giờ bị từ chối, kể cả quạt và sưởi cùng ON (khi chạy vẫn theo interlock §4.10).
+- `[implemented]` — fw 2.4.2 · contract: FR-RULE-10
 
 **RE-10 — Telemetry từ thiết bị MQTT.** `[deferred]` (§15).
 
@@ -1433,6 +1493,17 @@ Giới hạn: `MAX_RULES = 16`.
 - **Stimulus / Expected:** nạp → metric lần lượt temperature, humidity (tên chứa `hum`), humidity (target `relay_3`), humidity (giữ nguyên, không bị suy ra lại); file rules được ghi lại và **mọi** rule trong đó có `"metric"`; nạp lần hai → không suy ra lại, không ghi lại thêm (nội dung không đổi).
 - **Prohibited:** quy tắc đoán theo tên còn được gọi ở bất kỳ đường đánh giá rule nào sau khi nạp.
 - **Trạng thái:** `[deviation]` — mục tiêu fw 2.3.0
+
+**FR-RULE-09 — Rule lệnh OFF (RE-03, v1.5.0)**
+- **Tier:** host, chạy `rule_engine.c` thật
+- **Stimulus / Expected:** rule `GT 28 → relay_1 OFF` (lệnh viết hoa hoặc thường): 29 °C → đúng một lệnh OFF; 20 °C → không lệnh nào; 29 °C sau cooldown → lại một lệnh OFF. Rule lệnh `ON` vẫn post OFF lý do `RULE_HYSTERESIS_RELEASE` khi điều kiện kết thúc.
+- **Trạng thái:** `[implemented]` — host test
+
+**FR-RULE-10 — Rule mâu thuẫn trên gateway (RE-12)**
+- **Tier:** host, chạy `rule_engine.c` thật; đọc code cho web LAN và CLI
+- **Stimulus / Expected:** đã có `GT 28 → relay_1 ON`: thêm `LT 30 → relay_1 OFF` → `rule_engine_add_rule` trả `false`, danh sách không đổi, `rule_engine_find_conflict` trả id rule cũ; dùng bí danh của relay_1 → cũng bị từ chối; `LT 28` (chạm đầu mút) → từ chối; `LT 27.9` → nhận; khác cảm biến, đại lượng hoặc relay → nhận; rule đang tắt → nhận; sửa chính rule cũ (cùng id) → nhận.
+- **Prohibited:** rule bị từ chối được lưu hoặc publish.
+- **Trạng thái:** `[implemented]` — host test và đọc code; trang LAN trên board chưa nghiệm thu
 
 **FR-RULE-06 — Từ chối cấu hình vượt giới hạn (RE-09)**
 - **Tier:** host — test: missing
@@ -1589,6 +1660,7 @@ OLED SSD1327 + nút bấm + buzzer. Module hiển thị dữ liệu từ hệ th
 | DI-05 | Tắt / Snooze báo thức | Xử lý Direct-to-Task ISR, tắt buzzer và post `EVT_BUTTON_ALARM_STOP` `[implemented]` |
 | DI-06 | Cập nhật khi module khác yêu cầu | Handler `EVT_DISPLAY_UPDATE_REQUEST` `[implemented]` |
 | DI-07 | Hiển thị màn hình Provisioning | Tự động kích hoạt khi chưa có Wi-Fi Station hoặc sau Wi-Fi reset: hiển thị SSID `SmartClock-Setup`, **mật khẩu SoftAP riêng của máy** (Q2, §4.4 WP-02), IP 192.168.4.1; khi mở bằng GPIO 7 hiện số phút còn lại. Mật khẩu người dùng tự đặt hiện `(user-set)`. `[implemented]` (Đợt 2, fw 2.2.0) |
+| DI-08 | Nhãn số đo cũ (v1.5.0) | Khi cảm biến có số đo đang hiển thị bị offline (im > 60 s) hoặc FAULTY (BA-14), trang đồng hồ/môi trường **giữ số hợp lệ cuối** và hiện nhãn `! NO SIGNAL` (mất tín hiệu) hoặc `! SENSOR FAULT` (cảm biến lỗi); nhãn mất khi có số đo được dùng tiếp theo của bất kỳ cảm biến nào. Số vô lý không bao giờ được hiện. Trạng thái của cảm biến không phải cảm biến đang hiển thị không thêm nhãn. Trước số đo hợp lệ đầu tiên sau boot vẫn hiện `--`. Khi đang có nhãn, telemetry định kỳ của gateway không gửi số cũ như số đang đo. Lý do: số cũ không có nhãn bị hiểu là số hiện tại. `[implemented]` — fw 2.4.2 |
 
 #### 4.9.3 Màn hình OLED
 
@@ -1711,6 +1783,13 @@ void display_handle_alarm_button_press(bool is_dismiss) {
   3. Bấm Nút 2 để kiểm tra luân chuyển trang mượt mà.
   4. Kết nối Wi-Fi cho Gateway qua điện thoại và kiểm tra màn hình OLED tự động chuyển sang hiển thị đồng hồ bình thường.
 
+**Verification Contract — FR-DISP-03: Giữ số đo cuối kèm nhãn (DI-08)**
+- **Tier:** target (kiểm bằng đọc code `display.c`, `uplink.c`; chưa có host test)
+- **Preconditions:** một cảm biến thử đang được hiển thị, có số hợp lệ.
+- **Stimulus / Expected:** (1) gửi số vô lý hơn 60 s → số cũ còn nguyên, có nhãn lỗi; (2) sau khi phục hồi, ngừng phát hơn 60 s → số cũ còn nguyên, có nhãn mất tín hiệu; (3) phát lại → nhãn mất.
+- **Prohibited:** số vô lý xuất hiện trên màn hình; telemetry định kỳ gửi số cũ khi đang có nhãn.
+- **Trạng thái:** `[implemented]` — đọc code; OLED trên board chưa nghiệm thu (`[hw-check]`)
+
 ---
 
 ### 4.10 Module: Bộ Điều Khiển Relay & Cơ Cấu Chấp Hành (`relay_controller.h/.c`)
@@ -1769,6 +1848,7 @@ Quản lý trực tiếp 4 kênh Relay vật lý trên bo mạch (GPIO 15, 16, 1
 
 **RC-08 — Cắt sưởi khi mất cảm biến.** Khi `relay_2` đang BẬT và **không còn cảm biến giám sát nào tươi**, hoặc một cảm biến giám sát gửi `valid=false` → `relay_2` TẮT trong ≤ 1 s, lý do `SENSOR_OFFLINE`, kích hoạt RC-05.
 - Lý do: hiện code dùng "bất kỳ cảm biến nào" — cảm biến ở phòng khác vẫn chạy thì sưởi không bao giờ bị cắt.
+- **Sửa v1.5.0:** số đo BLE ngoài giới hạn (§4.5 BA-13) **không** còn là `valid=false` và tự nó không cắt sưởi; nó chỉ không làm mới bộ đếm, nên giới hạn 60 s áp dụng như khi cảm biến im lặng (sau 60 s: FAULTY, BA-14). `valid=false` bơm qua CLI `rule test` hoặc API LAN vẫn cắt như cũ. Phần sửa này: `[implemented]` — fw 2.4.2 (host test, đọc code; board chưa nghiệm thu); phần còn lại của RC-08 giữ nhãn dưới đây.
 - `[deviation]` — đối soát 4.10.4 (M3), phụ thuộc §4.5 BA-04, Đợt 3
 
 **RC-09 — Cắt máy hút ẩm khi mất cảm biến.** Như RC-08 cho `relay_3` với cảm biến giám sát độ ẩm (Q7). Không kích hoạt lockout 300 s; dwell 180 s vẫn áp dụng.
@@ -2289,6 +2369,15 @@ Backend (Node.js/Express 4, Prisma 5, PostgreSQL trên Aiven, triển khai Rende
 **BE-19 — Đẩy danh sách thiết bị BLE xuống gateway.** Backend publish danh sách thiết bị BLE của gateway lên topic retained `gateway/{id}/config/devices` (QoS 1, §9.2) mỗi khi một thiết bị BLE được tạo, sửa hoặc xoá và mỗi khi cấu hình đầy đủ được publish lại; xoá retained topic này khi nhận factory reset (BE-17). Hàng rule có `metric` null được gửi xuống với `metric` suy ra bằng đúng quy tắc của firmware (RE-02); `metric` gửi xuống gateway và nhận lại từ `rules/sync` được lưu; API rule yêu cầu `metric` ∈ {temperature, humidity} (400 nếu khác). Backend phải tương thích gateway fw ≤ 2.2.1: `ble_sensors` vẫn nằm trong `config/schedule`. Cột `AutomationRule.metric` (nullable, VarChar 16) cần `prisma db push` trên DB trước khi backend mới được deploy.
 - `[deviation]` — Đợt 3 · contract: FR-BE-04, FR-BE-05
 
+**BE-21 — Từ chối rule mâu thuẫn (v1.5.0).** Định nghĩa mâu thuẫn như RE-12. `POST` và `PUT /gateways/{id}/rules` (tạo, sửa, bật lại) trả `409 RULE_CONFLICT` khi rule kết quả mâu thuẫn với một rule khác của gateway đó; khi từ chối không lưu gì (không đổi rule, không tạo dòng thiết bị) và không publish. Thông báo bằng tiếng Việt, nêu rule đang mâu thuẫn theo điều kiện và ngưỡng. Rule không mâu thuẫn với chính nó; rule tắt không mâu thuẫn; rule khác cảm biến, đại lượng hoặc relay không bị từ chối (kể cả quạt và sưởi cùng ON). Rule mâu thuẫn đã lưu được giữ, tắt hoặc xoá được, vẫn được đẩy xuống gateway và vẫn được nhận từ `rules/sync`.
+- Lý do: chặn ngay lúc người dùng tạo, trước khi cấu hình tới gateway.
+- Kiểm và ghi được xếp hàng theo từng gateway trong một tiến trình backend (`ruleConflicts.js`). Giới hạn: khi chạy nhiều instance, hai yêu cầu đồng thời có thể cùng qua bước kiểm.
+- `[implemented]` — contract: FR-BE-06
+
+**BE-22 — Cảnh báo cảm biến hay rớt (v1.5.0).** Nhận `sensor_unstable` (§9.2) → mở **một** cảnh báo loại `sensor_unstable` cho cảm biến đó (`deviceId` = id cảm biến), hiện ở trang Alerts của web với thông báo tiếng Việt nêu tên cảm biến; sự kiện tiếp theo không thêm cảnh báo thứ hai. Cảnh báo đóng 60 phút sau lần rớt cuối (kể cả sau khi backend khởi động lại hoặc gateway đang offline) và đóng khi xoá cảm biến; telemetry không đóng nó. Sự kiện quá cũ hoặc nêu cảm biến không có không mở gì. Không gửi e-mail/push; web app không đổi.
+- Lý do: người dùng cần biết cảm biến chập chờn để thay pin hoặc đổi chỗ đặt.
+- `[implemented]` — contract: FR-BE-07
+
 #### Verification Contracts — Backend, mô hình cảm biến (v1.3)
 
 **FR-BE-03 — Không tự tạo thiết bị; discovered store (BE-09, BE-18)**
@@ -2342,6 +2431,16 @@ Backend (Node.js/Express 4, Prisma 5, PostgreSQL trên Aiven, triển khai Rende
 - `[implemented]` — `services/gatewayRelays.js`. Test: `website/backend/tests/gateway_relays.test.js`
 
 **BE-17 — Nhận reset xưởng từ gateway.** Khi nhận `gateway/{id}/system/factory_reset`: gỡ claim (`userId = null`, trạng thái `unclaimed`), xoá rule, lịch, thiết bị của gateway, xoá retained `config/schedule`, ghi `EventLog`. Bản tin announce tiếp theo (PIN mới) mở lại khả năng claim. Backend: `[implemented]` — Đợt 1, `broker.js` `handleGatewayFactoryReset`, test `website/backend/tests/dot1_backend.test.js` › BE-17. Firmware gửi bản tin: `[deviation]` — Đợt 2
+
+**FR-BE-06 — Rule mâu thuẫn qua API (BE-21)**
+- **Tier:** host (Jest, gọi qua HTTP API với DB trong bộ nhớ)
+- **Stimulus / Expected:** đã có `gt 28` trên relay_1: POST `lt 30` cùng cảm biến, đại lượng, relay (hoặc bí danh) → 409 `RULE_CONFLICT`, số rule và thiết bị không đổi, không publish; PUT làm rule khác thành mâu thuẫn hoặc bật lại rule mâu thuẫn → 409; PUT chính rule đó, tạo rule tắt, khác cảm biến/đại lượng/relay → được nhận.
+- **Trạng thái:** `[implemented]` — Jest
+
+**FR-BE-07 — Cảnh báo `sensor_unstable` (BE-22)**
+- **Tier:** host (Jest); manual trên board
+- **Stimulus / Expected:** đưa sự kiện vào và đọc cảnh báo qua HTTP: một cảnh báo mở; sự kiện thứ hai không thêm; sau 60 phút kể từ lần rớt cuối `checkOfflineAlerts({now})` đóng nó; xoá cảm biến đóng nó; sự kiện quá cũ hoặc cảm biến lạ không mở.
+- **Trạng thái:** `[implemented]` — Jest; board chưa nghiệm thu
 
 ### 5.3 Technology Stack (thực tế)
 
@@ -2948,6 +3047,11 @@ Tạo rule mới.
 
 Cập nhật rule.
 
+**409 `RULE_CONFLICT`** (POST và PUT, v1.5.0, BE-21) — rule kết quả đang bật mâu thuẫn với một rule khác; không lưu, không publish. `[implemented]`
+```json
+{"error": {"code": "RULE_CONFLICT", "message": "<thông báo tiếng Việt>", "status": 409}}
+```
+
 #### DELETE /gateways/{gateway_id}/rules/{id}
 
 Xóa rule.
@@ -3008,6 +3112,7 @@ Tất cả các endpoint trả về lỗi đều sử dụng chung format JSON s
 | 404 | `RULE_NOT_FOUND` | Không tìm thấy rule | `rule.id` không tồn tại |
 | 409 | `DEVICE_ID_CONFLICT` | `device_id` đã tồn tại | POST /devices với `device_id` trùng |
 | 409 | `DEVICE_IN_USE` | Thiết bị đang được rule tham chiếu | Xóa sensor/actuator đang có rule (nếu không cascade) |
+| 409 | `RULE_CONFLICT` | Rule mâu thuẫn với rule đang bật (BE-21, v1.5.0) | Đã có "trên 28 °C bật quạt", tạo "dưới 30 °C tắt quạt" cùng cảm biến, cùng relay |
 | 409 | `ERR_RELAY_DWELL_LOCKED` | Relay đang trong thời gian trễ bảo vệ | Nhận lệnh đóng/ngắt Relay 3 (máy nén) khi chưa hết 180s Dwell Time |
 | 409 | `ERR_RELAY_LOCKOUT_ACTIVE` | Khóa an toàn máy sưởi đang kích hoạt (300s) | Nhận lệnh bật Máy sưởi (Relay 2) khi đang trong 300s Lockout sau sự cố ngắt khẩn cấp |
 | 422 | `GATEWAY_OFFLINE` | Gateway không online | POST /command nhưng gateway đang offline |
@@ -3133,6 +3238,12 @@ Lệnh MQTT hợp lệ nhưng gửi tới thiết bị không phải relay của
 Mã `6` (RC-04) và `7` (RC-07) là yêu cầu `[deviation]`, firmware chưa gửi.
 
 **Giờ của sự kiện** (`events` khi relay đổi trạng thái, `device/{did}/action`, `alarm`): có trường `timestamp` (UTC epoch) khi đồng hồ tin cậy và bỏ hẳn trường này khi chưa. Backend (`eventTime()` trong `broker.js`) dùng giờ gateway khi giá trị hợp lệ và cũ hơn 10 s; ngược lại (vắng, `0`, ngoài biên, mới trong 10 s hoặc ở tương lai) dùng giờ nhận. Nhờ vậy sự kiện được broker giữ lúc backend ngủ vẫn ghi đúng lúc xảy ra.
+
+**`events` — `sensor_unstable`** (GW → cloud, QoS 1, không retain; v1.5.0, BA-15, BE-22) — `[implemented]`:
+```json
+{"type": "sensor_unstable", "device_id": "sim-fw242", "drops": 3, "last_drop_age_s": 5, "timestamp": 1798300800}
+```
+`drops` là số lần rớt trong 60 phút gần nhất; `timestamp` là lúc gửi, bị bỏ khi đồng hồ gateway chưa tin cậy. Topic này backend đã subscribe sẵn nên không tốn thêm quota subscription của broker.
 
 **`status`** (retained): `"online"` / `"offline"` (LWT).
 
@@ -3323,6 +3434,7 @@ Cảm biến mất tín hiệu / Hỏng (valid = false hoặc Timeout > 60s)
    - Nếu gói tin BLE bị mất do xung đột tần số, hệ thống không coi là lỗi; cảm biến sẽ tự động phát lại ở chu kỳ quảng bá kế tiếp.
 3. **Gói tin hỏng / Sai định dạng (Corrupted Packet):**
    - NimBLE stack tự động loại bỏ các gói tin sai lệch CRC phần cứng cấp link-layer.
+   - Gói đúng định dạng nhưng số đo vô lý (ngoài −40..85 °C / 0..100 %RH) bị bỏ ở đầu vào; kéo dài 60 s → FAULTY (§4.5 BA-13, BA-14, v1.5.0).
    - Hàm giải mã kiểm tra tính hợp lệ của Service UUID `0x181A` / BTHome V2 header và chiều dài dữ liệu; nếu sai lệch, gói tin bị hủy bỏ ngay mà không gây rò rỉ bộ nhớ.
 
 ### 11.5 Xử lý lỗi thẻ nhớ SD & Điều kiện xấu
