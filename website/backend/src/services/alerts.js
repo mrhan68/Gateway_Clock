@@ -2,13 +2,16 @@
  * Alert evaluation (GOAL-056, GOAL-057). Web-only: alerts are rows in the Alert table.
  *   - threshold alerts from live telemetry (hysteresis + close delay)
  *   - gateway_offline / sensor_offline alerts (LWT status + periodic check)
+ *   - sensor_unstable alerts (gateway event, closed by the periodic check)
  * Every entry point is safe to call from the MQTT handlers: callers wrap in try/catch,
  * and errors thrown here only mean "alert not updated".
  */
 const prisma = require('../config/prisma');
 const { offlineLimitMs } = require('./onlineStatus');
+const { isValidDeviceId, parseTimestamp } = require('../validation/telemetry');
 
 const MONITOR_INTERVAL_MS = 60 * 1000;
+const UNSTABLE_QUIET_MS = 60 * 60 * 1000; // GOAL-079: closes this long after the last drop
 let monitorTimer = null;
 
 const toDate = (v) => (v instanceof Date ? v : new Date(v == null ? Date.now() : v));
@@ -136,8 +139,64 @@ async function onGatewayStatus(gatewayId, status) {
   await openGatewayOffline(gw, now);
 }
 
+// ─── unstable sensors (GOAL-079) ───
+// An open sensor_unstable alert keeps the time of the last drop in `normalSince` (quiet since then).
+// The column is otherwise used only by threshold alerts, and being stored it survives a restart.
+
+/** sensor_unstable event of a gateway. Bad, stale or unknown-sensor events change nothing. */
+async function onSensorUnstable({ gatewayId, event, now } = {}) {
+  const deviceId = event && event.device_id;
+  const ageS = event && event.last_drop_age_s;
+  if (!gatewayId || !isValidDeviceId(deviceId)) return;
+  if (typeof ageS !== 'number' || !Number.isFinite(ageS) || ageS < 0) return;
+
+  const at = toDate(now);
+  // `timestamp` is the sending time; without a usable one (or one in the future) the receipt time counts.
+  const sent = parseTimestamp(event.timestamp);
+  const lastDrop = new Date((sent && sent < at ? sent : at).getTime() - ageS * 1000);
+  if (at.getTime() - lastDrop.getTime() >= UNSTABLE_QUIET_MS) return;
+
+  const device = await prisma.device.findFirst({ where: { gatewayId, deviceId } });
+  if (!device || device.deviceType !== 'sensor') return;
+
+  const where = { type: 'sensor_unstable', gatewayId, deviceId };
+  const open = await prisma.alert.findFirst({ where: { ...where, status: 'open' } });
+  if (open) {
+    // a repeated or late event must not move the last drop backwards
+    if (open.normalSince == null || ts(open.normalSince) < lastDrop.getTime()) {
+      await prisma.alert.update({ where: { id: open.id }, data: { normalSince: lastDrop } });
+    }
+    return;
+  }
+  const label = device.name && device.name !== deviceId ? `'${device.name}' (${deviceId})` : `'${deviceId}'`;
+  await prisma.alert.create({
+    data: {
+      ...where,
+      severity: 'warning',
+      status: 'open',
+      value: null,
+      message: `Cảm biến ${label} mất tín hiệu hoặc báo lỗi nhiều lần liên tiếp`,
+      openedAt: at,
+      closedAt: null,
+      normalSince: lastDrop
+    }
+  });
+}
+
+/** Independent of the gateway: an offline gateway cannot report further drops anyway. */
+async function closeQuietUnstable(now) {
+  const open = (await prisma.alert.findMany({ where: { type: 'sensor_unstable', status: 'open' } })) || [];
+  for (const a of open) {
+    if (a.type !== 'sensor_unstable' || a.status !== 'open') continue;
+    if (now.getTime() - ts(a.normalSince ?? a.openedAt) < UNSTABLE_QUIET_MS) continue;
+    // matching normalSince: a drop reported since the read keeps the alert open
+    await closeAlerts({ id: a.id, normalSince: a.normalSince ?? null }, now);
+  }
+}
+
 async function checkOfflineAlerts({ now } = {}) {
   const at = toDate(now);
+  await closeQuietUnstable(at);
   const cutoff = at.getTime() - offlineLimitMs();
   const gateways = ((await prisma.gateway.findMany({ where: {} })) || []).filter((g) => g.userId != null);
   if (gateways.length === 0) return;
@@ -209,4 +268,4 @@ function stopAlertMonitor() {
   monitorTimer = null;
 }
 
-module.exports = { onTelemetry, onDeviceDeleted, onGatewayStatus, checkOfflineAlerts, startAlertMonitor, stopAlertMonitor };
+module.exports = { onTelemetry, onDeviceDeleted, onGatewayStatus, onSensorUnstable, checkOfflineAlerts, startAlertMonitor, stopAlertMonitor };

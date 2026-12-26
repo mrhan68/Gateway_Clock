@@ -12,6 +12,7 @@ const ERROR_CODES = {
   SCHEDULE_NOT_FOUND: { status: 404, message: 'Schedule not found' },
   RULE_NOT_FOUND: { status: 404, message: 'Rule not found' },
   DEVICE_ID_CONFLICT: { status: 409, message: 'Device ID already exists' },
+  RULE_CONFLICT: { status: 409, message: 'Rule conflicts with another rule' },
   DEVICE_IN_USE: { status: 409, message: 'Device is referenced by an automation rule' },
   GATEWAY_OFFLINE: { status: 422, message: 'Gateway is currently offline' },
   UNAUTHORIZED: { status: 401, message: 'Unauthorized' },

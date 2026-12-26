@@ -148,7 +148,7 @@ const actions = () => mockDb.audit.map((a) => `${a.action}:${a.result}`);
 
 describe('GOAL-058 audit log', () => {
   test('rule, schedule, device and command actions are audited with user, ip and gateway', async () => {
-    await as('alice', 'post', `${base}/rules`).send({ sensor_device_id: 's1', condition_type: 'gt', threshold: 5, metric: 'temperature', target_device_id: 'fan_01', action_command: 'ON' });
+    await as('alice', 'post', `${base}/rules`).send({ sensor_device_id: 's2', condition_type: 'gt', threshold: 5, metric: 'temperature', target_device_id: 'fan_01', action_command: 'ON' });
     await as('alice', 'put', `${base}/rules/7`).send({ sensor_device_id: 's1', condition_type: 'gt', threshold: 6, metric: 'temperature', target_device_id: 'fan_01', action_command: 'ON' });
     await as('alice', 'delete', `${base}/rules/7`);
     await as('alice', 'post', `${base}/schedules`).send({ type: 'alarm', hour: 7, minute: 0 });

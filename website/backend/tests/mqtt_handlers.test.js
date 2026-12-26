@@ -795,7 +795,7 @@ describe('Schedule & Rule 2-Way Sync (PLAN_SCHEDULE_SYNC)', () => {
       sensorDeviceId: 'sensor_temp_01',
       conditionType: 'gt',
       threshold: 31,
-      targetDeviceId: 'fan_01',
+      targetDeviceId: 'heater_01',
       actionCommand: 'ON',
       enabled: true
     }]);

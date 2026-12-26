@@ -1087,6 +1087,8 @@ async function handleEvents(gatewayId, payload) {
         eventOp,
         syncActuatorState(gatewayId, targetDeviceId, data.state, occurredAt)
       ]);
+    } else if (data.type === 'sensor_unstable') {
+      await Promise.all([eventOp, notifyAlerts('onSensorUnstable', { gatewayId, event: data, now })]);
     } else {
       await eventOp;
     }

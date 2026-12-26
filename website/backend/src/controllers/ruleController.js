@@ -6,6 +6,7 @@ const { createError } = require('../middleware/errorHandler');
 const { GATEWAY_LIMITS, assertBelowLimit } = require('./limits');
 const broker = require('../mqtt/broker');
 const { DEFAULT_ACTUATOR_NAMES } = require('../mqtt/relayAliases');
+const { assertNoConflict, gatewayRules, withRuleLock } = require('../services/ruleConflicts');
 
 const STANDARD_ACTUATOR_IDS = new Set([
   'fan_01',
@@ -152,23 +153,28 @@ async function createRule(req, res, next) {
     );
     const resolvedCooldown = parseNonNegativeInt(cooldown_s, 60);
 
-    // GOAL-011: sensors are registered explicitly, never created by a rule. Only the
-    // actuator/relay target may still be ensured.
-    await ensureTargetDevice(gateway_id, target_device_id);
+    const data = {
+      gatewayId: gateway_id,
+      sensorDeviceId: sensor_device_id,
+      conditionType: condition_type,
+      threshold: parseFloat(threshold),
+      hysteresis: resolvedHysteresis,
+      cooldownS: resolvedCooldown,
+      targetDeviceId: target_device_id,
+      actionCommand: action_command,
+      metric,
+      enabled
+    };
 
-    const rule = await prisma.automationRule.create({
-      data: {
-        gatewayId: gateway_id,
-        sensorDeviceId: sensor_device_id,
-        conditionType: condition_type,
-        threshold: parseFloat(threshold),
-        hysteresis: resolvedHysteresis,
-        cooldownS: resolvedCooldown,
-        targetDeviceId: target_device_id,
-        actionCommand: action_command,
-        metric,
-        enabled
-      }
+    const rule = await withRuleLock(gateway_id, async () => {
+      // Before ensureTargetDevice: a refused rule may create no device row.
+      assertNoConflict(data, await gatewayRules(gateway_id));
+
+      // GOAL-011: sensors are registered explicitly, never created by a rule. Only the
+      // actuator/relay target may still be ensured.
+      await ensureTargetDevice(gateway_id, target_device_id);
+
+      return prisma.automationRule.create({ data });
     });
 
     // Push updated schedule/rule config to Gateway via retained MQTT topic (FSD §4.8.3, §9.1)
@@ -206,22 +212,31 @@ async function updateRule(req, res, next) {
     const parsedHysteresis = parseNonNegativeFloat(hysteresis, undefined);
     const parsedCooldown = parseNonNegativeInt(cooldown_s, undefined);
 
-    const rule = await prisma.automationRule.update({
-      where: {
-        id: parseInt(id),
-        gatewayId: gateway_id
-      },
-      data: {
-        sensorDeviceId: sensor_device_id ?? undefined,
-        conditionType: condition_type ?? undefined,
-        threshold: parsedThreshold,
-        hysteresis: parsedHysteresis,
-        cooldownS: parsedCooldown,
-        targetDeviceId: target_device_id ?? undefined,
-        actionCommand: action_command ?? undefined,
-        metric: metric ?? undefined,
-        enabled: enabled ?? undefined
+    const ruleId = parseInt(id);
+    const changes = {
+      sensorDeviceId: sensor_device_id ?? undefined,
+      conditionType: condition_type ?? undefined,
+      threshold: parsedThreshold,
+      hysteresis: parsedHysteresis,
+      cooldownS: parsedCooldown,
+      targetDeviceId: target_device_id ?? undefined,
+      actionCommand: action_command ?? undefined,
+      metric: metric ?? undefined,
+      enabled: enabled ?? undefined
+    };
+
+    const rule = await withRuleLock(gateway_id, async () => {
+      const rules = await gatewayRules(gateway_id);
+      const stored = rules.find((r) => r.id === ruleId);
+      // An unknown id is left to update(), which reports it as not found.
+      if (stored) {
+        const given = Object.entries(changes).filter(([, v]) => v !== undefined);
+        assertNoConflict({ ...stored, ...Object.fromEntries(given) }, rules);
       }
+      return prisma.automationRule.update({
+        where: { id: ruleId, gatewayId: gateway_id },
+        data: changes
+      });
     });
 
     // Push updated schedule/rule config to Gateway via retained MQTT topic (FSD §4.8.3, §9.1)
